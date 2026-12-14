@@ -68,9 +68,10 @@ import SwiftUI
       view.isAutomaticTextReplacementEnabled = false
       view.font = .monospacedSystemFont(ofSize: 15, weight: .regular)
       view.autoresizingMask = [.width]
+      view.insertionPointColor = .systemTeal
       view.isVerticallyResizable = true
       view.textContainer?.widthTracksTextView = true
-      view.textContainerInset = NSSize(width: 6, height: 8)
+      view.textContainerInset = NSSize(width: 28, height: 28)
       view.setAccessibilityLabel("Markdown source")
       return view
     }
@@ -78,6 +79,7 @@ import SwiftUI
     func makeNSView(context: Context) -> NSScrollView {
       let scroll = NSScrollView()
       scroll.hasVerticalScroller = true
+      scroll.autohidesScrollers = true
       let view = session.view
       view.delegate = context.coordinator
       scroll.documentView = view

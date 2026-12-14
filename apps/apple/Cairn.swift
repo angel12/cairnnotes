@@ -37,6 +37,9 @@ struct NoteView: View {
     url.deletingLastPathComponent().deletingLastPathComponent().appending(path: "Welcome.yrs")
   }
 
+  private var title: String { (url.lastPathComponent as NSString).deletingPathExtension }
+  private var folder: String { (path as NSString).deletingLastPathComponent }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       SourceEditor(
@@ -44,90 +47,46 @@ struct NoteView: View {
         editable: !busy && !library.loading && original != nil,
         session: editor, mode: mode
       )
-      .padding(.horizontal, 12)
-      if mode == .formatted && !images.isEmpty {
-        ScrollView(.horizontal) {
-          HStack {
-            ForEach(images, id: \.self) { name in
-              Button {
-                previewImage = name
-              } label: {
-                LocalImage(disk: disk, path: name).frame(height: 76).clipShape(
-                  RoundedRectangle(cornerRadius: 6))
-              }
-              .buttonStyle(.plain)
-            }
-          }.padding(.horizontal)
-        }.frame(height: 84)
-      }
-      Divider()
-      Label(status, systemImage: "internaldrive").font(.caption).foregroundStyle(.secondary)
-        .padding()
+      if mode == .formatted && !images.isEmpty { attachments }
+      footer
     }
-    .navigationTitle(String(url.lastPathComponent.dropLast(3)))
+    .navigationTitle(title)
+    .navigationSubtitleOnMac(folder.isEmpty ? (library.root?.lastPathComponent ?? "") : folder)
     .navigationBarBackButtonHiddenOnMobile(dirty || busy)
     .toolbar {
       ToolbarItem(placement: .primaryAction) {
-        Menu {
+        #if os(macOS)
           Picker("Editor mode", selection: $mode) {
+            Label("Formatted", systemImage: "text.alignleft").tag(EditorMode.formatted)
             Label("Source", systemImage: "chevron.left.forwardslash.chevron.right")
               .tag(EditorMode.source)
-            Label("Formatted", systemImage: "textformat").tag(EditorMode.formatted)
           }
-          .pickerStyle(.inline)
-          Divider()
-          Button("Save", systemImage: "square.and.arrow.down") { save() }
-            .keyboardShortcut("s")
-            .disabled(!dirty || busy)
-          if sample {
-            Button("Sync sample", systemImage: "arrow.triangle.2.circlepath") {
-              Task { await sync() }
-            }
-            .disabled(original == nil || busy || dirty)
+          .pickerStyle(.segmented)
+          .labelStyle(.iconOnly)
+          .help("Switch between formatted and Markdown source")
+        #else
+          // A segmented control crowds the compact glass toolbar; toggle instead.
+          Button {
+            mode = mode == .formatted ? .source : .formatted
+          } label: {
+            mode == .formatted
+              ? Label("Show source", systemImage: "chevron.left.forwardslash.chevron.right")
+              : Label("Show formatted", systemImage: "text.alignleft")
           }
-          Divider()
-          Button("New note", systemImage: "square.and.pencil") { library.action = .note }.disabled(
-            library.locked)
-          Button("Rename or move", systemImage: "folder") { library.action = .move }.disabled(
-            library.locked)
-          Button("Paste image", systemImage: "photo") {
-            if let bytes = CairnTextView.clipboardImage() {
-              paste(bytes)
-            } else {
-              status = "Copy an image first."
-            }
-          }.disabled(busy || original == nil)
-          if bodyText.contains("|") {
-            Button("View tables", systemImage: "tablecells") {
-              tables = markdownTables(source: bodyText)
-              if tables.isEmpty {
-                status = "No Markdown tables found."
-              } else {
-                showingTables = true
-              }
-            }
-          }
-          Menu("Links", systemImage: "link") {
-            ForEach(links, id: \.start) { link in Button(link.target) { follow(link) } }
-          }.disabled(links.isEmpty)
-          let incoming = library.index.backlinks(path)
-          Menu("Backlinks (\(incoming.count))", systemImage: "arrow.uturn.backward") {
-            ForEach(incoming, id: \.self) { name in Button(name) { library.navigate(name) } }
-          }.disabled(incoming.isEmpty || library.locked)
-          Button("Move to Trash", systemImage: "trash", role: .destructive) { confirmTrash = true }
-            .disabled(library.locked)
-          if dirty {
-            Divider()
-            Button("Discard changes", systemImage: "trash", role: .destructive) {
-              read(discard: true)
-            }
-            .disabled(busy)
-          }
-        } label: {
-          Label("Note options", systemImage: "line.3.horizontal")
-        }
-        .menuIndicator(.hidden)
+        #endif
       }
+      ToolbarItem(placement: .primaryAction) { linksMenu }
+      ToolbarItem(placement: .primaryAction) {
+        Button(
+          "Save", systemImage: dirty ? "square.and.arrow.down.fill" : "square.and.arrow.down"
+        ) {
+          save()
+        }
+        .keyboardShortcut("s")
+        .disabled(!dirty || busy)
+        .help(dirty ? "Save (⌘S)" : "No unsaved changes")
+      }
+      ToolbarItem(placement: .primaryAction) { moreMenu }
     }
     .sheet(isPresented: $showingTables) { TableViewer(tables: tables) }
     .onAppear {
@@ -163,6 +122,145 @@ struct NoteView: View {
         }.frame(minWidth: 300, minHeight: 320)
       }
     }
+  }
+
+  private var linksMenu: some View {
+    let incoming = library.index.backlinks(path)
+    return Menu {
+      Section("Links in this note") {
+        if links.isEmpty { Text("None") }
+        ForEach(links, id: \.start) { link in
+          Button(link.target, systemImage: link.embed ? "photo" : "arrow.up.right") {
+            follow(link)
+          }
+        }
+      }
+      Section("Backlinks") {
+        if incoming.isEmpty { Text("None") }
+        ForEach(incoming, id: \.self) { name in
+          Button(name, systemImage: "arrow.uturn.backward") { library.navigate(name) }
+            .disabled(library.locked)
+        }
+      }
+    } label: {
+      Label("Links (\(links.count + incoming.count))", systemImage: "link")
+    }
+    .help("Links and backlinks")
+  }
+
+  private var moreMenu: some View {
+    Menu {
+      Button("New note", systemImage: "square.and.pencil") { library.action = .note }
+        .disabled(library.locked)
+      Button("Rename or move…", systemImage: "folder") { library.action = .move }
+        .disabled(library.locked)
+      Divider()
+      Button("Paste image", systemImage: "photo") {
+        if let bytes = CairnTextView.clipboardImage() {
+          paste(bytes)
+        } else {
+          status = "Copy an image first."
+        }
+      }.disabled(busy || original == nil)
+      if bodyText.contains("|") {
+        Button("View tables", systemImage: "tablecells") {
+          tables = markdownTables(source: bodyText)
+          if tables.isEmpty {
+            status = "No Markdown tables found."
+          } else {
+            showingTables = true
+          }
+        }
+      }
+      if sample {
+        Button("Sync sample", systemImage: "arrow.triangle.2.circlepath") {
+          Task { await sync() }
+        }
+        .disabled(original == nil || busy || dirty)
+      }
+      Divider()
+      if dirty {
+        Button("Discard changes", systemImage: "arrow.uturn.backward", role: .destructive) {
+          read(discard: true)
+        }
+        .disabled(busy)
+      }
+      Button("Move to Trash", systemImage: "trash", role: .destructive) { confirmTrash = true }
+        .disabled(library.locked)
+    } label: {
+      Label("More", systemImage: "ellipsis.circle")
+    }
+    .help("More note actions")
+  }
+
+  private var attachments: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      Divider()
+      ScrollView(.horizontal, showsIndicators: false) {
+        HStack(spacing: 10) {
+          ForEach(images, id: \.self) { name in
+            Button {
+              previewImage = name
+            } label: {
+              VStack(spacing: 4) {
+                LocalImage(disk: disk, path: name)
+                  .frame(width: 72, height: 56)
+                  .background(Color.secondary.opacity(0.08))
+                  .clipShape(RoundedRectangle(cornerRadius: 6))
+                  .overlay(
+                    RoundedRectangle(cornerRadius: 6).strokeBorder(.secondary.opacity(0.25)))
+                Text((name as NSString).lastPathComponent)
+                  .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                  .frame(width: 72)
+              }
+            }
+            .buttonStyle(.plain)
+            .help("Preview " + name)
+          }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+      }
+    }
+  }
+
+  private var statusIcon: (String, Color) {
+    if busy || library.loading { return ("arrow.triangle.2.circlepath", .secondary) }
+    if dirty { return ("circle.fill", .orange) }
+    if original == nil { return ("exclamationmark.triangle.fill", .yellow) }
+    return ("checkmark.circle.fill", .green)
+  }
+
+  private var words: Int {
+    var count = 0
+    var inWord = false
+    for scalar in bodyText.unicodeScalars {
+      let space = CharacterSet.whitespacesAndNewlines.contains(scalar)
+      if !space && !inWord { count += 1 }
+      inWord = !space
+    }
+    return count
+  }
+
+  private var footer: some View {
+    VStack(spacing: 0) {
+      Divider()
+      HStack(spacing: 6) {
+        Image(systemName: statusIcon.0).foregroundStyle(statusIcon.1)
+          .imageScale(.small)
+        Text(status).lineLimit(1).truncationMode(.middle)
+        Spacer(minLength: 12)
+        Text("\(words) words").monospacedDigit()
+        Text("·")
+        Text(mode == .formatted ? "Formatted" : "Source")
+      }
+      .font(.caption)
+      .foregroundStyle(.secondary)
+      .padding(.horizontal, 16)
+      .padding(.vertical, 6)
+    }
+    .background(.bar)
+    .accessibilityElement(children: .combine)
   }
 
   func activate(_ offset: Int) -> Bool {
@@ -306,6 +404,14 @@ struct NoteView: View {
 }
 
 extension View {
+  @ViewBuilder func navigationSubtitleOnMac(_ subtitle: String) -> some View {
+    #if os(macOS)
+      navigationSubtitle(subtitle)
+    #else
+      self
+    #endif
+  }
+
   @ViewBuilder func navigationBarBackButtonHiddenOnMobile(_ hidden: Bool) -> some View {
     #if os(iOS)
       navigationBarBackButtonHidden(hidden)

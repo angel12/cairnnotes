@@ -100,14 +100,25 @@ struct Workspace: View {
           if !library.index.drafts.isEmpty {
             Section("Recovered drafts") {
               ForEach(library.index.drafts, id: \.path) { draft in
-                Button(draft.path) { library.navigate(draft.path) }
+                Button {
+                  library.navigate(draft.path)
+                } label: {
+                  Label(noteName(draft.path), systemImage: "exclamationmark.arrow.circlepath")
+                    .foregroundStyle(.orange)
+                }
+                .buttonStyle(.plain)
               }
             }
           }
-          Section("Notes") {
+          Section {
             OutlineGroup(library.index.tree, children: \.children) { node in
               if node.children != nil {
-                Label(node.label, systemImage: "folder").contextMenu {
+                Label {
+                  Text(node.label)
+                } icon: {
+                  Image(systemName: "folder").foregroundStyle(.tint)
+                }
+                .contextMenu {
                   Button("New note here") {
                     library.search = ""
                     prefix = node.id + "/"
@@ -118,11 +129,26 @@ struct Workspace: View {
                 row(node.id, label: node.label)
               }
             }
+          } header: {
+            vaultHeader
           }
         } else {
-          Section("Search results") {
-            ForEach(library.index.search(library.search), id: \.self) { path in
-              row(path, label: path)
+          let results = library.index.search(library.search)
+          Section(results.isEmpty ? "No matches" : "\(results.count) matches") {
+            ForEach(results, id: \.self) { path in
+              NavigationLink(value: path) {
+                Label {
+                  VStack(alignment: .leading, spacing: 1) {
+                    Text(noteName(path))
+                    let folder = (path as NSString).deletingLastPathComponent
+                    if !folder.isEmpty {
+                      Text(folder).font(.caption).foregroundStyle(.secondary)
+                    }
+                  }
+                } icon: {
+                  Image(systemName: "doc.text")
+                }
+              }
             }
           }
         }
@@ -130,26 +156,24 @@ struct Workspace: View {
       .overlay { if library.loading { ProgressView("Opening vault…") } }
       .disabled(library.locked)
       .navigationTitle(library.root?.lastPathComponent ?? "Cairn")
-      .searchable(text: $library.search, prompt: "Search names and text")
-      .toolbar {
-        Button("New note", systemImage: "square.and.pencil") { library.action = .note }
-          .keyboardShortcut("n").disabled(library.locked || library.root == nil)
-        Menu {
-          Button("Open vault", systemImage: "folder") { picking = true }
-          Button("Sample vault", systemImage: "mountain.2") { library.open(library.demo) }
-          if let root = library.root {
-            Divider()
-            Button("New folder", systemImage: "folder.badge.plus") { library.action = .folder }
-            Button("Refresh", systemImage: "arrow.clockwise") {
-              library.open(root, select: library.selection)
-            }.keyboardShortcut("r")
-            Button("Trash", systemImage: "trash") { library.action = .trash }
-            Button("Vault report", systemImage: "info.circle") { library.action = .report }
+      .navigationSplitViewColumnWidth(min: 240, ideal: 270, max: 400)
+      .searchable(text: $library.search, placement: .sidebar, prompt: "Search notes")
+      #if os(macOS)
+        .safeAreaInset(edge: .bottom, spacing: 0) { sidebarBar }
+      #else
+        // iOS floats search at the bottom, so vault controls go in the top bar.
+        .toolbar {
+          ToolbarItemGroup(placement: .topBarTrailing) {
+            Menu {
+              vaultMenuItems
+            } label: {
+              Label("Vault options", systemImage: "folder.badge.gearshape")
+            }
+            .disabled(library.locked)
+            newNoteButton
           }
-        } label: {
-          Label("Vault options", systemImage: "folder.badge.gearshape")
-        }.disabled(library.locked)
-      }
+        }
+      #endif
     } detail: {
       if let root = library.root, let path = library.selection, library.index.paths.contains(path) {
         NoteView(
@@ -158,9 +182,17 @@ struct Workspace: View {
         )
         .id(library.revision.uuidString + path)
       } else {
-        ContentUnavailableView(
-          "Choose a note", systemImage: "mountain.2",
-          description: Text("Open a folder or create a note to begin."))
+        ContentUnavailableView {
+          Label("No note selected", systemImage: "mountain.2")
+        } description: {
+          Text("Pick a note from the sidebar, or open a folder of Markdown files.")
+        } actions: {
+          if library.root == nil {
+            Button("Open vault…") { picking = true }
+          } else {
+            Button("New note") { library.action = .note }.disabled(library.locked)
+          }
+        }
       }
     }
     .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
@@ -187,6 +219,75 @@ struct Workspace: View {
   func row(_ path: String, label: String) -> some View {
     NavigationLink(value: path) { Label(label, systemImage: "doc.text") }
   }
+
+  func noteName(_ path: String) -> String {
+    ((path as NSString).lastPathComponent as NSString).deletingPathExtension
+  }
+
+  private var vaultHeader: some View {
+    HStack(spacing: 6) {
+      Text(library.root == library.demo ? "Sample vault" : "Notes")
+      Spacer()
+      if library.root != nil {
+        Text("\(library.index.paths.count)").monospacedDigit()
+      }
+    }
+  }
+
+  @ViewBuilder private var vaultMenuItems: some View {
+    Button("Open vault…", systemImage: "folder") { picking = true }
+    Button("Sample vault", systemImage: "mountain.2") { library.open(library.demo) }
+    if let root = library.root {
+      Divider()
+      Button("New folder", systemImage: "folder.badge.plus") { library.action = .folder }
+      Button("Refresh", systemImage: "arrow.clockwise") {
+        library.open(root, select: library.selection)
+      }.keyboardShortcut("r")
+      Button("Trash", systemImage: "trash") { library.action = .trash }
+      Button("Vault report", systemImage: "info.circle") { library.action = .report }
+    }
+  }
+
+  private var newNoteButton: some View {
+    Button {
+      library.action = .note
+    } label: {
+      Label("New note", systemImage: "square.and.pencil")
+    }
+    .keyboardShortcut("n")
+    .disabled(library.locked || library.root == nil)
+    .help("New note (⌘N)")
+  }
+
+  /// Mac: vault actions live at the foot of the sidebar so they stay visible at any
+  /// sidebar width instead of collapsing into the toolbar overflow.
+  private var sidebarBar: some View {
+    VStack(spacing: 0) {
+      Divider()
+      HStack(spacing: 4) {
+        Menu {
+          vaultMenuItems
+        } label: {
+          Label {
+            Text(library.root?.lastPathComponent ?? "Open a vault").lineLimit(1)
+          } icon: {
+            Image(systemName: "mountain.2.fill").foregroundStyle(.tint)
+          }
+          .font(.callout.weight(.medium))
+        }
+        .menuStyle(.button)
+        .buttonStyle(.borderless)
+        .fixedSize(horizontal: true, vertical: false)
+        Spacer(minLength: 4)
+        .help("Vault options")
+        newNoteButton.buttonStyle(.borderless).labelStyle(.iconOnly)
+      }
+      .padding(.horizontal, 12)
+      .padding(.vertical, 8)
+    }
+    .background(.bar)
+    .disabled(library.locked)
+  }
 }
 
 struct VaultSheet: View {
@@ -200,16 +301,26 @@ struct VaultSheet: View {
       Form {
         switch action {
         case .report:
-          Text(
-            "\(library.index.paths.count) notes · \(library.index.folders.count) folders · \(library.index.assets.count) other files"
-          )
-          Text("Only Markdown notes are edited. Hidden settings and plugin files stay untouched.")
-          ForEach(library.index.warnings, id: \.self) { Text($0) }
+          Section {
+            LabeledContent("Notes", value: "\(library.index.paths.count)")
+            LabeledContent("Folders", value: "\(library.index.folders.count)")
+            LabeledContent("Other files", value: "\(library.index.assets.count)")
+          } footer: {
+            Text("Only Markdown notes are edited. Hidden settings and plugin files stay untouched.")
+          }
+          Section(library.index.warnings.isEmpty ? "No warnings" : "Warnings") {
+            ForEach(library.index.warnings, id: \.self) { warning in
+              Label(warning, systemImage: "exclamationmark.triangle")
+                .symbolRenderingMode(.multicolor)
+            }
+          }
         case .trash:
-          if library.index.trash.isEmpty { Text("Trash is empty") }
+          if library.index.trash.isEmpty {
+            Label("Trash is empty", systemImage: "trash").foregroundStyle(.secondary)
+          }
           ForEach(library.index.trash) { entry in
             HStack {
-              Text(entry.path)
+              Label(entry.path, systemImage: "doc.text")
               Spacer()
               Button("Restore") {
                 library.perform { disk in
@@ -224,11 +335,16 @@ struct VaultSheet: View {
           Text("Use / for nested folders. Missing folders will be created.").foregroundStyle(
             .secondary)
           if let plan {
-            Text("Move to \(plan.to) and update links in \(plan.changes.count) files.")
-            ForEach(plan.changes, id: \.path) { Text($0.path) }
+            Section {
+              ForEach(plan.changes, id: \.path) { Label($0.path, systemImage: "link") }
+            } header: {
+              Text("Move to \(plan.to) and update links in \(plan.changes.count) files")
+            }
           }
         }
-        if let error = library.error { Text(error).foregroundStyle(.red) }
+        if let error = library.error {
+          Label(error, systemImage: "xmark.octagon.fill").foregroundStyle(.red)
+        }
       }
       .formStyle(.grouped)
       .navigationTitle(action.rawValue)
