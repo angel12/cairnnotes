@@ -63,3 +63,13 @@ fn preserves_unrelated_bytes() {
     );
     assert!(merge(&after.bytes, &[255]).is_err());
 }
+
+#[test]
+fn diagnostics_include_context_and_cause() {
+    let path = "tests/fixtures/no-such-vault";
+    let message = scan(path).unwrap_err().to_string();
+    assert!(message.contains(path));
+    assert!(message.contains(&std::fs::metadata(path).unwrap_err().to_string()));
+    let error = merge(SEED, &[255]).unwrap_err().to_string();
+    assert!(error.contains("decoding 1 bytes: "));
+}

@@ -86,3 +86,44 @@ enum SampleSync {
     return try merge(state: local.bytes, remote: data)
   }
 }
+
+/// The file and Yrs checkpoint live in different directories. Keep the exact
+/// remote operations until BOTH replacements have completed, even across restart.
+struct SampleStore {
+  let file: NoteFile
+  let state: URL
+  private var journal: URL { state.appendingPathExtension("pending") }
+  var pending: Bool { FileManager.default.fileExists(atPath: journal.path) }
+
+  private struct Pending: Codable {
+    let before: Data
+    let update: Data
+  }
+
+  func prepare(original: Data, seed: URL) throws -> Replica {
+    guard !pending, try file.read() == original else { throw NoteError.changed }
+    let input = FileManager.default.fileExists(atPath: state.path) ? state : seed
+    guard let text = String(data: original, encoding: .utf8) else { throw NoteError.invalidText }
+    let local = try edit(state: Data(contentsOf: input), body: text, name: "Welcome.md")
+    // A dropped response must retry the same operation IDs.
+    try local.bytes.write(to: state, options: .atomic)
+    return local
+  }
+
+  func stage(_ remote: Replica, expecting original: Data) throws {
+    guard !pending, try file.read() == original else { throw NoteError.changed }
+    let transaction = Pending(before: original, update: remote.bytes)
+    try JSONEncoder().encode(transaction).write(to: journal, options: .atomic)
+  }
+
+  @discardableResult func resume() throws -> Data? {
+    guard pending else { return nil }
+    let transaction = try JSONDecoder().decode(Pending.self, from: Data(contentsOf: journal))
+    let replica = try merge(state: Data(), remote: transaction.update)
+    let after = Data(replica.body.utf8)
+    if try file.read() != after { try file.replace(after, expecting: transaction.before) }
+    try transaction.update.write(to: state, options: .atomic)
+    try FileManager.default.removeItem(at: journal)
+    return after
+  }
+}

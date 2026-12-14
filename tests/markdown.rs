@@ -63,3 +63,20 @@ fn table_cells_preserve_escaped_pipes() {
     assert_eq!(tables[0][0], ["Name", "Task"]);
     assert_eq!(tables[0][1], ["Camp", "a|b"]);
 }
+
+#[test]
+fn sparse_offsets_cross_surrogates_and_nested_boundaries() {
+    for n in 252..=258 {
+        let text = format!("{}🌲 **山 *{}***", "a".repeat(n), "é".repeat(260));
+        assert_eq!(
+            parts(&text, Style::Emphasis),
+            [format!("*{}*", "é".repeat(260))]
+        );
+        assert_eq!(
+            parts(&text, Style::Strong),
+            [format!("**山 *{}***", "é".repeat(260))]
+        );
+    }
+    let text = format!("{} **end**", "a".repeat(1_000_000));
+    assert_eq!(parts(&text, Style::Strong), ["**end**"]);
+}

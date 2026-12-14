@@ -25,14 +25,14 @@ Preparation generates the Swift bindings, Rust libraries and Xcode project. Repe
 - **☰ Note options** switches between editable Source and Formatted modes. Formatted reveals Markdown on the active line. Both modes share the same text buffer. Use **Save** or ⌘S before navigating. Discard reloads the file from disk.
 - **Links** and **Backlinks** navigate between notes. Tap an internal link or task marker in Formatted mode. Switch to Source to edit the syntax. Use **View tables** to inspect Markdown tables in a grid.
 - **Paste image** or ordinary image paste stores a PNG beside the note and inserts an Obsidian embed. Formatted mode displays a thumbnail strip. Tap a thumbnail for a larger view. The attachment is written immediately and stays on disk if you discard the text.
-- **Rename or move** previews which files need link updates. Use a vault-relative destination. **Move to Trash** stores a note under a unique folder inside `.trash/Cairn`. Restore preserves its original path and refuses to overwrite a replacement.
-- **Draft recovery** writes unsaved text to local Application Support. Reopen the same vault to recover after quitting. A conflicting external save produces a separate recovered copy. Drafts and the move journal contain plaintext. Maintain independent backups.
+- **Rename or move** previews which files need link updates. Use a vault-relative destination. Cairn keeps wikilinks that still resolve and uses the shortest unique suffix when rewriting them. Relative Markdown links to attachments move with the note. **Move to Trash** stores a note under a unique folder inside `.trash/Cairn`. Restore preserves its original path and refuses to overwrite a replacement.
+- **Draft recovery** writes unsaved text to local Application Support after a 350 ms typing pause and flushes pending changes when the app becomes inactive. An abrupt exit before the checkpoint can lose recent edits. Reopen the same vault to recover after quitting. A conflicting external save produces a separate recovered copy. The vault report identifies unreadable drafts, skipped folders and interrupted moves. Cairn keeps conflicting move records as `.unresolved` files alongside the drafts so you can review missed link updates. These files contain plaintext. Maintain independent backups.
 
 ## Limits
 
 Refresh after external edits. The search index is rebuilt in memory and ignores hidden folders. Link rewrites cover resolved inline Markdown links and wikilinks. Check ambiguous names, reference-style links, plugin expressions and links inside structured files manually. Tables are edited as Markdown. No plugin code runs. Physical-device, real cloud-provider and assistive-technology validation remain open.
 
-**Sync sample** applies only to Welcome in the bundled sample. Start `target/debug/relay` after running the checks below. The relay is loopback-only, in-memory, unencrypted and unauthenticated. It is unsuitable for personal data. General vault sync is planned for Phase 2.
+**Sync sample** applies only to Welcome in the bundled sample. Interrupted updates are retried from a local journal when the sample opens. If Welcome changed externally, Cairn keeps both versions and reports the pending sync. Start `target/debug/relay` after running the checks below. The relay is loopback-only, in-memory, unencrypted and unauthenticated. It is unsuitable for personal data. General vault sync is planned for Phase 2.
 
 ## Verification
 

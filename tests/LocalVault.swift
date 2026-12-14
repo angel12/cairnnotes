@@ -4,7 +4,8 @@ import Foundation
 @main struct LocalProbe {
   static func main() throws {
     let root = URL(fileURLWithPath: CommandLine.arguments[1])
-    let disk = VaultDisk(root: root)
+    let disk = VaultDisk(
+      root: root, recoveryRoot: root.deletingLastPathComponent().appending(path: "Recovery"))
     let path = "Welcome.md"
     let file = try disk.file(path)
     let before = try file.read()
@@ -17,7 +18,9 @@ import Foundation
       try Data().write(to: root.deletingLastPathComponent().appending(path: "ready"))
       while true { Thread.sleep(forTimeInterval: 60) }
     }
-    let drafts = try disk.drafts()
+    var warnings: [String] = []
+    let drafts = disk.drafts(warnings: &warnings)
+    precondition(warnings.isEmpty)
     guard let draft = drafts.first, try disk.recover(draft) == path,
       draft.body.contains("Recovered after restart")
     else { throw NoteError.changed }
@@ -31,7 +34,7 @@ import Foundation
     guard let entry = trash.first else { throw NoteError.changed }
     try disk.restore(entry)
     let index = try VaultIndex(disk)
-    guard let links = index.links[path], links.first?.target == "Routes/Base camp#Map",
+    guard let links = index.links[path], links.first?.target == "Base camp#Map",
       index.backlinks(renamed) == [path], let last = links.last,
       let attachment = index.target(last, from: path),
       try disk.file(attachment).read() == disk.file("Flag.png").read()

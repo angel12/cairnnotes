@@ -24,3 +24,5 @@ png, = vault.glob("Image-*.png")
 assert hashlib.sha256(png.read_bytes()).digest() == hashlib.sha256(
     Path("tests/fixtures/Vault/Flag.png").read_bytes()).digest()
 print("Local vault:", vault)
+assert (root / "Recovery").is_dir()
+assert not list((root / "Recovery").rglob("*.draft"))

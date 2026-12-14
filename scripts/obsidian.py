@@ -22,9 +22,9 @@ if local:
     assert re.fullmatch(r"Image-[A-F0-9-]{36}\.png", image.name)
     assert image.read_bytes() == (fixture / "Flag.png").read_bytes()
     expected = (fixture / "Welcome.md").read_bytes().replace(
-        b"North/Camp#Map", b"Routes/Base camp#Map")
+        b"North/Camp#Map", b"Base camp#Map")
     expected += f"\nRecovered after restart\n\n![[{image.name}]]\n".encode()
-    tokens.extend([b"Routes/Base camp#Map", image.name.encode()])
+    tokens.extend([b"Base camp#Map", image.name.encode()])
 else:
     tokens.append(b"North/Camp#Map")
 if merged != expected:
@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory() as temp:
     if local:
         moved = Path("Routes/Base camp.md")
         assert (source / moved).read_bytes() == (fixture / "North/Camp.md").read_bytes().replace(
-            b"[[Camp]]", b"[[Routes/Base camp]]")
+            b"[[Camp]]", b"[[Base camp]]")
         (vault / "North/Camp.md").unlink()
         (vault / moved).parent.mkdir()
         shutil.copyfile(source / moved, vault / moved)
