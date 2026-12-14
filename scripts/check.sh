@@ -1,0 +1,15 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export PATH="$(dirname "$(rustup which cargo)"):$PATH"
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-features
+cargo doc --no-deps
+cargo build --features relay --bin relay
+swiftc -Xcc "-fmodule-map-file=$PWD/Generated/cairnFFI.modulemap" Generated/cairn.swift apps/apple/NoteFile.swift tests/Exchange.swift target/debug/libcairn.a -o target/exchange
+python3 tests/reconnect.py
+(cd tests/fixtures/Vault && shasum -a 256 -c ../hashes.txt)
+mkdir -p build
+swiftc -Xcc "-fmodule-map-file=$PWD/Generated/cairnFFI.modulemap" Generated/cairn.swift apps/apple/{NoteFile,VaultDisk,VaultIndex}.swift tests/LocalVault.swift target/debug/libcairn.a -o target/local-probe
+python3 tests/recovery.py

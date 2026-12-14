@@ -1,0 +1,52 @@
+# Product roadmap
+
+## Current status
+
+Phase 1 is complete for the local alpha on macOS and the iPhone and iPad simulators. The [user guide](../README.md) lists supported operations and limits. The local recovery probe kills a writer after checkpointing, recovers its draft, moves and restores a linked note, and verifies the pasted image hash. Obsidian 1.13.7 indexed the updated links and preserved all nine content files. The paired tests separately verify the sample sync experiment.
+
+The next milestone is private vault sync. General sync, physical-device validation, live cloud-provider checks, spoken dictation and VoiceOver testing remain open. Current local search uses an in-memory snapshot and manual refresh for external changes.
+
+## What counts as a replacement
+
+A person can point Cairn at an existing vault, keep their folder structure and links, and switch back to Obsidian without exporting. Local use requires neither an account nor a server. Sync is a built-in option using a separate Cairn server. No particular community plugin is required for the first release.
+
+Track three promises independently for every format. Can we **preserve** it untouched, **display** it correctly, and **edit** it safely? Opening a vault must never imply permission to reformat it. Show a compatibility report before the first edit, including unsupported file types, ambiguous paths, unavailable files and detected plugin dependencies. Never run vault-provided scripts.
+
+[Obsidian’s storage model](https://help.obsidian.md/data-storage), [link syntax](https://help.obsidian.md/links) and [core plugin list](https://help.obsidian.md/plugins) are the starting inventory. Record the Obsidian version used for each comparison. These are targets, not claims of current support.
+
+## Delivery sequence
+
+| Milestone | What the user can do | Evidence required to advance |
+| --- | --- | --- |
+| 0 · Feasibility | Open a fixture vault from Finder or Files, edit one note, reopen it on all three Apple platforms | Pass the experiments below before committing to the editor and sync engine |
+| 1 · Local alpha | Browse folders, create, edit, move, trash and restore notes, follow links, search and paste an image offline | Reopen in Obsidian, verify link targets and attachment hashes, recover after forced termination |
+| 2 · Private sync alpha | Connect a Cairn server, pair a second device, sync an entire vault or a selected folder, inspect pending changes and restore a revision | Pass the [sync failure matrix](architecture.md#failure-matrix) on Mac and mobile, including a server restore |
+| 3 · Daily use beta | Use Live Preview, properties, keyboard commands, daily notes, templates, multi-pane navigation and richer search | Complete a week of work on a backed-up vault, compare results in Obsidian and document remaining gaps |
+| 4 · Shared vaults | Invite another person to a folder, choose viewer or editor, see live changes and revoke access | Verify membership changes offline and online, key rotation if encrypted, and isolation of unshared files |
+| 5 · Broader parity | Work with graphs, Canvas, Bases and advanced workflows | Publish per-feature comparison results and unsupported cases before claiming parity |
+
+After the local alpha, run the core tests on Windows and Linux and build a Kotlin binding smoke test. Choose desktop shells after measuring editor portability. Avoid tying the other clients to Apple services.
+
+## Compatibility backlog
+
+| Area | First useful behavior | Further parity work |
+| --- | --- | --- |
+| Vault | Plain Markdown and attachments, external edits, multiple vaults, preserve hidden settings | Read selected Obsidian preferences with consent, configurable attachment locations, excluded paths, file recovery |
+| Editor | Source and reading views, headings, lists, tasks, code, quotes, tables, undo, find and replace | Live Preview, folding, multi-cursor, Vim mode, callouts, comments, footnotes, math, diagrams and HTML with safe rendering |
+| Connections | Wikilinks, Markdown links, aliases, heading and block targets, image embeds, backlinks, rename preview | Transclusion with cycle detection, outgoing and unlinked mentions, local and global graphs |
+| Organization | Quick switcher, full-text search, tags, preserve YAML frontmatter | Typed property editor, nested tags, search operators and embedded queries, bookmarks, outline and history |
+| Workspace | Command palette, shortcuts, tabs, Mac split panes, iPhone navigation stack, iPad sidebar and keyboard | Saved layouts, pop-out windows, personalized toolbars, themes, accessibility and shortcut customization |
+| Capture | Create note from selection or share sheet, attach files and open PDFs | Daily notes, templates, unique note creator, audio, PDF annotations and deep links |
+| Structured files | Preserve .canvas and .base byte-for-byte and warn on unsupported edits | [JSON Canvas](https://jsoncanvas.org/) viewer then editor, [Bases](https://help.obsidian.md/bases) views, filters and formulas with round-trip tests |
+| Extensions | Retain plugin data, fenced blocks, snippets and theme files without execution | Prioritize actual workflow gaps. Evaluate an extension API separately from compatibility with third-party Obsidian JavaScript |
+| Other services | Local history and Cairn sync | Evaluate publishing, slides, web viewer and import/export independently. No dependency on Obsidian hosted services |
+
+## First engineering iteration
+
+1. Create a synthetic vault with duplicate basenames, mixed link styles, relative URLs, nested tags, YAML comments, unknown plugin syntax, Unicode filenames, CRLF, a Canvas, a Base and binary attachments. Record hashes and expected link destinations in a test directory outside the vault.
+2. Build a read-only Rust scanner and Swift file-access adapter. Open the same fixture on Mac, iPhone and iPad. Test permission loss, cloud placeholders and relaunch. A scan must change zero bytes.
+3. Prototype native attributed-text editing on a long note. Verify composed input, emoji, dictation, selection, undo, VoiceOver and switching source/preview without moving the caret. Editing a single word must leave unrelated bytes intact. Benchmark a CodeMirror 6 web view only if native editing falls short.
+4. Run two headless clients against a disposable Cairn server. Disconnect both, edit the same paragraph, rename the note, restart one client and reconnect in both orders. Compare text, file identity and disk contents. Repeat with an external file edit.
+5. Connect the Apple prototype to that server. Demonstrate the README scenario in separate local vault copies. Record failures and architectural decisions before expanding the UI.
+
+Use synthetic 1k and 10k note vaults for cold indexing, warm launch, search latency, peak memory, battery and reconnect traffic. Record device, OS and dataset with results. Set release thresholds from measured baselines. Test on physical mobile devices before beta.

@@ -1,0 +1,121 @@
+import XCTest
+
+@testable import Cairn
+
+#if os(macOS)
+  import AppKit
+#else
+  import UIKit
+#endif
+
+final class NativeTests: XCTestCase {
+  func testVault() throws {
+    let fixture = try XCTUnwrap(Bundle.main.resourceURL).appending(path: "Vault")
+    let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.copyItem(at: fixture, to: dir)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let file = NoteFile(root: dir, url: dir.appending(path: "North/Camp.md"))
+    let original = try file.read()
+    XCTAssertEqual(try scan(root: dir.path).count, 5)
+    XCTAssertEqual(try file.read(), original)
+    let expected = Data("# Map\r\n\r\nVisit [[Camp]] and [[Welcome]].\r\n".utf8)
+    try file.replace(expected, expecting: original)
+    XCTAssertThrowsError(try file.replace(original, expecting: original))
+    XCTAssertEqual(try file.read(), expected)
+    try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: file.url.path)
+    XCTAssertThrowsError(try file.read())
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.url.path)
+    XCTAssertEqual(try file.read(), expected)
+    try FileManager.default.removeItem(at: file.url)
+    XCTAssertThrowsError(try file.replace(original, expecting: expected))
+    try FileManager.default.createSymbolicLink(
+      at: file.url, withDestinationURL: dir.appending(path: "Welcome.md"))
+    XCTAssertThrowsError(try file.read())
+    XCTAssertThrowsError(try NoteFile.check(readable: false, download: nil))
+    XCTAssertThrowsError(try NoteFile.check(readable: true, download: .notDownloaded))
+    XCTAssertNoThrow(try NoteFile.check(readable: true, download: .current))
+  }
+
+  @MainActor func testLongNote() throws {
+    let text = String(repeating: "## Café 🏔️\r\nA [[link]] and **bold**.\r\n", count: 5000)
+    let range = (text as NSString).range(of: "Café", options: .backwards)
+    let expected = (text as NSString).replacingCharacters(in: range, with: "東京🌲")
+    let start = Date()
+    let view = SourceEditor.makeSource()
+    #if os(macOS)
+      let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 500, height: 500), styleMask: .titled,
+        backing: .buffered, defer: false)
+      window.contentView = view
+      window.makeFirstResponder(view)
+      XCTAssertEqual(view.accessibilityLabel(), "Markdown source")
+      view.string = text
+      view.setSelectedRange(range)
+      view.setMarkedText(
+        "とうきょう", selectedRange: NSRange(location: 5, length: 0), replacementRange: range)
+      XCTAssertTrue(view.hasMarkedText())
+      view.insertText("東京🌲", replacementRange: view.markedRange())
+      XCTAssertEqual(Data(view.string.utf8), Data(expected.utf8))
+      let caret = view.selectedRange()
+      view.isEditable = false
+      view.isEditable = true
+      XCTAssertEqual(view.selectedRange(), caret)
+      let undo = try XCTUnwrap(view.undoManager)
+      view.breakUndoCoalescing()
+      undo.removeAllActions()
+      view.insertText("!", replacementRange: caret)
+      undo.undo()
+      XCTAssertEqual(Data(view.string.utf8), Data(expected.utf8))
+    #else
+      let window = try XCTUnwrap(
+        UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first?.keyWindow)
+      view.frame = window.bounds
+      window.addSubview(view)
+      defer { view.removeFromSuperview() }
+      view.becomeFirstResponder()
+      XCTAssertEqual(view.accessibilityLabel, "Markdown source")
+      view.text = text
+      view.selectedRange = range
+      view.setMarkedText("とうきょう", selectedRange: NSRange(location: 5, length: 0))
+      XCTAssertNotNil(view.markedTextRange)
+      view.insertText("東京🌲")
+      XCTAssertEqual(Data(view.text.utf8), Data(expected.utf8))
+      let caret = view.selectedRange
+      view.isEditable = false
+      view.isEditable = true
+      XCTAssertEqual(view.selectedRange, caret)
+      view.becomeFirstResponder()
+      let undo = try XCTUnwrap(view.undoManager)
+      undo.removeAllActions()
+      view.insertText("!")
+      undo.undo()
+      XCTAssertEqual(Data(view.text.utf8), Data(expected.utf8))
+    #endif
+    print("Native text test, \(text.utf8.count) bytes, \(Date().timeIntervalSince(start)) seconds")
+  }
+}
+
+#if os(iOS)
+  private final class TestPhrase: UIDictationPhrase {
+    override var text: String { "Trail journal" }
+    override var alternativeInterpretations: [String]? { ["Trail journals"] }
+  }
+
+  extension NativeTests {
+    @MainActor func testDictationResult() throws {
+      let editor = SourceEditor.makeSource()
+      let window = try XCTUnwrap(
+        UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first?.keyWindow)
+      window.addSubview(editor)
+      defer { editor.removeFromSuperview() }
+      editor.becomeFirstResponder()
+      // UITextInput's phrase API is optional. UIKit otherwise inserts the best transcript.
+      let input: UITextInput = editor
+      let phrase = TestPhrase()
+      if input.insertDictationResult?([phrase]) == nil {
+        input.insertText(phrase.text)
+      }
+      XCTAssertEqual(editor.text, "Trail journal")
+    }
+  }
+#endif

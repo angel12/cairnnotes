@@ -1,0 +1,7 @@
+/target/
+/build/
+/Generated/
+*.xcodeproj/
+.DS_Store
+__pycache__/
+*.xcuserstate

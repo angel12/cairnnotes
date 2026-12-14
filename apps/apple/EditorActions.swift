@@ -1,0 +1,141 @@
+import SwiftUI
+
+#if os(macOS)
+  final class CairnTextView: NSTextView {
+    var pasteImage: ((Data) -> Void)?
+    var activate: ((Int) -> Bool)?
+    override func paste(_ sender: Any?) {
+      if let pasteImage, let bytes = Self.clipboardImage() {
+        pasteImage(bytes)
+        return
+      }
+      super.paste(sender)
+    }
+    static func clipboardImage() -> Data? {
+      let board = NSPasteboard.general
+      if let png = board.data(forType: .png) { return png }
+      guard let tiff = board.data(forType: .tiff) else { return nil }
+      return NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:])
+    }
+    override func mouseDown(with event: NSEvent) {
+      let point = convert(event.locationInWindow, from: nil)
+      if event.clickCount == 1 && !event.modifierFlags.contains(.option)
+        && activate?(characterIndexForInsertion(at: point)) == true
+      {
+        return
+      }
+      super.mouseDown(with: event)
+    }
+  }
+#else
+  final class CairnTextView: UITextView {
+    var pasteImage: ((Data) -> Void)?
+    var activate: ((Int) -> Bool)?
+    static func clipboardImage() -> Data? {
+      UIPasteboard.general.data(forPasteboardType: "public.png")
+        ?? UIPasteboard.general.image?.pngData()
+    }
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+      if action == #selector(paste(_:)), isEditable, UIPasteboard.general.hasImages { return true }
+      return super.canPerformAction(action, withSender: sender)
+    }
+    override func paste(_ sender: Any?) {
+      if let pasteImage, UIPasteboard.general.hasImages, let bytes = Self.clipboardImage() {
+        pasteImage(bytes)
+        return
+      }
+      super.paste(sender)
+    }
+    @objc func hitNote(_ tap: UITapGestureRecognizer) {
+      guard let position = closestPosition(to: tap.location(in: self)) else { return }
+      _ = activate?(offset(from: beginningOfDocument, to: position))
+    }
+  }
+#endif
+
+extension EditorSession {
+  func insert(_ text: String, at range: NSRange? = nil) {
+    #if os(macOS)
+      view.insertText(text, replacementRange: range ?? view.selectedRange())
+    #else
+      if let range { view.selectedRange = range }
+      view.insertText(text)
+    #endif
+  }
+  func reveal(_ fragment: String, in text: String) {
+    let name = fragment.removingPercentEncoding ?? fragment
+    let ns = text as NSString
+    var result: NSRange?
+    ns.enumerateSubstrings(in: NSRange(location: 0, length: ns.length), options: .byLines) {
+      line, range, _, stop in
+      guard let line else { return }
+      let title = line.drop(while: { $0 == "#" }).trimmingCharacters(in: .whitespaces)
+      if (line.hasPrefix("#") && title.caseInsensitiveCompare(name) == .orderedSame)
+        || (name.hasPrefix("^") && line.hasSuffix(name))
+      {
+        result = range
+        stop.pointee = true
+      }
+    }
+    guard let result else { return }
+    #if os(macOS)
+      view.setSelectedRange(result)
+    #else
+      view.selectedRange = result
+    #endif
+    view.scrollRangeToVisible(result)
+  }
+}
+
+struct LocalImage: View {
+  let disk: VaultDisk
+  let path: String
+  @State private var image: Image?
+  var body: some View {
+    Group {
+      if let image {
+        image.resizable().scaledToFit().accessibilityLabel(path)
+      } else {
+        Label(path, systemImage: "photo")
+      }
+    }.task(id: path) {
+      let data = await Task.detached { [disk, path] in try? disk.file(path).read() }.value
+      guard let data else { return }
+      #if os(macOS)
+        image = NSImage(data: data).map { Image(nsImage: $0) }
+      #else
+        image = UIImage(data: data).map { Image(uiImage: $0) }
+      #endif
+    }
+  }
+}
+
+struct TableViewer: View {
+  let tables: [[[String]]]
+  @Environment(\.dismiss) var dismiss
+  var body: some View {
+    NavigationStack {
+      ScrollView([.horizontal, .vertical]) {
+        VStack(alignment: .leading, spacing: 22) {
+          ForEach(tables.indices, id: \.self) { table in
+            let rows = tables[table]
+            Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+              ForEach(rows.indices, id: \.self) { row in
+                GridRow {
+                  ForEach(rows[row].indices, id: \.self) { column in
+                    Text(verbatim: rows[row][column]).fontWeight(row == 0 ? .semibold : .regular)
+                      .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                  }
+                }.background(
+                  row == 0
+                    ? Color.teal.opacity(0.15)
+                    : row.isMultiple(of: 2) ? Color.secondary.opacity(0.06) : Color.clear)
+              }
+            }.overlay(RoundedRectangle(cornerRadius: 6).stroke(.secondary.opacity(0.25)))
+          }
+        }.padding().textSelection(.enabled)
+      }
+      .navigationTitle("Tables").toolbar { Button("Done") { dismiss() } }
+    }.frame(minWidth: 300, minHeight: 300)
+  }
+}

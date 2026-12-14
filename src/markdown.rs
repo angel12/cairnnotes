@@ -1,0 +1,152 @@
+//! Markdown styling with original source offsets for native text systems.
+use pulldown_cmark::{Event, LinkType, Options, Parser, Tag};
+use std::ops::Range;
+
+/// Overlapping styles are applied from outermost to innermost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MarkdownStyle {
+    Heading {
+        level: u8,
+    },
+    Strong,
+    Emphasis,
+    Strike,
+    Code,
+    Metadata,
+    Quote,
+    Link,
+    ListMarker,
+    Task {
+        checked: bool,
+    },
+    /// Syntax that can be visually collapsed outside the edited line.
+    Delimiter,
+}
+
+/// A UTF-16 range into the unmodified Markdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct MarkdownSpan {
+    pub start: u64,
+    pub length: u64,
+    pub style: MarkdownStyle,
+}
+
+/// Recognize Markdown and wikilinks without rendering or rewriting the document.
+#[uniffi::export]
+pub fn markdown_spans(source: &str) -> Vec<MarkdownSpan> {
+    use MarkdownStyle as Style;
+    let options = Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+        | Options::ENABLE_WIKILINKS;
+    // Nested tags revisit bytes. Map once to avoid rescanning every prefix.
+    let mut positions = vec![0u64; source.len() + 1];
+    let mut offset = 0;
+    for (byte, ch) in source.char_indices() {
+        positions[byte] = offset;
+        offset += ch.len_utf16() as u64;
+    }
+    positions[source.len()] = offset;
+    let mut spans = Vec::new();
+    let mut emit = |range: Range<usize>, style| {
+        if !range.is_empty() {
+            spans.push(MarkdownSpan {
+                start: positions[range.start],
+                length: positions[range.end] - positions[range.start],
+                style,
+            });
+        }
+    };
+    for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
+        let raw = &source[range.clone()];
+        let (start, end) = (range.start, range.end);
+        let (style, edge) = match event {
+            Event::Start(Tag::Heading { level, .. }) => {
+                emit(range, Style::Heading { level: level as u8 });
+                let prefix = raw.len() - raw.trim_start_matches('#').len();
+                if prefix > 0
+                    && raw
+                        .as_bytes()
+                        .get(prefix)
+                        .is_some_and(u8::is_ascii_whitespace)
+                {
+                    emit(
+                        start..start + prefix + usize::from(raw.as_bytes()[prefix] == b' '),
+                        Style::Delimiter,
+                    );
+                }
+                continue;
+            }
+            Event::Start(Tag::Strong) => (Style::Strong, 2),
+            Event::Start(Tag::Emphasis) => (Style::Emphasis, 1),
+            Event::Start(Tag::Strikethrough) => {
+                (Style::Strike, if raw.starts_with("~~") { 2 } else { 1 })
+            }
+            Event::Code(_) => (Style::Code, raw.len() - raw.trim_start_matches('`').len()),
+            Event::Start(Tag::CodeBlock(_)) => (Style::Code, 0),
+            Event::Start(Tag::MetadataBlock(_)) => (Style::Metadata, 0),
+            Event::Start(Tag::BlockQuote(_)) => (Style::Quote, 0),
+            Event::Start(Tag::Item) => {
+                if let Some(i) = raw.find(char::is_whitespace) {
+                    emit(start..start + i, Style::ListMarker);
+                }
+                continue;
+            }
+            Event::TaskListMarker(checked) => (Style::Task { checked }, 0),
+            Event::Start(Tag::Link { link_type, .. }) => {
+                emit(range, Style::Link);
+                let label = match link_type {
+                    LinkType::WikiLink { has_pothole } => {
+                        let first = if has_pothole {
+                            raw.find('|').map_or(2, |i| i + 1)
+                        } else {
+                            2
+                        };
+                        Some(first..raw.len() - 2)
+                    }
+                    LinkType::Inline => raw.find("](").map(|i| 1..i),
+                    LinkType::Autolink | LinkType::Email => Some(1..raw.len() - 1),
+                    _ => None,
+                };
+                if let Some(label) = label.filter(|r| !r.is_empty()) {
+                    emit(start..start + label.start, Style::Delimiter);
+                    emit(start + label.end..end, Style::Delimiter);
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        emit(range, style);
+        if edge > 0 && raw.len() > 2 * edge {
+            emit(start..start + edge, Style::Delimiter);
+            emit(end - edge..end, Style::Delimiter);
+        }
+    }
+    spans
+}
+
+/// Extract text cells for the read-only table viewer, ignoring fenced examples.
+#[uniffi::export]
+pub fn markdown_tables(source: &str) -> Vec<Vec<Vec<String>>> {
+    use pulldown_cmark::TagEnd;
+    let options = Options::ENABLE_TABLES | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
+    let mut tables = Vec::new();
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut cell = None;
+    for event in Parser::new_ext(source, options) {
+        match event {
+            Event::Start(Tag::TableCell) => cell = Some(String::new()),
+            Event::Text(text) | Event::Code(text) => {
+                if let Some(value) = cell.as_mut() {
+                    value.push_str(&text)
+                }
+            }
+            Event::End(TagEnd::TableCell) => row.push(cell.take().unwrap_or_default()),
+            Event::End(TagEnd::TableHead | TagEnd::TableRow) => rows.push(std::mem::take(&mut row)),
+            Event::End(TagEnd::Table) => tables.push(std::mem::take(&mut rows)),
+            _ => {}
+        }
+    }
+    tables
+}

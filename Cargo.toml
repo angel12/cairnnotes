@@ -1,0 +1,30 @@
+[package]
+name = "cairn"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["lib", "staticlib", "cdylib"]
+
+[features]
+bindings = ["uniffi/cli"]
+relay = ["dep:axum","dep:tokio"]
+
+[[bin]]
+name = "bindings"
+required-features = ["bindings"]
+
+[[bin]]
+name = "relay"
+required-features = ["relay"]
+
+[dependencies]
+uniffi = "0.32"
+walkdir = "2"
+thiserror = "2"
+yrs = "0.25"
+similar = "2"
+axum = {version="0.8",optional=true}
+tokio = {version="1",features=["macros","rt-multi-thread","net"],optional=true}
+pulldown-cmark = { version = "0.13", default-features = false }
+percent-encoding = "2"

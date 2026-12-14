@@ -1,0 +1,81 @@
+name: Cairn
+settings:
+  base:
+    PRODUCT_BUNDLE_IDENTIFIER: com.cairnnotes.phasezero
+    PRODUCT_NAME: Cairn
+    GENERATE_INFOPLIST_FILE: YES
+    SWIFT_VERSION: "5.0"
+    OTHER_SWIFT_FLAGS: "-Xcc -fmodule-map-file=$(SRCROOT)/Generated/cairnFFI.modulemap"
+    "OTHER_LDFLAGS[sdk=macosx*]": "$(SRCROOT)/target/debug/libcairn.a"
+    "OTHER_LDFLAGS[sdk=iphonesimulator*]": "$(SRCROOT)/target/aarch64-apple-ios-sim/debug/libcairn.a"
+    "OTHER_LDFLAGS[sdk=iphoneos*]": "$(SRCROOT)/target/aarch64-apple-ios/debug/libcairn.a"
+    INFOPLIST_KEY_UILaunchScreen_Generation: YES
+    INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+    INFOPLIST_KEY_UIRequiresFullScreen: NO
+targetTemplates:
+  App:
+    type: application
+    sources:
+      - apps/apple
+      - Generated/cairn.swift
+      - path: tests/fixtures/Vault
+        type: folder
+        buildPhase: resources
+      - path: tests/fixtures/Welcome.yrs
+        buildPhase: resources
+targets:
+  CairnMac:
+    templates: [App]
+    platform: macOS
+    deploymentTarget: "14.0"
+    settings:
+      ENABLE_APP_SANDBOX: YES
+      ENABLE_USER_SELECTED_FILES: readwrite
+      ENABLE_OUTGOING_NETWORK_CONNECTIONS: YES
+  CairnMobile:
+    templates: [App]
+    platform: iOS
+    deploymentTarget: "17.0"
+    settings:
+      TARGETED_DEVICE_FAMILY: "1,2"
+  MacTests:
+    type: bundle.unit-test
+    platform: macOS
+    deploymentTarget: "14.0"
+    sources: [tests/apple]
+    dependencies:
+      - target: CairnMac
+    settings:
+      PRODUCT_NAME: MacTests
+      PRODUCT_BUNDLE_IDENTIFIER: com.cairnnotes.phasezero.mactests
+      TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Cairn.app/Contents/MacOS/Cairn"
+      BUNDLE_LOADER: "$(TEST_HOST)"
+  MobileTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources: [tests/apple]
+    dependencies:
+      - target: CairnMobile
+    settings:
+      PRODUCT_NAME: MobileTests
+      PRODUCT_BUNDLE_IDENTIFIER: com.cairnnotes.phasezero.mobiletests
+      TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Cairn.app/Cairn"
+      BUNDLE_LOADER: "$(TEST_HOST)"
+schemes:
+  CairnMac:
+    build:
+      targets:
+        CairnMac: all
+    test:
+      environmentVariables:
+        CAIRN_RELAY: "$(CAIRN_RELAY_URL)"
+      targets: [MacTests]
+  CairnMobile:
+    build:
+      targets:
+        CairnMobile: all
+    test:
+      environmentVariables:
+        CAIRN_RELAY: "$(CAIRN_RELAY_URL)"
+      targets: [MobileTests]
