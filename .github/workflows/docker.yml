@@ -54,6 +54,16 @@ jobs:
           done
           echo "The container did not answer /healthz within 30 seconds." >&2
           exit 1
+      # The pinned proxy image and the Compose file are part of the documented
+      # deployment too: parse the file, pull the image and validate its config.
+      - name: Check the Compose file and proxy
+        env:
+          CAIRN_HOST: notes.example.org
+        run: |
+          docker compose -f deploy/compose.yaml config --quiet
+          docker compose -f deploy/compose.yaml pull --quiet https
+          docker compose -f deploy/compose.yaml run --rm --no-deps -T https \
+            caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
       - name: Container log
         if: always()
         run: docker logs cairn || true
