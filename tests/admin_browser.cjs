@@ -69,9 +69,9 @@ async function run() {
       close = () => click("Close");
     async function creds(email) {
       await fill("email", email + "@example.net");
-      await fill("password", "only-a-smoke-test");
+      await fill("password", "smoke");
       if (await p.locator("[name=repeat]").count())
-        await fill("repeat", "only-a-smoke-test");
+        await fill("repeat", "smoke");
     }
     try {
       observe();

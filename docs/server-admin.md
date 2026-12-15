@@ -18,7 +18,7 @@ CAIRN_WEB_ORIGIN=http://127.0.0.1:47392 CAIRN_WEB_BOOTSTRAP="$key" \
   cargo run --locked -p cairn-server -- "$demo/log.sqlite" "$demo/grants.json"
 ```
 
-Open <http://127.0.0.1:47392/app/>. Enter the setup key, display name, email and a password of at least 12 characters. The first account is an administrator. Remove the bootstrap variable from the service environment after setup and restart with the same database. The server ignores further setup attempts once any account exists. Keep a second administrator available for password recovery.
+Open <http://127.0.0.1:47392/app/>. Enter the setup key, display name, email and a password of at least 5 characters. The first account is an administrator. Remove the bootstrap variable from the service environment after setup and restart with the same database. The server ignores further setup attempts once any account exists. Keep a second administrator available for password recovery.
 
 For an existing deployment, use its normal start command and set these variables on the sync service.
 
