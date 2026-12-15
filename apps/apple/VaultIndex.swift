@@ -22,6 +22,7 @@ struct VaultIndex {
   var assets: [String] = []
   var text: [String: String] = [:]
   var links: [String: [NoteLink]] = [:]
+  private(set) var sharedNoteNames: [[String]] = []
   var warnings: [String] = []
   var trash: [TrashEntry] = []
   var drafts: [Draft] = []
@@ -46,14 +47,18 @@ struct VaultIndex {
     paths = report.paths
     warnings.append(contentsOf: report.warnings)
     byName = Dictionary(grouping: paths, by: Self.nameKey)
+    sharedNoteNames = byName.keys.sorted().compactMap { key in
+      guard let group = byName[key], group.count > 1 else { return nil }
+      return group.sorted()
+    }
     let known = Set(paths)
     if let items = fm.enumerator(
       at: disk.root, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
       options: [.skipsHiddenFiles], errorHandler: { _, _ in true })
     {
       for case let url as URL in items {
-        let relative = url.pathComponents.dropFirst(disk.root.pathComponents.count).joined(
-          separator: "/")
+        // The enumerator may expand a parent symlink such as /var to /private/var.
+        let relative = url.pathComponents.suffix(items.level).joined(separator: "/")
         guard let flags = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
           flags.isSymbolicLink != true
         else { continue }
@@ -73,9 +78,6 @@ struct VaultIndex {
         continue
       }
       saved(path: path, body: body)
-    }
-    for group in byName.values where group.count > 1 {
-      warnings.append("Duplicate name · " + group.joined(separator: ", "))
     }
     for asset in assets where !Self.isImage(asset) {
       if asset.lowercased().hasSuffix(".canvas") {

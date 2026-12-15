@@ -65,6 +65,31 @@ final class VaultTests: XCTestCase {
       ["Forms/A.md", "Forms/B/C.md"])
   }
 
+  func testEnumerationThroughLinkedParentKeepsPathsRelative() throws {
+    let disk = try fixture()
+    let parent = disk.root.appending(path: ".linked")
+    try FileManager.default.createSymbolicLink(at: parent, withDestinationURL: disk.root)
+    let index = try VaultIndex(VaultDisk(root: parent.appending(path: "North")))
+    XCTAssertEqual(index.paths, ["Camp.md"])
+    XCTAssertFalse(index.assets.contains { $0.hasSuffix("Camp.md") })
+  }
+
+  func testSharedNoteNamesAreGroupedSeparatelyFromWarnings() throws {
+    let disk = try fixture()
+    try disk.create("Template/Day.md")
+    try disk.create("Journal/Day.md")
+    try disk.create("Archive/Day.md")
+    try disk.create("Unreadable.md", data: Data([0xff]))
+    let index = try VaultIndex(disk)
+    XCTAssertEqual(index.sharedNoteNames, [
+      ["North/Camp.md", "South/Camp.md"],
+      ["Archive/Day.md", "Journal/Day.md", "Template/Day.md"],
+    ])
+    XCTAssertFalse(index.warnings.contains { $0.contains("Day.md") || $0.contains("Camp.md") })
+    XCTAssertTrue(index.warnings.contains { $0.contains("Unreadable.md") })
+    XCTAssertEqual(index.backlinks("North/Camp.md"), ["Welcome.md"])
+  }
+
   func testQuickSwitcherRanksNamesBeforeFolders() throws {
     var index = try VaultIndex(fixture())
     XCTAssertEqual(index.quickMatches("  CAMP "), ["North/Camp.md", "South/Camp.md"])

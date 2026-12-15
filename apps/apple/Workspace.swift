@@ -448,6 +448,24 @@ struct VaultSheet: View {
                 .symbolRenderingMode(.multicolor)
             }
           }
+          if !library.index.sharedNoteNames.isEmpty {
+            Section {
+              DisclosureGroup("Shared note names (\(library.index.sharedNoteNames.count))") {
+                ForEach(library.index.sharedNoteNames, id: \.self) { paths in
+                  VStack(alignment: .leading, spacing: 4) {
+                    Text((paths[0] as NSString).lastPathComponent).font(.headline)
+                    ForEach(paths, id: \.self) { path in
+                      Text(path).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                    }
+                  }
+                }
+              }
+            } footer: {
+              Text(
+                "Notes in different folders can share a name. Include the folder path in links to specify which note to open."
+              )
+            }
+          }
         case .trash:
           if library.index.trash.isEmpty {
             Label("Trash is empty", systemImage: "trash").foregroundStyle(.secondary)
