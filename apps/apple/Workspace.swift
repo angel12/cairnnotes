@@ -121,7 +121,7 @@ struct Workspace: View {
                 Button {
                   library.navigate(draft.path)
                 } label: {
-                  Label(noteName(draft.path), systemImage: "exclamationmark.arrow.circlepath")
+                  pathLabel(draft.path, systemImage: "exclamationmark.arrow.circlepath")
                     .foregroundStyle(.orange)
                 }
                 .buttonStyle(.plain)
@@ -154,19 +154,7 @@ struct Workspace: View {
           let results = library.index.search(library.search)
           Section(results.isEmpty ? "No matches" : "\(results.count) matches") {
             ForEach(results, id: \.self) { path in
-              NavigationLink(value: path) {
-                Label {
-                  VStack(alignment: .leading, spacing: 1) {
-                    Text(noteName(path))
-                    let folder = (path as NSString).deletingLastPathComponent
-                    if !folder.isEmpty {
-                      Text(folder).font(.caption).foregroundStyle(.secondary)
-                    }
-                  }
-                } icon: {
-                  Image(systemName: "doc.text")
-                }
-              }
+              NavigationLink(value: path) { pathLabel(path, systemImage: "doc.text") }
             }
           }
         }
@@ -242,6 +230,21 @@ struct Workspace: View {
     ((path as NSString).lastPathComponent as NSString).deletingPathExtension
   }
 
+  /// Note name with its folder underneath, so same-named notes stay distinguishable.
+  func pathLabel(_ path: String, systemImage: String) -> some View {
+    Label {
+      VStack(alignment: .leading, spacing: 1) {
+        Text(noteName(path))
+        let folder = (path as NSString).deletingLastPathComponent
+        if !folder.isEmpty {
+          Text(folder).font(.caption).foregroundStyle(.secondary)
+        }
+      }
+    } icon: {
+      Image(systemName: systemImage)
+    }
+  }
+
   private var vaultHeader: some View {
     HStack(spacing: 6) {
       Text(library.root == library.demo ? "Sample vault" : "Notes")
@@ -287,7 +290,8 @@ struct Workspace: View {
           vaultMenuItems
         } label: {
           Label {
-            Text(library.root?.lastPathComponent ?? "Open a vault").lineLimit(1)
+            Text(library.root?.lastPathComponent ?? "Open a vault")
+              .lineLimit(1).truncationMode(.tail)
           } icon: {
             Image(systemName: "mountain.2.fill").foregroundStyle(.tint)
           }
@@ -295,10 +299,11 @@ struct Workspace: View {
         }
         .menuStyle(.button)
         .buttonStyle(.borderless)
-        .fixedSize(horizontal: true, vertical: false)
-        Spacer(minLength: 4)
         .help("Vault options")
+        .frame(maxWidth: .infinity, alignment: .leading)
+        // The button keeps its space; the vault name truncates instead.
         newNoteButton.buttonStyle(.borderless).labelStyle(.iconOnly)
+          .layoutPriority(1)
       }
       .padding(.horizontal, 12)
       .padding(.vertical, 8)

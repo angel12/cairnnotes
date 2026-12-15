@@ -19,6 +19,10 @@ struct NoteView: View {
   @Environment(\.scenePhase) private var scenePhase
   @StateObject private var drafts = DraftPipeline()
   @State private var syncPending = false
+  /// Last sample sync failed before staging anything; cleared by a retry or an edit.
+  @State private var syncFailed = false
+  @State private var wordCount = 0
+  @State private var wordGeneration = 0
   @State private var original: Data?
   @State private var bodyText = ""
   @State private var status = "Opening…"
@@ -57,40 +61,16 @@ struct NoteView: View {
     .navigationSubtitleOnMac(folder.isEmpty ? (library.root?.lastPathComponent ?? "") : folder)
     .navigationBarBackButtonHiddenOnMobile(dirty || busy)
     .toolbar {
-      ToolbarItem(placement: .primaryAction) {
-        #if os(macOS)
-          Picker("Editor mode", selection: $mode) {
-            Label("Formatted", systemImage: "text.alignleft").tag(EditorMode.formatted)
-            Label("Source", systemImage: "chevron.left.forwardslash.chevron.right")
-              .tag(EditorMode.source)
-          }
-          .pickerStyle(.segmented)
-          .labelStyle(.iconOnly)
-          .help("Switch between formatted and Markdown source")
-        #else
-          // A segmented control crowds the compact glass toolbar; toggle instead.
-          Button {
-            mode = mode == .formatted ? .source : .formatted
-          } label: {
-            mode == .formatted
-              ? Label("Show source", systemImage: "chevron.left.forwardslash.chevron.right")
-              : Label("Show formatted", systemImage: "text.alignleft")
-          }
-        #endif
-      }
       ToolbarItem(placement: .primaryAction) { linksMenu }
-      ToolbarItem(placement: .primaryAction) {
-        Button(
-          "Save", systemImage: dirty ? "square.and.arrow.down.fill" : "square.and.arrow.down"
-        ) {
-          save()
-        }
-        .keyboardShortcut("s")
-        .disabled(!dirty || busy)
-        .help(dirty ? "Save (⌘S)" : "No unsaved changes")
-      }
-      ToolbarItem(placement: .primaryAction) { moreMenu }
+      ToolbarItem(placement: .primaryAction) { noteMenu }
     }
+    #if os(iOS)
+      // Menu items only register shortcuts while open on iPad; keep ⌘S live.
+      .background {
+        Button("Save", action: save).keyboardShortcut("s").disabled(!dirty || busy)
+          .frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
+      }
+    #endif
     .sheet(isPresented: $showingTables) { TableViewer(tables: tables) }
     .onAppear {
       if original == nil { read() }
@@ -153,13 +133,32 @@ struct NoteView: View {
     .help("Links and backlinks")
   }
 
-  private var moreMenu: some View {
+  /// Editing actions stay grouped under one menu on every platform.
+  private var noteMenu: some View {
     Menu {
+      Picker("Editor mode", selection: $mode) {
+        Label("Formatted", systemImage: "text.alignleft").tag(EditorMode.formatted)
+        Label("Source", systemImage: "chevron.left.forwardslash.chevron.right")
+          .tag(EditorMode.source)
+      }
+      .pickerStyle(.inline)
+      Divider()
+      Button("Save", systemImage: "square.and.arrow.down") { save() }
+        #if os(macOS)
+          .keyboardShortcut("s")
+        #endif
+        .disabled(!dirty || busy)
+      if sample {
+        Button("Sync sample", systemImage: "arrow.triangle.2.circlepath") {
+          Task { await sync() }
+        }
+        .disabled(original == nil || busy || dirty)
+      }
+      Divider()
       Button("New note", systemImage: "square.and.pencil") { library.action = .note }
         .disabled(library.locked)
       Button("Rename or move…", systemImage: "folder") { library.action = .move }
         .disabled(library.locked)
-      Divider()
       Button("Paste image", systemImage: "photo") {
         if let bytes = CairnTextView.clipboardImage() {
           paste(bytes)
@@ -177,12 +176,6 @@ struct NoteView: View {
           }
         }
       }
-      if sample {
-        Button("Sync sample", systemImage: "arrow.triangle.2.circlepath") {
-          Task { await sync() }
-        }
-        .disabled(original == nil || busy || dirty)
-      }
       Divider()
       if dirty {
         Button("Discard changes", systemImage: "arrow.uturn.backward", role: .destructive) {
@@ -193,9 +186,10 @@ struct NoteView: View {
       Button("Move to Trash", systemImage: "trash", role: .destructive) { confirmTrash = true }
         .disabled(library.locked)
     } label: {
-      Label("More", systemImage: "ellipsis.circle")
+      Label("Note options", systemImage: "line.3.horizontal")
     }
-    .help("More note actions")
+    .menuIndicator(.hidden)
+    .help("Note options")
   }
 
   private var attachments: some View {
@@ -232,15 +226,32 @@ struct NoteView: View {
   private var statusIcon: (String, Color) {
     if busy || library.loading { return ("arrow.triangle.2.circlepath", .secondary) }
     if dirty { return ("circle.fill", .orange) }
-    if syncPending || original == nil { return ("exclamationmark.triangle.fill", .yellow) }
+    if syncPending || syncFailed || original == nil {
+      return ("exclamationmark.triangle.fill", .yellow)
+    }
     return ("checkmark.circle.fill", .green)
   }
 
-  private var words: Int {
+  /// Counts on a background task after a typing pause. A newer request
+  /// supersedes older ones, so stale counts are dropped.
+  func recount(after delay: Duration = .zero) {
+    wordGeneration += 1
+    let generation = wordGeneration
+    let text = bodyText
+    Task {
+      if delay > .zero { try? await Task.sleep(for: delay) }
+      guard generation == wordGeneration else { return }
+      let count = await Task.detached(priority: .utility) { Self.countWords(text) }.value
+      guard generation == wordGeneration else { return }
+      wordCount = count
+    }
+  }
+
+  nonisolated static func countWords(_ text: String) -> Int {
     var count = 0
     var inWord = false
-    for scalar in bodyText.unicodeScalars {
-      let space = CharacterSet.whitespacesAndNewlines.contains(scalar)
+    for scalar in text.unicodeScalars {
+      let space = scalar.properties.isWhitespace
       if !space && !inWord { count += 1 }
       inWord = !space
     }
@@ -255,7 +266,7 @@ struct NoteView: View {
           .imageScale(.small)
         Text(status).lineLimit(1).truncationMode(.middle)
         Spacer(minLength: 12)
-        Text("\(words) words").monospacedDigit()
+        Text("\(wordCount) words").monospacedDigit()
         Text("·")
         Text(mode == .formatted ? "Formatted" : "Source")
       }
@@ -325,6 +336,8 @@ struct NoteView: View {
   func update(_ value: String) {
     guard let original else { return }
     bodyText = value
+    syncFailed = false
+    recount(after: .milliseconds(400))
     dirty = !value.utf8.elementsEqual(original)
     if dirty {
       status = "Unsaved changes"
@@ -377,6 +390,8 @@ struct NoteView: View {
         dirty
         ? "Recovered draft · save or discard" : sample ? "Sample · saved locally" : "Local only"
       if syncPending { status = "Interrupted sync · retry Sync sample to finish" }
+      if discard { syncFailed = false }
+      recount()
     } catch { status = error.localizedDescription }
   }
 
@@ -429,16 +444,20 @@ struct NoteView: View {
         return merged
       }.value
       syncPending = false
+      syncFailed = false
       self.original = data
       bodyText = String(decoding: data, as: UTF8.self)
       library.saved(path: path, body: bodyText)
       links = library.index.links[path] ?? []
       try drafts.clear(disk: disk, path: path)
+      recount()
       status = "Sample synced"
     } catch {
       syncPending = store.pending
+      syncFailed = !syncPending
       status =
-        (syncPending ? "Sync pending · retry before editing · " : "") + error.localizedDescription
+        (syncPending ? "Sync pending · retry before editing · " : "Sync failed · ")
+        + error.localizedDescription
     }
   }
 
