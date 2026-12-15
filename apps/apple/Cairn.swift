@@ -2,8 +2,19 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 @main struct Cairn: App {
+  #if os(iOS)
+    @Environment(\.scenePhase) private var appPhase
+  #endif
   var body: some Scene {
     WindowGroup { Workspace().tint(.teal) }
+      #if os(iOS)
+        .onChange(of: appPhase) { _, phase in
+          if phase == .background { BackgroundSync.schedule() }
+        }
+        .backgroundTask(.appRefresh(BackgroundSync.identifier)) {
+          await BackgroundSync.refresh()
+        }
+      #endif
       #if os(macOS)
         // Reserve Command-P and Shift-Command-P for the focused workspace.
         .commands {
@@ -40,6 +51,10 @@ struct NoteView: View {
   @State private var original: Data?
   @State private var bodyText = ""
   @State private var loadRevision = 0
+  @State private var liveStatus = ""
+  @State private var showingSyncStatus = false
+  @State private var liveSessionID = UUID()
+  @AppStorage("collaborationName") private var collaborationName = ""
   @State private var status = "Opening…"
   private var busy: Bool { library.busy }
   @State private var confirmTrash = false
@@ -125,6 +140,7 @@ struct NoteView: View {
       }
     }
     .sheet(isPresented: $showingTables) { TableViewer(tables: tables) }
+    .task(id: liveTaskID) { await collaborate() }
     .onAppear {
       if original == nil { read() }
       editor.view.pasteImage = paste
@@ -148,11 +164,15 @@ struct NoteView: View {
     }
     .confirmationDialog("Move this note to Trash?", isPresented: $confirmTrash) {
       Button("Move to Trash", role: .destructive) {
+        let record = library.syncAction(from: path)
         library.perform { [path] disk in
           try disk.trash(path)
+          record()
           return nil
         }
       }
+    } message: {
+      Text("Automatic sync also moves this note to Trash on connected devices.")
     }
     .sheet(isPresented: Binding(get: { previewImage != nil }, set: { _ in previewImage = nil })) {
       if let previewImage {
@@ -160,6 +180,93 @@ struct NoteView: View {
           LocalImage(disk: disk, path: previewImage).padding().navigationTitle(previewImage)
             .toolbar { Button("Done") { self.previewImage = nil } }
         }.frame(minWidth: 300, minHeight: 320)
+      }
+    }
+  }
+
+  private var liveTaskID: String {
+    guard !sample, original != nil, scenePhase == .active, library.action == nil,
+      !library.loading, library.error == nil
+    else { return "" }
+    return library.liveRevision.uuidString + path
+  }
+
+  @MainActor private func collaborate() async {
+    liveStatus = ""
+    editor.showPeers([])
+    guard !liveTaskID.isEmpty else { return }
+    let revision = library.liveRevision
+    func active() -> Bool {
+      !Task.isCancelled && library.root == root && library.selection == path
+        && library.liveRevision == revision && library.action == nil
+        && library.error == nil
+    }
+    while active() {
+      do {
+        let generation = SavedPair.generation
+        guard
+          let entry = try SavedPair.read(root).first(where: {
+            $0.live == true && $0.coedit == true && $0.pair.folderOnly == true
+              && !$0.folder.isEmpty && path.hasPrefix($0.folder + "/")
+          })
+        else { return }
+        try entry.checkFolder(root)
+        let report = try await entry.pair.membership()
+        let engine = try VaultSync(
+          root: root, scope: entry.folder, pair: entry.pair,
+          keys: entry.pair.keys(report), expectedIdentity: entry.folderIdentity)
+        guard
+          let (version, file, state) = try await engine.liveBase(
+            path: String(path.dropFirst(entry.folder.count + 1)))
+        else {
+          if active() { liveStatus = "Waiting for sync" }
+          try await Task.sleep(for: .seconds(5))
+          continue
+        }
+        let label = collaborationName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name =
+          label.isEmpty
+          ? (entry.pair.owner == true
+            ? "Owner" : "Editor " + String((entry.pair.memberID ?? "").prefix(4))) : label
+        let live = try LiveSync(
+          pair: entry.pair, report: report, version: version,
+          file: file, state: state, name: name, sessionID: liveSessionID)
+        guard active() else { return }
+        library.liveSession = live
+        while active() && SavedPair.generation == generation {
+          try await live.pull(ifNeeded: live.streaming)
+          guard active(), SavedPair.generation == generation else { break }
+          if !library.locked && !library.noteSheetOpen && !editor.liveComposing {
+            try entry.checkFolder(root)
+            let (next, selection) = try live.reconcile(
+              bodyText, selection: editor.liveSelection, disk: original)
+            if !next.utf8.elementsEqual(bodyText.utf8) {
+              guard editor.applyLiveText(next, selection: selection) else { throw SyncFault.busy }
+              update(next)
+            }
+            let peers = live.cursors().map { LivePeer(id: $0.id, name: $0.name, offset: $0.offset, length: $0.length) }
+            editor.showPeers(peers)
+            liveStatus =
+              live.viewer ? "Viewing live" : peers.isEmpty ? "Live" : "Live · \(peers.count + 1)"
+            do { try await live.publish(caret: editor.liveCaret, length: editor.liveSelection.length) } catch SyncFault.http(412) {
+              // Another editor won the append, or membership rotated.
+              guard try await entry.pair.membership().epoch == report.epoch else { break }
+              continue
+            }
+          }
+          try await Task.sleep(for: .milliseconds(live.streaming ? 65 : 350))
+        }
+        if active() {
+          liveStatus = ""
+          editor.showPeers([])
+        }
+      } catch {
+        guard active() else { return }
+        editor.showPeers([])
+        liveStatus = "Coediting paused"
+        library.syncNeedsAttention = true
+        library.syncMessage = "Coediting · " + error.localizedDescription
+        try? await Task.sleep(for: .seconds(4))
       }
     }
   }
@@ -409,7 +516,36 @@ struct NoteView: View {
       HStack(spacing: 6) {
         Image(systemName: statusIcon.0).foregroundStyle(statusIcon.1)
           .imageScale(.small)
-        Text(status).lineLimit(1).truncationMode(.middle)
+        if let progress = library.syncProgress {
+          ProgressView(value: progress).frame(width: 40).accessibilityLabel("Sync progress")
+        } else if let message = library.syncMessage {
+          Button {
+            showingSyncStatus = true
+          } label: {
+            Image(
+              systemName: library.syncNeedsAttention
+                ? "icloud.slash" : "arrow.triangle.2.circlepath"
+            )
+            .foregroundStyle(library.syncNeedsAttention ? Color.orange : Color.teal)
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel("Sync status. " + message)
+          .popover(isPresented: $showingSyncStatus) {
+            VStack(alignment: .leading, spacing: 10) {
+              Text("Sync status").font(.headline)
+              Text(message).fixedSize(horizontal: false, vertical: true)
+              Button("Private sync…") {
+                showingSyncStatus = false
+                library.action = .sync
+              }.disabled(dirty || library.locked)
+            }.padding().frame(idealWidth: 280).presentationCompactAdaptation(.popover)
+          }
+        }
+        if !liveStatus.isEmpty {
+          Text(liveStatus).foregroundStyle(.teal).lineLimit(1)
+        }
+        Text(library.syncProgress == nil ? status : library.syncMessage ?? status).lineLimit(1)
+          .truncationMode(.middle)
         Spacer(minLength: 12)
         Text("\(wordCount) words").monospacedDigit()
         Text("·")
@@ -426,7 +562,7 @@ struct NoteView: View {
       #endif
     }
     .background(.bar)
-    .accessibilityElement(children: .combine)
+    .accessibilityElement(children: .contain)
   }
 
   func activate(_ offset: Int) -> Bool {

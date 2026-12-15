@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+umask 077
 cd "$(dirname "$0")/.."
 : "${1:?Pass a simulator UDID}"
 export PATH="$(dirname "$(rustup which cargo)"):$PATH"
@@ -40,13 +41,14 @@ private_url=$(cat "$work/private-url")
 export CAIRN_PAIR_CONFIG="${private_url##*:}:$share:$token:$key"
 CAIRN_PAIR_CONFIG="$CAIRN_PAIR_CONFIG:$mac_share:$mac_token:$mac_group:$mac_owner" scripts/native.sh > "$work/mac.log" 2>&1 &
 mac=$!
-CAIRN_PAIR_CONFIG="$CAIRN_PAIR_CONFIG:$mobile_share:$mobile_token:$mobile_group:$mobile_owner" scripts/native.sh "$1" > "$work/mobile.log" 2>&1 &
+CAIRN_PAIR_CONFIG="$CAIRN_PAIR_CONFIG:$mobile_share:$mobile_token:$mobile_group:$mobile_owner:$mac_group:$mac_owner" scripts/native.sh "$1" > "$work/mobile.log" 2>&1 &
 mobile=$!
 failed=0
 wait "$mac" || failed=1
 wait "$mobile" || failed=1
 [[ "$failed" == 0 ]]
 for log in "$work/mac.log" "$work/mobile.log"; do
+  grep "testCollaborativeNote.*passed" "$log"
   grep "testLinkedNote.*passed" "$log"
   grep "testPrivateExchange.*passed" "$log"
   grep "testVaultSync.*passed" "$log"

@@ -119,8 +119,10 @@ enum VaultAction: String, Identifiable {
       do {
         try edit.pipeline.flush()
         let draft = VaultDisk.draft(edit.text, path: edit.path, original: edit.original)
-        if case NoteError.changed = error, !index.drafts.contains(where: { $0.path == draft.path }) {
-          self.error = "“" + edit.path + "” changed outside Cairn. Your draft is safe. "
+        if case NoteError.changed = error, !index.drafts.contains(where: { $0.path == draft.path })
+        {
+          self.error =
+            "“" + edit.path + "” changed outside Cairn. Your draft is safe. "
             + "Choose Save to keep a separate copy or Discard changes to load the version on disk."
         }
         index.drafts.removeAll { $0.path == draft.path }
@@ -129,7 +131,8 @@ enum VaultAction: String, Identifiable {
         return true
       } catch {
         edit.completion(nil, links, "Autosave and draft recovery failed")
-        self.error = "Could not save “" + edit.path + "”. " + reason
+        self.error =
+          "Could not save “" + edit.path + "”. " + reason
           + " Draft recovery failed. " + error.localizedDescription
         return false
       }
@@ -169,6 +172,8 @@ enum VaultAction: String, Identifiable {
   @Published var inkJump: InkJump?
   var newDrawing: String?
   var syncGeneration = UUID()
+  weak var liveSession: LiveSync?
+  @Published var liveRevision = UUID()
   static var pollingVaults = Set<String>()
   private static var installs: [String: UUID] = [:]
   private var indexedInstall: UUID?
@@ -180,6 +185,8 @@ enum VaultAction: String, Identifiable {
   func needsSyncReload(_ id: String) -> Bool { indexedInstall != Self.installs[id] }
 
   @Published var syncMessage: String?
+  @Published var syncProgress: Double?
+  @Published var syncNeedsAttention = false
   @Published var busy = false
   var locked: Bool { busy || loading || (noteSheetOpen && selection.map(VaultIndex.isInk) == true) }
   let demo = URL.applicationSupportDirectory.appending(path: "Trail journal")
@@ -230,6 +237,7 @@ enum VaultAction: String, Identifiable {
         scope = scoped ? url : nil
         if root != url {
           syncMessage = nil
+          syncNeedsAttention = false
           tabs = []
           reference = nil
         } else {
@@ -327,7 +335,16 @@ struct Workspace: View {
   @AppStorage("cairn.boardKey") private var boardKey = "b"
   @ObservedObject private var history = RecentVaults.shared
   @State private var picking = false
+  @AppStorage("syncInterval") private var syncInterval = 5
+  @AppStorage("backgroundSync") private var backgroundSync = false
   @Environment(\.scenePhase) private var scenePhase
+  private var polling: Bool {
+    #if os(macOS)
+      scenePhase == .active || backgroundSync
+    #else
+      scenePhase == .active
+    #endif
+  }
   var body: some View {
     NavigationSplitView {
       List(selection: Binding(get: { library.selection }, set: { library.select($0) })) {
@@ -452,8 +469,10 @@ struct Workspace: View {
         library.error = error.localizedDescription
       }
     }
-    .task(id: scenePhase == .active ? library.root : nil) {
-      if scenePhase == .active, let vault = library.root { await library.watchShares(vault) }
+    .task(id: polling ? library.root?.absoluteString.appending("/" + String(syncInterval)) : nil) {
+      if polling, let vault = library.root {
+        await library.watchShares(vault, interval: .seconds(max(5, syncInterval)))
+      }
     }
     .task { library.restoreVault(from: history) }
     .sheet(item: $library.action, onDismiss: { prefix = "" }) { action in
@@ -559,6 +578,7 @@ struct Workspace: View {
       #endif
       Button("Private sync…", systemImage: "arrow.triangle.2.circlepath") { library.action = .sync }
         .disabled(library.dirty)
+      if let progress = library.syncProgress { ProgressView(value: progress) }
       if let message = library.syncMessage { Text(message) }
       Button("New handwritten note", systemImage: "pencil.and.scribble") { library.action = .ink }
       Button("New folder", systemImage: "folder.badge.plus") { library.action = .folder }
@@ -882,9 +902,11 @@ struct VaultSheet: View {
         return
       }
     }
+    let record = plan.map { library.syncAction(from: $0.from, to: $0.to) }
     library.perform(moving: plan) { [plan, action, name, template] disk in
       if let plan {
         try disk.move(plan)
+        record?()
         return plan.to
       }
       if action == .folder {

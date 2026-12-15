@@ -27,6 +27,59 @@ enum SyncIdentity {
   }
 }
 
+/// A missing file alone is not consent to delete it remotely. Keep an
+/// application-side record tied to the installed snapshot and the share.
+/// Names are digested so no path or file content is written to this journal.
+struct SyncFileAction: Codable, Sendable {
+  let baseline: UUID
+  let from: String
+  let to: String?
+
+  static func directory(root: URL, scope: String, pair: SyncPair, storage: URL? = nil) throws -> URL {
+    let location =
+      try storage
+      ?? URL.applicationSupportDirectory.appending(path: "PrivateSync")
+      .appending(path: SyncIdentity.account(root))
+    return location.appending(path: digest(pair.server.absoluteString + "|" + scope))
+  }
+
+  static func digest(_ path: String) -> String {
+    SHA256.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined()
+  }
+
+  static func record(in state: URL, from: String, to: String?) throws {
+    let version = try JSONDecoder().decode(UUID.self, from: Data(contentsOf: state.appending(path: "applied.json")))
+    let item = Self(baseline: version, from: digest(from), to: to.map(digest))
+    try JSONEncoder().encode(item).write(to: state.appending(path: "action-" + item.from), options: .atomic)
+  }
+
+  static func read(in state: URL, baseline: UUID, base: [SyncRevision], local: [String: Data])
+    throws -> (Set<String>, [String: String]) {
+    var trashed = Set<String>()
+    var moved: [String: String] = [:]
+    let missing = base.filter { local[$0.path] == nil }
+    guard !missing.isEmpty else { return (trashed, moved) }
+    let destinations = Dictionary(uniqueKeysWithValues: local.keys.map { (digest($0), $0) })
+    for file in missing {
+      var path = digest(file.path)
+      var visited = Set<String>()
+      while visited.insert(path).inserted {
+        let url = state.appending(path: "action-" + path)
+        guard FileManager.default.fileExists(atPath: url.path) else { break }
+        let action = try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
+        guard action.from == path, action.baseline == baseline else { break }
+        guard let next = action.to else { trashed.insert(file.path); break }
+        if let destination = destinations[next] {
+          moved[file.path] = destination
+          break
+        }
+        path = next
+      }
+    }
+    return (trashed, moved)
+  }
+}
+
 struct SyncPair: Codable, Sendable, Equatable {
   let server: URL
   let share: String
@@ -83,7 +136,9 @@ extension SyncFault: LocalizedError {
     case .busy: "Another sync is in progress."
     case .historyChanged:
       "History changed. Preview again. If the server was restored, preserve local files and check the backup."
+    case .http(426): "Update Cairn to sync with this checkpointed share."
     case .http(413): "The share or request is too large. Start a new share."
+    case .http(507): "Storage is full. Check the share quota and server disk space."
     case .http(412): "Changes or permissions have moved ahead. Refresh and retry."
     case .http(401), .http(403): "Access denied. Check your device token and write permissions."
     case .http(let code): "Sync server returned HTTP \(code)."
@@ -207,7 +262,7 @@ struct SyncFolder: Sendable {
     // Retire old names before creating new ones, including case-only moves.
     for (path, bytes) in plan.local where output[path] == nil {
       try validate()
-      try disk.trash(path, expecting: bytes)
+      try vault.trash(folder.isEmpty ? path : folder + "/" + path, expecting: bytes)
     }
     for (path, bytes) in output where plan.local[path] != bytes {
       try validate()
@@ -229,6 +284,7 @@ struct SyncPreview: Sendable {
   let access: PrivateSync.Access?
   let needsBaseline: Bool
   let liveSafe: Bool
+  var moves: [String: String] = [:]
   var canApply: Bool { access != .viewer || !plan.uploads }
 }
 
@@ -238,6 +294,8 @@ actor VaultSync {
   private let state: URL
   private let key: SymmetricKey
   private var archive: SyncArchive
+  private let liveKey: SymmetricKey?
+  private let share: String
   // Each window owns a separate engine. Serialize the whole read/modify/write
   // operation across windows, including network suspension points.
   private func acquire() throws -> Int32 {
@@ -256,7 +314,8 @@ actor VaultSync {
     -> VaultSync
   {
     if pair.folderOnly != true {
-      return try VaultSync(root: root, scope: scope, pair: pair, storage: storage)
+      return try VaultSync(
+        root: root, scope: scope, pair: pair, storage: storage, expectedIdentity: expectedIdentity)
     }
     guard !scope.isEmpty, pair.invitation != true else { throw SyncFault.invalidConfiguration }
     let report = try await pair.membership()
@@ -275,14 +334,10 @@ actor VaultSync {
     guard (pair.folderOnly == true) == !keys.isEmpty else { throw SyncFault.invalidConfiguration }
     roleKey = pair.roleKey
     folder = try SyncFolder(root: root, folder: scope, expectedIdentity: expectedIdentity)
-    let location =
-      try storage
-      ?? URL.applicationSupportDirectory.appending(path: "PrivateSync")
-      .appending(path: SyncIdentity.account(root))
-    let binding = Data(SHA256.hash(data: Data((pair.server.absoluteString + "|" + scope).utf8)))
-      .map { String(format: "%02x", $0) }.joined()
-    let directory = location.appending(path: binding)
+    let directory = try SyncFileAction.directory(root: root, scope: scope, pair: pair, storage: storage)
     key = SymmetricKey(data: keys.first ?? pair.key)
+    share = pair.share
+    liveKey = keys.last.map { SymmetricKey(data: $0) }
     let transport = try PrivateSync(
       root: directory, server: pair.server, share: pair.share,
       token: pair.token, key: key, keys: keys)
@@ -292,6 +347,21 @@ actor VaultSync {
 
   private var baseline: URL { state.appending(path: "applied.json") }
   private var journal: URL { state.appending(path: "pending.bin") }
+
+  /// Anchor collaboration to an installed revision, never a pending restore.
+  func liveBase(path: String) async throws -> (UUID, SyncRevision, URL)? {
+    let lock = try acquire()
+    defer { Darwin.close(lock) }
+    try folder.validate()
+    guard !hasPendingWork, FileManager.default.fileExists(atPath: baseline.path) else { return nil }
+    let installed = try JSONDecoder().decode(UUID.self, from: Data(contentsOf: baseline))
+    try await archive.transport.checkOwnership()
+    try await refresh()
+    guard installed == archive.history.last?.id,
+      let file = try await archive.files(installed).first(where: { $0.path == path })
+    else { return nil }
+    return (installed, file, state)
+  }
 
   private func loadPlan() throws -> SyncPlan? {
     guard FileManager.default.fileExists(atPath: journal.path) else { return nil }
@@ -327,7 +397,7 @@ actor VaultSync {
     if hasPendingWork { try FileManager.default.removeItem(at: journal) }
   }
 
-  func preview(deleteMissing: Bool = false) async throws -> SyncPreview {
+  func preview(deleteMissing: Bool = false, coedit: Bool = false, automatic: Bool = false) async throws -> SyncPreview {
     let lock = try acquire()
     defer { Darwin.close(lock) }
     try await archive.transport.checkOwnership()
@@ -343,6 +413,7 @@ actor VaultSync {
     var notices: [String] = []
     let plan: SyncPlan
     var safe = false
+    var moves: [String: String] = [:]
     if let pending, archive.history.contains(where: { $0.id == pending.target }),
       applied != pending.target, pending.needsReplay(local)
     {
@@ -356,16 +427,28 @@ actor VaultSync {
       plan = pending.recovery(local)
     } else {
       let base = try await archive.files(applied)
-      let remote = try await archive.files(latest)
+      let remote = applied == latest ? base : try await archive.files(latest)
+      var history: LiveHistory?
+      if coedit, let applied, let liveKey, access == .editor {
+        history = LiveHistory(share: share, key: liveKey, state: state, version: applied)
+      }
+      var actions: (Set<String>, [String: String]) = ([], [:])
+      if automatic, access == .editor, let applied {
+        actions = try SyncFileAction.read(in: state, baseline: applied, base: base, local: local)
+      }
       plan = try SyncPlan.make(
         base: base, remote: remote, local: local, parent: latest,
-        deleteMissing: deleteMissing && access != .viewer)
+        deleteMissing: deleteMissing && access != .viewer, history: history, trashed: actions.0, moved: actions.1)
+      let names = Dictionary(uniqueKeysWithValues: plan.result.map { ($0.fileID, $0.path) })
+      for old in base {
+        if let next = names[old.fileID], old.path != next { moves[old.path] = next }
+      }
       let output = plan.output
       safe =
         applied != nil && pending == nil && plan.warnings.isEmpty
         && (!plan.uploads || access == .editor)
-        && base.allSatisfy { local[$0.path] != nil && output[$0.path] != nil }
-        && remote.allSatisfy { output[$0.path] != nil }
+        && (automatic || (base.allSatisfy { local[$0.path] != nil && output[$0.path] != nil }
+          && remote.allSatisfy { output[$0.path] != nil }))
     }
     try folder.checkDestinations(plan.result)
     for file in plan.result {
@@ -398,7 +481,7 @@ actor VaultSync {
     return SyncPreview(
       plan: plan, history: archive.history, queued: await archive.transport.pending,
       notices: notices, access: access, needsBaseline: applied != latest,
-      liveSafe: safe && notices.isEmpty)
+      liveSafe: safe && notices.isEmpty, moves: moves)
   }
 
   func apply(_ plan: SyncPlan) async throws {
@@ -424,6 +507,37 @@ actor VaultSync {
     try FileManager.default.removeItem(at: journal)
   }
 
+  func operation(for version: UUID) -> String? { archive.snapshotOperations[version] }
+
+  /// Re-seal every referenced part so an administrator can retire the older prefix.
+  /// No local file installation or deletion occurs here.
+  func checkpoint() async throws -> (base: String, snapshot: String) {
+    let lock = try acquire()
+    defer { Darwin.close(lock) }
+    try await archive.transport.checkOwnership()
+    try await refresh()
+    guard await archive.transport.supportsRetention else {
+      throw VaultIssue("Update the server before creating a retention checkpoint.")
+    }
+    guard !hasPendingWork, await archive.transport.pending == 0,
+      await archive.transport.access == .editor,
+      let parent = archive.history.last?.id,
+      try JSONDecoder().decode(UUID.self, from: Data(contentsOf: baseline)) == parent
+    else { throw SyncFault.historyChanged }
+    let files = try await archive.files(parent)
+    guard try folder.scan() == Dictionary(uniqueKeysWithValues: files.map { ($0.path, $0.bytes) })
+    else { throw NoteError.changed }
+    let id = UUID()
+    var updated = archive
+    try await updated.publish(files, id: id, parent: parent, checkpoint: true)
+    guard let base = updated.history.last?.checkpoint?.base,
+      try await updated.files(id) == files.sorted(by: { $0.path < $1.path })
+    else { throw SyncFault.historyChanged }
+    archive = updated
+    try JSONEncoder().encode(id).write(to: baseline, options: .atomic)
+    return (base, await archive.transport.headID)
+  }
+
   func restore(_ id: UUID) async throws -> SyncPlan {
     let lock = try acquire()
     defer { Darwin.close(lock) }
@@ -435,7 +549,9 @@ actor VaultSync {
     let head = try await archive.files(current)
     guard Dictionary(uniqueKeysWithValues: head.map { ($0.path, $0.bytes) }) == local
     else { throw VaultIssue("Sync current changes before restoring a revision.") }
-    let files = try await archive.files(id)
+    // Restores intentionally fork history. Reusing the old room would bring
+    // back every edit made after the selected historical version.
+    let files = try await archive.files(id).map { SyncRevision(fileID: $0.fileID, path: $0.path, bytes: $0.bytes) }
     try folder.checkDestinations(files)
     let output = Dictionary(uniqueKeysWithValues: files.map { ($0.path, $0.bytes) })
     let changes = Set(local.keys).union(output.keys).sorted().compactMap { path -> String? in

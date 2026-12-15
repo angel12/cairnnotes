@@ -57,7 +57,7 @@ impl Fixture {
             ) STRICT;",
         )
         .unwrap();
-        membership::initialize(&db).unwrap();
+        initialize(&db).unwrap();
         router(Arc::new(Server::new(self.grants(), db)))
     }
 }
@@ -584,7 +584,7 @@ fn database() -> Connection {
         ) STRICT;",
     )
     .unwrap();
-    membership::initialize(&db).unwrap();
+    initialize(&db).unwrap();
     db
 }
 

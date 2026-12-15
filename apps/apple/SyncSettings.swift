@@ -6,6 +6,7 @@ struct SavedPair: Codable, Equatable, Sendable {
   let pair: SyncPair
   let folder: String
   var live: Bool?
+  var coedit: Bool?
   var folderIdentity: String?
   var pendingToken: String?
 
@@ -122,6 +123,10 @@ struct SavedPair: Codable, Equatable, Sendable {
       try? updateScopes(root, prior)
       throw VaultIssue("Cannot update Keychain (\(status)).")
     }
+    #if os(iOS)
+      // The Keychain remains authoritative if a file provider cannot create a bookmark.
+      try? BackgroundSync.register(root, entries: entries)
+    #endif
     generation = UUID()
   }
 }
@@ -133,14 +138,19 @@ struct SyncSettings: View {
   @State private var scope = ""
   @State private var saved: SavedPair?
   @State private var connections: [SavedPair] = []
+  @AppStorage("collaborationName") private var collaborationName = ""
+  @AppStorage("syncInterval") private var syncInterval = 5
+  @AppStorage("backgroundSync") private var backgroundSync = false
   @State private var enableLive = false
   @State private var engine: VaultSync?
   @State private var preview: SyncPreview?
   @State private var selected: SyncPlan?
+  @State private var localChoices = Set<String>()
   @State private var deletes = false
   @State private var message = "Sync paused · preview to connect"
   @State private var error: String?
   @State private var confirm = false
+  @State private var confirmCheckpoint = false
   @State private var canReset = false
   @State private var reset = false
   @State private var disconnect = false
@@ -168,10 +178,22 @@ struct SyncSettings: View {
             }
           }
         }
+        Section("Account") {
+          NavigationLink("Cairn account") {
+            AccountView(server: saved?.pair.server ?? configuration?.server, connections: connections)
+          }
+        }
         Section("Connection") {
           if saved == nil {
             SecureField("Paste pairing or invitation code", text: $code)
               .autocorrectionDisabled()
+            PairingQRImport(code: $code)
+            if configuration != nil {
+              DisclosureGroup("Show pairing QR code") {
+                Text("Anyone who scans this code can use its credentials.").font(.caption)
+                PairingQR(code: code)
+              }
+            }
             Picker("Share", selection: $scope) {
               Text(configuration?.folderOnly == true ? "Choose a folder" : "Entire vault").tag("")
               ForEach(library.index.folders.sorted(), id: \.self) { Text($0).tag($0) }
@@ -184,26 +206,40 @@ struct SyncSettings: View {
             LabeledContent("Folder", value: scope.isEmpty ? "Entire vault" : scope)
             if saved?.pendingToken != nil {
               Text("Invitation pending. Choose Preview changes to finish connecting.")
-            } else if let saved, saved.pair.folderOnly == true {
+            } else if let saved {
               if saved.pair.owner == true {
                 NavigationLink("Members and invitations") { MembersView(pair: saved.pair) }
               }
               Toggle(
-                "Live sync while open",
+                "Automatic sync",
                 isOn: Binding(
                   get: { saved.live == true },
                   set: { on in
                     if on { enableLive = true } else { setLive(false) }
                   })
               ).confirmationDialog(
-                "Automatically exchange saved files in this folder while Cairn is active?",
+                "Automatically exchange saved files in this connection?",
                 isPresented: $enableLive, titleVisibility: .visible
               ) {
-                Button("Enable live sync") { setLive(true) }
+                Button("Enable automatic sync") { setLive(true) }
               } message: {
                 Text(
-                  "This includes new files and attachments. First sync, conflicts and deletions require review."
+                  "Includes attachments, moves and notes you send to Trash in Cairn. First sync, conflicts and unexpected missing files require review."
                 )
+              }
+              if saved.live == true && saved.pair.folderOnly == true {
+                Toggle(
+                  "Coedit open notes",
+                  isOn: Binding(
+                    get: { saved.coedit == true },
+                    set: { setLive(true, coedit: $0) }))
+                if saved.coedit == true {
+                  TextField("Your cursor name", text: $collaborationName)
+                }
+                Text(
+                  "Editors share unsaved text and cursor positions with folder members while a note is open. Viewers only receive changes."
+                )
+                .font(.caption)
               }
             }
             Button("Disconnect device", role: .destructive) { disconnect = true }
@@ -220,6 +256,35 @@ struct SyncSettings: View {
             }
             LabeledContent("Server", value: configuration.server.absoluteString)
             LabeledContent("Share ID", value: configuration.share).font(.caption)
+          }
+        }
+        if saved?.live == true {
+          Section("Schedule for all automatic connections") {
+            Picker("Check for changes", selection: $syncInterval) {
+              ForEach([5, 15, 30, 60, 300], id: \.self) { seconds in
+                Text(seconds < 60 ? "\(seconds) seconds" : "\(seconds / 60) min").tag(seconds)
+              }
+            }
+            Toggle("Background sync", isOn: $backgroundSync)
+            #if os(iOS)
+              Button("Refresh background access") {
+                do {
+                  try BackgroundSync.register(root, entries: connections)
+                  BackgroundSync.schedule()
+                  message = BackgroundSync.warning ?? "Background access updated"
+                } catch { self.error = error.localizedDescription }
+              }
+              Text(
+                "iOS decides when to refresh paired vaults in the background. The interval applies while active."
+              )
+              .font(.caption)
+              if let warning = BackgroundSync.warning { Text(warning).foregroundStyle(.orange) }
+            #else
+              Text("Continue checking open vaults while Cairn is in the background.").font(.caption)
+            #endif
+            if let message = library.syncMessage {
+              Text(message).font(.caption).textSelection(.enabled)
+            }
           }
         }
         Section("Manual sync") {
@@ -246,7 +311,7 @@ struct SyncSettings: View {
             .disabled(
               configuration == nil || !ready || (configuration?.folderOnly == true && scope.isEmpty)
             )
-          if library.busy { ProgressView(message) } else { Text(message) }
+          if library.busy { ProgressView(message) } else { Text(message).textSelection(.enabled) }
           if let error { Text(error).foregroundStyle(.red) }
           if canReset {
             Button("Discard pending sync…", role: .destructive) { reset = true }
@@ -268,6 +333,38 @@ struct SyncSettings: View {
           }
         }
         if let selected {
+          if let plan = preview?.plan, let conflicts = plan.conflicts,
+            selected.target == plan.target, preview?.access != .viewer
+          {
+            Section("Resolve conflicts") {
+              ForEach(conflicts.keys.sorted(), id: \.self) { path in
+                if let copy = conflicts[path] {
+                  DisclosureGroup(path) {
+                    Text("The other version will be kept as " + copy).font(.caption)
+                    ForEach([false, true], id: \.self) { local in
+                      let bytes = local ? plan.local[path] : plan.output[path]
+                      Button {
+                        if local { localChoices.insert(path) } else { localChoices.remove(path) }
+                        self.selected = plan.choosingLocal(localChoices)
+                      } label: {
+                        Label(
+                          local ? "Use local at original path" : "Use server at original path",
+                          systemImage: localChoices.contains(path) == local
+                            ? "checkmark.circle.fill" : "circle")
+                      }
+                      if let bytes {
+                        if path.lowercased().hasSuffix(".md") {
+                          Text(String(decoding: bytes.prefix(2048), as: UTF8.self))
+                            .font(.caption.monospaced()).textSelection(.enabled)
+                        }
+                        Text("\(bytes.count) bytes").font(.caption).foregroundStyle(.secondary)
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
           Section("Pending changes") {
             ForEach(
               Array((selected.warnings + (preview?.notices ?? [])).enumerated()), id: \.offset
@@ -288,6 +385,33 @@ struct SyncSettings: View {
         }
         if let preview, preview.access != .viewer, !preview.history.isEmpty {
           Section("Revision history") {
+            if preview.plan.changes.isEmpty, !preview.needsBaseline, let engine, let saved,
+              saved.pair.folderOnly != true || saved.pair.owner == true
+            {
+              Button("Create retention checkpoint…") { confirmCheckpoint = true }
+                .confirmationDialog(
+                  "Have all writers upgraded?", isPresented: $confirmCheckpoint,
+                  titleVisibility: .visible
+                ) {
+                  Button("Create checkpoint and require updated clients") {
+                    perform("Re-encrypting a complete snapshot…") {
+                      guard try SavedPair.read(root).contains(saved) else {
+                        throw SyncFault.historyChanged
+                      }
+                      let ids = try await engine.checkpoint()
+                      self.preview = nil
+                      selected = nil
+                      message =
+                        "Checkpoint created. Share, base and snapshot IDs for the administrator\n"
+                        + saved.pair.share + " " + ids.base + " " + ids.snapshot
+                    }
+                  }
+                }
+              Text(
+                "Uploads every file again and blocks older writers. Upgrade all devices first. An administrator must approve pruning separately."
+              )
+              .font(.caption)
+            }
             Text("Restore the whole shared folder as a new version. Sync local edits first.").font(
               .caption)
             ForEach(preview.history.reversed()) { version in
@@ -336,6 +460,11 @@ struct SyncSettings: View {
         connections = try SavedPair.read(root)
         select(connections.first)
         ready = true
+        #if os(iOS)
+          if connections.contains(where: { $0.live == true }) {
+            try BackgroundSync.register(root, entries: connections)
+          }
+        #endif
       } catch { self.error = error.localizedDescription }
     }
   }
@@ -353,17 +482,22 @@ struct SyncSettings: View {
     message = "Preview to check access and changes"
   }
 
-  private func setLive(_ on: Bool) {
+  private func setLive(_ on: Bool, coedit: Bool = false) {
     guard var entry = saved, let i = connections.firstIndex(of: entry) else { return }
     do {
       try entry.checkFolder(root)
+      if on && !entry.folder.isEmpty && entry.folderIdentity == nil {
+        entry.folderIdentity = try SyncIdentity.account(root.appending(path: entry.folder))
+      }
       entry.live = on
+      entry.coedit = on && coedit
       var updated = connections
       updated[i] = entry
       try SavedPair.store(root, replacing: connections, with: updated)
       connections = updated
       saved = entry
       library.syncGeneration = UUID()
+      library.syncNeedsAttention = false
       library.syncMessage = on ? "Live sync enabled" : "Live sync paused"
     } catch { self.error = error.localizedDescription }
   }
@@ -405,7 +539,7 @@ struct SyncSettings: View {
       if saved == nil {
         try SavedPair.preflight(root, entries: connections + [device])
         let folder = try SyncFolder(root: root, folder: scope)
-        if configuration.folderOnly == true {
+        if !scope.isEmpty {
           device.folderIdentity = try SyncIdentity.account(folder.disk.root)
         }
         if configuration.invitation == true {
@@ -441,9 +575,13 @@ struct SyncSettings: View {
       let client = try await VaultSync.connect(
         root: root, scope: scope, pair: device.pair, expectedIdentity: device.folderIdentity)
       engine = client
-      let report = try await client.preview(deleteMissing: deletes)
+      let report = try await client.preview(deleteMissing: deletes, coedit: device.coedit == true)
       if report.access == .viewer { deletes = false }
       if saved == nil { try remember(device) }
+      // Lets a signed-in account revoke this credential if the device is lost.
+      let paired = device.pair
+      Task { await AccountClient.shared.linkIfSignedIn(paired) }
+      localChoices = []
       preview = report
       canReset = await client.hasPendingWork
       selected = report.plan
@@ -477,6 +615,7 @@ struct SyncSettings: View {
       library.didInstallSync(root)
       library.busy = false
       library.action = nil
+      library.syncNeedsAttention = false
       library.syncMessage = "Sync completed · " + Date().formatted(date: .omitted, time: .shortened)
       library.open(root, select: library.selection)
     }

@@ -8,6 +8,8 @@ pub use graph::{GraphEdge, GraphMap, GraphPoint, graph_map};
 mod ink;
 pub use ink::{inspect_ink, merge_ink, rewrite_ink_labels, write_ink};
 mod links;
+mod live;
+pub use live::{live_anchor, live_delta, live_offset, live_seed};
 mod markdown;
 mod yaml;
 pub use links::{NoteIndex, NoteLink, index_note, link_key, note_links, resolve, resolve_asset};

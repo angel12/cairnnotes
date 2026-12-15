@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 @main struct VaultSyncProbe {
@@ -48,6 +49,141 @@ import Foundation
     let engine = try await VaultSync.connect(
       root: root.appending(path: "Vault"), scope: args.count > 3 ? args[3] : "", pair: pair,
       storage: root.appending(path: "State"))
+    if action == "retire" || action == "socket-watch" {
+      guard let (version, file, state) = try await engine.liveBase(path: "Plan.md") else {
+        fatalError("Missing installed baseline")
+      }
+      let live = try await LiveSync(
+        pair: pair, report: pair.membership(), version: version,
+        file: file, state: state, name: "Retirement probe")
+      try await live.pull()
+      if action == "socket-watch" {
+        precondition(live.streaming)
+        FileHandle.standardOutput.write(Data("ready\n".utf8))
+        precondition(readLine() == "check")
+        do {
+          try await live.pull()
+          fatalError("Revoked socket could still read")
+        } catch SyncFault.http(403) { return }
+      }
+      let (text, _) = try live.reconcile(
+        "preserved live", selection: NSRange(location: 0, length: 0))
+      try await live.publish(caret: 0)
+      try Data(text.utf8).write(to: root.appending(path: "Vault/" + args[3] + "/Plan.md"))
+      let plan = try await engine.preview().plan
+      try await engine.apply(plan)
+      guard let snapshot = await engine.operation(for: plan.target) else {
+        fatalError("Missing snapshot operation")
+      }
+      try await live.retireIfCovered(by: plan, share: pair.share, snapshot: snapshot)
+      return
+    }
+    if action == "checkpoint" {
+      let ids = try await engine.checkpoint()
+      print(ids.base, ids.snapshot)
+      return
+    }
+    if action == "live" {
+      let editor = try SyncPair(code: readLine() ?? "")
+      let viewer = try SyncPair(code: readLine() ?? "")
+      guard let (version, file, state) = try await engine.liveBase(path: "Plan.md") else {
+        fatalError("Missing installed baseline")
+      }
+      @MainActor func join(_ device: SyncPair, _ name: String) async throws -> LiveSync {
+        let folder = state.appending(path: name)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return try await LiveSync(
+          pair: device, report: device.membership(), version: version,
+          file: file, state: folder, name: name)
+      }
+      let a = try await join(pair, "Alice")
+      let b = try await join(editor, "Bob")
+      let c = try await join(viewer, "Carol")
+      let end = NSRange(location: 9, length: 0)
+      try await a.pull()
+      try await b.pull()
+      _ = try a.reconcile("🪨original", selection: end)
+      _ = try b.reconcile("original!", selection: end)
+      precondition(a.streaming && b.streaming, "WebSocket transport unavailable")
+      try await a.publish(caret: 2, length: 4)
+      do {
+        try await b.publish(caret: 9)
+        fatalError("Race went undetected")
+      } catch SyncFault.http(412) {}
+      try await b.pull()
+      let (combined, caret) = try b.reconcile("original!", selection: end)
+      precondition(combined == "🪨original!" && caret.location == 11)
+      precondition(b.cursors().first?.name == "Alice" && b.cursors().first?.offset == 2)
+      precondition(b.cursors().first?.length == 4)
+      try await b.publish(caret: 11)
+      try await a.pull()
+      let (settled, _) = try a.reconcile("🪨original", selection: end)
+      precondition(settled == combined && a.cursors().first?.offset == 11)
+      try await c.pull()
+      let (observed, _) = try c.reconcile("original", selection: end)
+      precondition(c.viewer && observed == combined && c.cursors().count == 2)
+      try await c.publish(caret: 0)
+      let reopened = try await join(editor, "Bob")
+      try await reopened.pull()
+      let (again, _) = try reopened.reconcile(combined, selection: end)
+      precondition(again == combined && reopened.cursors().count == 2)
+      print("Live collaboration passed")
+      return
+    }
+    if ["continuous", "compact", "trash", "move"].contains(action) {
+      if action == "compact" {
+        guard let (version, file, state) = try await engine.liveBase(path: "Plan.md"),
+          file.document != nil else { fatalError("No persisted document") }
+        let report = try await pair.membership()
+        let writer = try LiveSync(pair: pair, report: report, version: version, file: file,
+          state: state, name: "Writer")
+        try await writer.pull()
+        precondition(writer.streaming)
+        var text = String(decoding: file.bytes, as: UTF8.self)
+        _ = try writer.reconcile(text, selection: NSRange())
+        for _ in 0..<132 {
+          text.append("x")
+          _ = try writer.reconcile(text, selection: NSRange())
+          try await writer.publish(caret: 0)
+          precondition(writer.streaming, "Unexpected HTTP fallback")
+        }
+        let fresh = state.appending(path: "cold")
+        try FileManager.default.createDirectory(at: fresh, withIntermediateDirectories: true)
+        let late = try LiveSync(pair: pair, report: report, version: version, file: file,
+          state: fresh, name: "Late")
+        try await late.pull()
+        let (joined, _) = try late.reconcile(String(decoding: file.bytes, as: UTF8.self),
+          selection: NSRange())
+        precondition(joined == text)
+        // A peer publishes the live text while this writer keeps typing offline.
+        let secret = try pair.keys(report).last!
+        let history = LiveHistory(share: pair.share, key: SymmetricKey(data: secret),
+          state: state, version: version)
+        let published = try history.combine(old: file, remote: file, path: file.path,
+          local: Data(text.utf8))!
+        let offline = Data((text + " offline").utf8)
+        let resumed = try history.combine(old: file, remote: published, path: file.path,
+          local: offline)
+        precondition(resumed?.bytes == offline, "Duplicated live edits after disconnect")
+        try Data(text.utf8).write(to: root.appending(path: "Vault/" + args[3] + "/Plan.md"))
+      }
+      if action == "move" || action == "trash" {
+        let path = action == "move" ? "Plan.md" : "Renamed.md"
+        guard let (_, _, state) = try await engine.liveBase(path: path) else { fatalError("No base") }
+        let folder = root.appending(path: "Vault/" + args[3])
+        if action == "move" {
+          try FileManager.default.moveItem(at: folder.appending(path: path), to: folder.appending(path: "Renamed.md"))
+          try SyncFileAction.record(in: state, from: path, to: "Renamed.md")
+        } else {
+          try VaultDisk(root: folder).trash(path)
+          try SyncFileAction.record(in: state, from: path, to: nil)
+        }
+      }
+      let auto = try await engine.preview(coedit: true, automatic: true)
+      precondition(auto.liveSafe, "Unsafe automatic plan: \(auto.plan.warnings)")
+      try await engine.apply(auto.plan)
+      return
+    }
     let preview = try await engine.preview()
     if args[2] == "downgrade" {
       precondition(preview.access == .editor && preview.plan.uploads)

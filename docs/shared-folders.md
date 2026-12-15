@@ -31,13 +31,13 @@ For remote devices follow the [HTTPS deployment guide](private-sync.md#docker-co
 3. The recipient creates an empty subfolder, opens **Private sync**, pastes the invitation, selects the subfolder and chooses **Pair and preview**. Cairn saves the device credential in Keychain before claiming the invitation. If interrupted, retry **Preview changes** on the saved connection. If access is denied, disconnect and ask the owner to revoke the old entry and issue a new invitation. Verify the server and intended folder before pairing. Review the downloaded changes before applying them.
 4. Repeat with other folders using **Add connection**. Sibling folders may use different servers. Cairn rejects duplicate shares and overlapping folders, including a whole-vault connection covering a shared folder. Disconnecting removes only the selected connection from Keychain. It leaves local files and server access intact. A disconnected member needs a new invitation to rejoin. Ask the owner to revoke the old device entry.
 
+For changes of ownership when a web account is deleted, see [automatic ownership transfer](server-admin.md#automatic-ownership-transfer). Prepare browser recovery before the owner leaves.
+
 The owner can refresh the roster, change a role or revoke a device. Revocation also rotates the key for future changes. Remaining devices retrieve new keys automatically on their next preview. Requests already authorized can finish. Revocation cannot remove existing copies, earlier keys or local edits. A viewer with local edits can move them outside the shared folder and restore the synced contents, or ask for editor access.
 
 ## Live changes
 
-Enable **Live sync while open** separately on each device and connection after reviewing the first sync. Cairn polls membership and the remote log head every five seconds while the vault is active. Saved local changes and new files in the selected folder can be published automatically, including attachments. Other windows reload after a sync installs files, once any unsaved edits are resolved. Refresh the vault after external edits. There is no continuous background service or simultaneous keystroke editing.
-
-Live sync waits for five seconds after typing and pauses for unsaved edits, unresolved drafts and open sheets. First sync, conflicting edits, deletions, moves, interrupted installs and flagged embeds require manual review. Look in Vault options for status and open **Private sync** to inspect a folder. Cairn rechecks folders awaiting review about once a minute. If a shared folder moves or is replaced, verify the local files and reconnect the correct folder. When offline, files remain editable. New previews check the current role before writing. A device that lost access can still export its local files.
+After the first reviewed sync, enable **Automatic sync** on each connection. To exchange unsaved Markdown edits and labeled cursors, also enable **Coedit open notes**. See [Phase 7 setup and limits](phase-7.md) for timing, background behavior, conflict review and recovery.
 
 ## Protocol and recovery limits
 

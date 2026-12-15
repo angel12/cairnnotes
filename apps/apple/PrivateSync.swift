@@ -2,10 +2,18 @@ import CryptoKit
 import Foundation
 
 /// The encrypted transport also carries the chunk and commit records of a vault snapshot.
+/// A room lineage and a complete Yrs update. Stored in the encrypted manifest
+/// as content-addressed parts, independently of the visible Markdown bytes.
+struct SyncDocument: Codable, Equatable, Sendable {
+  let lineage: UUID
+  let state: Data
+}
+
 struct SyncRevision: Codable, Equatable, Sendable {
   let fileID: UUID
   let path: String
   let bytes: Data
+  var document: SyncDocument? = nil
 }
 
 enum SyncFault: Error, Equatable {
@@ -27,6 +35,7 @@ final class NoRedirect: NSObject, URLSessionTaskDelegate {
 actor PrivateSync {
   enum Access: String, Sendable { case viewer, editor }
   private(set) var access: Access?
+  private(set) var supportsRetention = false
   private let keys: [SymmetricKey]
   private var epoch: Int? { keys.indices.last }
   private struct Envelope: Codable, Equatable {
@@ -37,6 +46,7 @@ actor PrivateSync {
   private struct Cursor: Codable, Equatable {
     var id = "start"
     var sequence = 0
+    var first: Int?
   }
 
   private let base: URL
@@ -124,6 +134,25 @@ actor PrivateSync {
 
   var pending: Int { queue.count }
   var received: Int { cursor.sequence }
+  var firstSequence: Int { cursor.first ?? 1 }
+  var headID: String { cursor.id }
+
+  private func envelope(at sequence: Int) throws -> Envelope {
+    guard sequence >= firstSequence, sequence <= cursor.sequence else {
+      throw SyncFault.historyChanged
+    }
+    let data = try Data(contentsOf: directory.appending(path: "\(sequence).json"))
+    return try JSONDecoder().decode(Envelope.self, from: data)
+  }
+
+  func operationID(at sequence: Int) throws -> String {
+    try envelope(at: sequence).id
+  }
+
+  func record(at sequence: Int) throws -> (String, SyncRevision) {
+    let item = try envelope(at: sequence)
+    return (item.id, try open(item))
+  }
 
   private var prefix: Data {
     guard let epoch else { return Data() }
@@ -165,20 +194,22 @@ actor PrivateSync {
   }
 
   /// Only the final manifest pointer publishes the previously uploaded chunks.
-  func publish(_ revision: SyncRevision) async throws {
+  func publish(_ revision: SyncRevision, checkpoint: String? = nil) async throws {
     guard !running, queue.isEmpty else { throw SyncFault.busy }
     let entry = try seal(revision)
     running = true
     defer { running = false }
     let (reply, response) = try await request(
-      "ops/" + entry.id, sending: entry.data, conditional: true)
+      "ops/" + entry.id, sending: entry.data, conditional: true, checkpoint: checkpoint)
     guard response.statusCode == 200,
       Int(String(decoding: reply, as: UTF8.self)) == cursor.sequence + 1
     else { throw SyncFault.invalidResponse }
 
   }
 
-  private func request(_ path: String, sending data: Data? = nil, conditional: Bool = false)
+  private func request(
+    _ path: String, sending data: Data? = nil, conditional: Bool = false, checkpoint: String? = nil
+  )
     async throws -> (
       Data, HTTPURLResponse
     )
@@ -191,11 +222,13 @@ actor PrivateSync {
       request.setValue(String(epoch), forHTTPHeaderField: "X-Cairn-Epoch")
     }
     request.httpMethod = data == nil ? "GET" : "PUT"
+    request.setValue("1", forHTTPHeaderField: "X-Cairn-Retention")
     request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
     request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
     if data != nil && cursor.sequence > 0 {
       request.setValue(cursor.id, forHTTPHeaderField: "X-Cairn-After")
     }
+    if let checkpoint { request.setValue(checkpoint, forHTTPHeaderField: "X-Cairn-Checkpoint") }
     if conditional { request.setValue(cursor.id, forHTTPHeaderField: "X-Cairn-Expected") }
     request.httpBody = data
     let (body, response) = try await session.data(for: request, delegate: NoRedirect())
@@ -229,6 +262,7 @@ actor PrivateSync {
     running = true
     defer { running = false }
     let (data, response) = try await request("next/" + cursor.id)
+    supportsRetention = response.value(forHTTPHeaderField: "X-Cairn-Retention") == "1"
     if let role = response.value(forHTTPHeaderField: "X-Cairn-Role") {
       guard let current = Access(rawValue: role) else { throw SyncFault.invalidResponse }
       access = current
@@ -240,7 +274,10 @@ actor PrivateSync {
     if response.statusCode == 204 { return nil }
     guard let id = response.value(forHTTPHeaderField: "x-cairn-id"), id.utf8.count == 32,
       let number = response.value(forHTTPHeaderField: "x-cairn-sequence"),
-      let sequence = Int(number), sequence == cursor.sequence + 1
+      let sequence = Int(number), sequence > 0, sequence < Int.max,
+      sequence == cursor.sequence + 1
+        || (cursor.sequence == 0 && cursor.id == "start"
+          && response.value(forHTTPHeaderField: "X-Cairn-Base") == number)
     else { throw SyncFault.invalidResponse }
     let envelope = Envelope(id: id, data: data)
     let revision = try open(envelope)
@@ -251,7 +288,8 @@ actor PrivateSync {
     } else {
       try JSONEncoder().encode(envelope).write(to: file, options: stateWrite)
     }
-    let next = Cursor(id: id, sequence: sequence)
+    let next = Cursor(
+      id: id, sequence: sequence, first: cursor.sequence == 0 ? sequence : cursor.first)
     try JSONEncoder().encode(next).write(
       to: directory.appending(path: "cursor.json"), options: stateWrite)
     cursor = next
@@ -259,9 +297,7 @@ actor PrivateSync {
   }
 
   func revision(at sequence: Int) throws -> SyncRevision {
-    guard sequence > 0 && sequence <= cursor.sequence else { throw SyncFault.invalidResponse }
-    let file = directory.appending(path: "\(sequence).json")
-    return try open(JSONDecoder().decode(Envelope.self, from: Data(contentsOf: file)))
+    try record(at: sequence).1
   }
 }
 

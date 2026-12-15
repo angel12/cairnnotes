@@ -52,6 +52,76 @@ final class RoundTripTests: XCTestCase {
 
   // The sample relay exchange exists only in debug builds of the app.
   #if DEBUG
+  @MainActor func testCollaborativeNote() async throws {
+    let fields = (ProcessInfo.processInfo.environment["CAIRN_TEST_PAIR"] ?? "")
+      .components(separatedBy: ":")
+    guard fields.count >= 8 else { throw XCTSkip("Use scripts/roundtrip.sh") }
+    // The disposable Mac group is common to both test hosts. Real invitation
+    // redemption and distinct device credentials are exercised by vault_restore.py.
+    let config: [String: Any] = [
+      "share": fields[fields.count - 2], "token": fields[fields.count - 1],
+      "key": Data(SHA256.hash(data: Data(fields[3].utf8))).base64EncodedString(),
+      "owner": true, "folderOnly": true, "server": "http://127.0.0.1:" + fields[0],
+    ]
+    let pair = try SyncPair(
+      code: JSONSerialization.data(withJSONObject: config).base64EncodedString())
+    let state = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: state) }
+    let file = SyncRevision(
+      fileID: try XCTUnwrap(UUID(uuidString: "6420DF6F-7357-450A-ACB9-8E9683DEC913")),
+      path: "Plan.md", bytes: Data("lake".utf8))
+    #if os(macOS)
+      let name = "Mac"
+      let other = "iPad"
+      let initial = "🪨lake"
+      let caret = 2
+      let expected = 7
+    #else
+      let name = "iPad"
+      let other = "Mac"
+      let initial = "lake!"
+      let caret = 5
+      let expected = 2
+    #endif
+    let client = try await LiveSync(
+      pair: pair, report: pair.membership(), version: file.fileID,
+      file: file, state: state, name: name)
+    let editor = EditorSession()
+    var text = initial
+    XCTAssertTrue(editor.applyLiveText(text, selection: NSRange(location: caret, length: 0)))
+    let deadline = ContinuousClock.now.advanced(by: .seconds(90))
+    while ContinuousClock.now < deadline {
+      try await client.pull()
+      let (merged, selection) = try client.reconcile(text, selection: editor.liveSelection)
+      if merged != text {
+        XCTAssertTrue(editor.applyLiveText(merged, selection: selection))
+        text = merged
+      }
+      do {
+        try await client.publish(caret: editor.liveCaret, length: name == "Mac" ? 2 : 0)
+      } catch SyncFault.http(412) {
+        continue
+      }
+      if text == "🪨lake!", let cursor = client.cursors().first(where: { $0.name == other }) {
+        XCTAssertTrue(client.streaming)
+        XCTAssertEqual(cursor.length, other == "Mac" ? 2 : 0)
+        editor.showPeers([
+          LivePeer(id: cursor.id, name: cursor.name, offset: cursor.offset, length: cursor.length)
+        ])
+        XCTAssertEqual(cursor.offset, expected)
+        #if os(macOS)
+          XCTAssertEqual(editor.view.string, text)
+        #else
+          XCTAssertEqual(editor.view.text, text)
+        #endif
+        return
+      }
+      try await Task.sleep(for: .milliseconds(150))
+    }
+    XCTFail("Timed out waiting for the other editor and its relative caret")
+  }
+
   @MainActor func testLinkedNote() async throws {
     guard let address = ProcessInfo.processInfo.environment["CAIRN_RELAY"],
       address.hasPrefix("http://127.0.0.1:"), let server = URL(string: address)

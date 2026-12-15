@@ -11,3 +11,5 @@
 !agent/Cargo.toml
 !agent/src/
 !agent/src/**
+!server/web/
+!server/web/**

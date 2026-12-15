@@ -1,7 +1,18 @@
 //! Cairn v1 development server. The append-only log contains opaque client envelopes.
+mod access;
+mod admin;
+mod backup;
+mod live;
 mod membership;
+mod operations;
+mod retention;
+mod retire;
+mod socket;
+mod stats;
+mod storage;
 #[cfg(test)]
 mod tests;
+mod web;
 use axum::{
     Router,
     body::Bytes,
@@ -14,7 +25,7 @@ use axum::{
     routing::{get, put},
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
@@ -23,15 +34,15 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Grant {
     share: String,
     token_hash: String,
     write: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     folder_only: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     owner: bool,
 }
 
@@ -41,6 +52,15 @@ struct Grant {
 enum Failure {
     Status(Status),
     StaleEpoch(i64),
+}
+
+impl Failure {
+    fn status(self) -> Status {
+        match self {
+            Self::Status(status) => status,
+            Self::StaleEpoch(_) => Status::PRECONDITION_FAILED,
+        }
+    }
 }
 
 impl From<Status> for Failure {
@@ -95,17 +115,29 @@ struct Server {
     config: std::path::PathBuf,
     grants: Mutex<Option<(Stamp, Arc<Vec<Grant>>)>>,
     db: Mutex<Connection>,
+    presence: live::Presence,
+    events: socket::Events,
 }
 
-fn valid_id(id: &str) -> bool {
-    id.len() == 32
-        && id
+/// Whether `value` is exactly `len` lowercase hexadecimal digits.
+fn valid_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
+fn valid_id(id: &str) -> bool {
+    valid_hex(id, 32)
+}
+
 fn load_grants(config: &std::path::Path) -> Result<Vec<Grant>, Box<dyn std::error::Error>> {
-    let grants: Vec<Grant> = serde_json::from_slice(&std::fs::read(config)?)?;
+    parse_grants(&std::fs::read(config)?)
+}
+
+/// Parses and validates grants exactly as the server does on every request.
+fn parse_grants(bytes: &[u8]) -> Result<Vec<Grant>, Box<dyn std::error::Error>> {
+    let grants: Vec<Grant> = serde_json::from_slice(bytes)?;
     let mut seen = HashSet::new();
     if grants.iter().any(|g| {
         (g.owner
@@ -143,6 +175,8 @@ impl Server {
             config,
             grants: Mutex::new(None),
             db: Mutex::new(db),
+            presence: live::Presence::default(),
+            events: socket::Events::new(),
         }
     }
 
@@ -195,17 +229,18 @@ impl Server {
         writing: bool,
     ) -> Result<&'static str, Failure> {
         let digest = credential(headers)?;
+        web::check_device(db, share, &digest)?;
         if let Some(owner) = grants.iter().find(|g| g.share == share && g.owner) {
             if headers.get("x-cairn-scope").and_then(|v| v.to_str().ok()) != Some("folder") {
                 return Err(Status::FORBIDDEN.into());
             }
-            let role = membership::access(
-                db,
-                share,
-                &digest,
-                headers,
-                bool::from(owner.token_hash.as_bytes().ct_eq(digest.as_bytes())),
-            )?;
+            let owner_hash = web::effective(db, share, &owner.token_hash)
+                .map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
+            let is_owner = bool::from(owner_hash.as_bytes().ct_eq(digest.as_bytes()));
+            if headers.contains_key("x-cairn-checkpoint") && !is_owner {
+                return Err(Status::FORBIDDEN.into());
+            }
+            let role = membership::access(db, share, &digest, headers, is_owner)?;
             if writing && role != "editor" {
                 return Err(Status::FORBIDDEN.into());
             }
@@ -241,13 +276,23 @@ impl Server {
         tokio::task::spawn_blocking(move || {
             let (mut db, grants) = self.lock()?;
             let role = Self::authorize(&db, &grants, &headers, &share, writing)?;
-            let mut response = work(&mut db, share).map_err(|err| {
-                eprintln!("Storage error: {err}");
-                Status::INTERNAL_SERVER_ERROR
-            })?;
+            if writing || !headers.contains_key("x-cairn-retention") {
+                storage::log_tracking(storage::record_access(
+                    &db,
+                    &share,
+                    &credential(&headers)?,
+                    storage::Capability::from_headers(&headers),
+                    None,
+                ));
+            }
+            let mut response = work(&mut db, share).map_err(operations::sqlite_status)?;
             response
                 .headers_mut()
                 .insert("x-cairn-role", axum::http::HeaderValue::from_static(role));
+            response.headers_mut().insert(
+                "x-cairn-retention",
+                axum::http::HeaderValue::from_static("1"),
+            );
             Ok(response)
         })
         .await
@@ -265,7 +310,7 @@ async fn no_store(mut response: Response) -> Response {
 }
 
 /// Liveness and readiness: the grants file parses and the database answers.
-async fn health(State(server): State<Arc<Server>>) -> Status {
+async fn health(State(server): State<Arc<Server>>) -> Response {
     tokio::task::spawn_blocking(move || {
         let ready = server.grants().is_ok()
             && server.db.lock().is_ok_and(|db| {
@@ -284,7 +329,14 @@ async fn health(State(server): State<Arc<Server>>) -> Status {
         }
     })
     .await
-    .unwrap_or(Status::SERVICE_UNAVAILABLE)
+    .map(|status| {
+        if status == Status::OK {
+            (status, "ok\n").into_response()
+        } else {
+            status.into_response()
+        }
+    })
+    .unwrap_or_else(|_| Status::SERVICE_UNAVAILABLE.into_response())
 }
 
 /// `cairn-server --healthcheck` probes `/healthz` on the local port, for
@@ -346,9 +398,32 @@ async fn append(
                 .map_err(|_| Status::BAD_REQUEST)
         })
         .transpose()?;
+    let supports_checkpoint = headers.get("x-cairn-retention").is_some_and(|h| h == "1");
+    let checkpoint = headers
+        .get("x-cairn-checkpoint")
+        .map(|value| {
+            let base = value.to_str().map_err(|_| Status::BAD_REQUEST)?;
+            if !valid_id(base) || expected.is_none() {
+                return Err(Status::BAD_REQUEST);
+            }
+            Ok(base.to_owned())
+        })
+        .transpose()?;
     server
         .run(headers, share, true, move |db, share| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // Older clients might reuse parts predating the checkpoint, which
+            // would invalidate future restores after a prefix is pruned.
+            if !supports_checkpoint
+                && (checkpoint.is_some()
+                    || tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM checkpoints_v1 WHERE share=?1)",
+                        [&share],
+                        |row| row.get::<_, bool>(0),
+                    )?)
+            {
+                return Ok(Status::UPGRADE_REQUIRED.into_response());
+            }
             if let Some(anchor) = anchor
                 && tx
                     .query_row(
@@ -395,6 +470,20 @@ async fn append(
                     |row| row.get(0),
                 )?,
             };
+            if let Some(base) = checkpoint {
+                if previous.is_some() {
+                    // Retrying a committed ID must never create or change its boundary.
+                    return Ok(seq.to_string().into_response());
+                }
+                let rows = tx.execute(
+                    "INSERT INTO checkpoints_v1(share,base,snapshot,created)
+                     SELECT share,id,?3,unixepoch() FROM ops WHERE share=?1 AND id=?2 AND seq<?4",
+                    params![share, base, id, seq],
+                )?;
+                if rows != 1 {
+                    return Ok(Status::CONFLICT.into_response());
+                }
+            }
             tx.commit()?;
             Ok(seq.to_string().into_response())
         })
@@ -410,6 +499,8 @@ async fn next(
     if cursor != "start" && !valid_id(&cursor) {
         return Err(Status::BAD_REQUEST.into());
     }
+    let capability = storage::Capability::from_headers(&headers);
+    let digest = credential(&headers)?;
     server.run(headers, share, false, move |db, share| {
         let after = if cursor == "start" { 0_i64 } else {
             let Some(seq) = db.query_row("SELECT seq FROM ops WHERE share=?1 AND id=?2",
@@ -418,11 +509,18 @@ async fn next(
                 };
             seq
         };
+        storage::log_tracking(storage::record_access(db, &share, &digest, capability, Some(after)));
         let entry = db.query_row("SELECT id,seq,envelope FROM ops WHERE share=?1 AND seq>?2 ORDER BY seq LIMIT 1",
             params![share,after], |row| Ok((row.get::<_,String>(0)?,row.get::<_,i64>(1)?,row.get::<_,Vec<u8>>(2)?))).optional()?;
         Ok(match entry {
-            Some((id,seq,data)) => ([("x-cairn-id",id),("x-cairn-sequence",seq.to_string())],data).into_response(),
-            None => Status::NO_CONTENT.into_response(),
+            Some((id,seq,data)) => {
+                let mut response = ([("x-cairn-id",id),("x-cairn-sequence",seq.to_string()),("cache-control","no-store".to_owned())],data).into_response();
+                if after == 0 && seq > 1 {
+                    response.headers_mut().insert("x-cairn-base", seq.into());
+                }
+                response
+            },
+            None => (Status::NO_CONTENT,[("cache-control","no-store")]).into_response(),
         })
     }).await
 }
@@ -455,7 +553,25 @@ fn limited_router(server: Arc<Server>, slots: Arc<tokio::sync::Semaphore>) -> Ro
             get(membership::list).post(membership::modify),
         )
         .route("/v1/shares/{share}/ops/{id}", put(append))
+        .route(
+            "/v1/shares/{share}/live/{room}/socket",
+            get(socket::upgrade),
+        )
         .route("/v1/shares/{share}/next/{cursor}", get(next))
+        .route(
+            "/v1/shares/{share}/live/{room}",
+            get(live::read)
+                .put(live::append)
+                .layer(DefaultBodyLimit::max(live::MAX_APPEND_BODY)),
+        )
+        .route(
+            "/v1/shares/{share}/live/{room}/presence/{peer}",
+            put(live::announce),
+        )
+        .route(
+            "/v1/shares/{share}/live/{room}/retire",
+            axum::routing::post(retire::retire),
+        )
         .layer(axum::middleware::from_fn_with_state(slots, shed))
         // Added after the limit so health probes are never shed.
         .route("/healthz", get(health))
@@ -482,32 +598,66 @@ fn private_grants(config: &std::path::Path) -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "--healthcheck")
-    {
-        return healthcheck();
-    }
-    let mut args = std::env::args_os().skip(1);
-    let db_path = args
-        .next()
-        .ok_or("Expected database path and grants.json")?;
-    let config = args.next().ok_or("Expected grants.json")?;
-    let config = std::path::PathBuf::from(config);
-    load_grants(&config)?;
-    private_grants(&config)?;
-    let db = Connection::open(db_path)?;
+/// Creates or migrates every table. Additive and idempotent; shared with `admin`.
+fn initialize(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(
         "PRAGMA synchronous=FULL;
+        CREATE TABLE IF NOT EXISTS checkpoints_v1 (
+          share TEXT NOT NULL, base TEXT NOT NULL, snapshot TEXT NOT NULL, created INTEGER NOT NULL,
+          PRIMARY KEY(share,snapshot)
+        ) STRICT;
         CREATE TABLE IF NOT EXISTS ops (
           share TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL,
           envelope BLOB NOT NULL, PRIMARY KEY(share,seq), UNIQUE(share,id)
         ) STRICT;",
     )?;
-    membership::initialize(&db)?;
-    let app = router(Arc::new(Server::new(config, db)));
+    membership::initialize(db)?;
+    live::initialize(db)?;
+    storage::initialize(db)?;
+    operations::initialize(db)?;
+    web::initialize(db)
+}
+
+/// How long a request waits for an administrator's transaction before failing.
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args_os().skip(1);
+    let first = args
+        .next()
+        .ok_or("Expected database path and grants.json, or admin")?;
+    if first == "--healthcheck" {
+        return healthcheck();
+    }
+    if first == "admin" {
+        if let Err(err) = admin::main(args) {
+            eprintln!("error: {err:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    let config = args.next().ok_or("Expected grants.json")?;
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(serve(first.into(), config.into()))
+}
+
+async fn serve(
+    db_path: std::path::PathBuf,
+    config: std::path::PathBuf,
+) -> Result<(), Box<dyn std::error::Error>> {
+    private_grants(&config)?;
+    load_grants(&config)?;
+    let db = Connection::open(&db_path)?;
+    db.busy_timeout(BUSY_TIMEOUT)?;
+    initialize(&db)?;
+    let monitoring = operations::routes(db_path.clone())?;
+    let console = web::routes(db_path, config.clone())?;
+    let app = router(Arc::new(Server::new(config, db)))
+        .merge(console)
+        .merge(monitoring)
+        .layer(axum::middleware::from_fn(operations::observe));
     let port = std::env::var("CAIRN_PORT")
         .unwrap_or_else(|_| "47392".into())
         .parse::<u16>()?;

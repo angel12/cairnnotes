@@ -1,0 +1,346 @@
+//! Access review and emergency revocation using the existing grants file and
+//! app-managed memberships. Membership changes that need new folder keys stay with
+//! the owner's app; the server can only withdraw a grant.
+use crate::{
+    Grant,
+    admin::{Format, Mode, check_share, file_stamp, format_time, now},
+};
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use std::{
+    fs::{self, File, OpenOptions},
+    io::Write,
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::Path,
+};
+
+/// Shortest token-hash prefix accepted to select a grant.
+const MIN_PREFIX: usize = 8;
+
+/// Where a credential comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Source {
+    /// A private device grant in grants.json.
+    Grant,
+    /// The owner grant of a shared folder.
+    Owner,
+    /// A device that claimed a shared-folder invitation.
+    Member,
+    /// An invitation not yet claimed.
+    Invitation,
+}
+
+/// One credential with its recorded use. Times are Unix seconds.
+#[derive(Debug, Clone, Serialize)]
+pub struct Credential {
+    pub share: String,
+    pub source: Source,
+    /// Token hash (grants) or device hash (members); absent for invitations.
+    pub hash: Option<String>,
+    pub role: String,
+    pub label: Option<String>,
+    pub member_id: Option<String>,
+    pub expires: Option<i64>,
+    pub first_seen: Option<i64>,
+    pub last_seen: Option<i64>,
+    /// When the device last advertised the retention contract.
+    pub retention_capable_at: Option<i64>,
+    /// Highest snapshot-log sequence the device confirmed it stored.
+    pub cursor: Option<i64>,
+}
+
+/// Lists every credential, optionally for one share.
+///
+/// # Errors
+/// Fails on SQLite errors or invalid grants.
+pub fn list(db: &Connection, grants: &Path, only: Option<&str>, format: Format) -> Result<()> {
+    if let Some(share) = only {
+        check_share(share)?;
+    }
+    let credentials = collect(db, grants, only)?;
+    if format == Format::Json {
+        println!("{}", serde_json::to_string_pretty(&credentials)?);
+        return Ok(());
+    }
+    if credentials.is_empty() {
+        println!("No credentials.");
+        return Ok(());
+    }
+    println!(
+        "{:<32}  {:<10}  {:<12}  {:<6}  {:<20}  {:<17}  {:>6}  {:<9}",
+        "SHARE", "SOURCE", "HASH", "ROLE", "LABEL", "LAST SEEN", "CURSOR", "RETENTION"
+    );
+    let at = now();
+    for c in &credentials {
+        let last_seen = match (c.source, c.expires) {
+            (Source::Invitation, Some(expires)) if expires <= at => {
+                format!("expired {}", format_time(Some(expires)))
+            }
+            (Source::Invitation, expires) => format!("until {}", format_time(expires)),
+            _ if c.last_seen.is_none() => "never recorded".to_owned(),
+            _ => format_time(c.last_seen),
+        };
+        println!(
+            "{:<32}  {:<10}  {:<12}  {:<6}  {:<20}  {:<17}  {:>6}  {:<9}",
+            c.share,
+            match c.source {
+                Source::Grant => "grant",
+                Source::Owner => "owner",
+                Source::Member => "member",
+                Source::Invitation => "invitation",
+            },
+            c.hash.as_deref().map_or("-", |h| &h[..12.min(h.len())]),
+            c.role,
+            c.label.as_deref().unwrap_or("-"),
+            last_seen,
+            c.cursor.map_or_else(|| "-".to_owned(), |n| n.to_string()),
+            if c.retention_capable_at.is_some() {
+                "yes"
+            } else {
+                "no"
+            },
+        );
+    }
+    Ok(())
+}
+
+/// Whether revoking an owner grant, which locks out every member, is permitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerLockout {
+    Refuse,
+    Allow,
+}
+
+/// Removes the one grant of `share` whose token hash starts with `prefix`.
+///
+/// The file is replaced atomically with the same owner and mode, a timestamped copy
+/// of the previous file is kept beside it, and the result is validated exactly as the
+/// server validates it, so a mistake cannot leave the server failing open.
+///
+/// # Errors
+/// Refuses ambiguous or missing matches, owner grants without [`OwnerLockout::Allow`],
+/// and any filesystem failure before the rename.
+pub fn revoke(
+    grants_path: &Path,
+    share: &str,
+    prefix: &str,
+    lockout: OwnerLockout,
+    mode: Mode,
+) -> Result<()> {
+    check_share(share)?;
+    ensure!(
+        prefix.len() >= MIN_PREFIX
+            && prefix.len() <= 64
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+        "--token-hash needs {MIN_PREFIX} to 64 lowercase hex digits"
+    );
+    let original =
+        fs::read(grants_path).with_context(|| format!("reading {}", grants_path.display()))?;
+    let grants: Vec<Grant> = crate::parse_grants(&original)
+        .map_err(|err| anyhow::anyhow!("{err}"))
+        .context("the current grants file is invalid; repair it before revoking")?;
+    let matches: Vec<usize> = grants
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| g.share == share && g.token_hash.starts_with(prefix))
+        .map(|(i, _)| i)
+        .collect();
+    let index = match matches.as_slice() {
+        [index] => *index,
+        [] => bail!("no grant of share {share} has a token hash starting with {prefix}"),
+        _ => bail!("{} grants match {prefix}; give more digits", matches.len()),
+    };
+    let target = &grants[index];
+    if target.owner && lockout == OwnerLockout::Refuse {
+        bail!(
+            "this is the owner grant of a shared folder; revoking it locks out every member. \
+             Pass --allow-owner-lockout if that is intended"
+        );
+    }
+    println!(
+        "Revoke {} grant {} of share {share}{}",
+        if target.write { "editor" } else { "viewer" },
+        &target.token_hash[..16],
+        if target.owner {
+            " (folder owner: every member loses access)"
+        } else {
+            ""
+        }
+    );
+    if mode == Mode::DryRun {
+        println!("Dry run: grants file unchanged. Add --apply to revoke.");
+        return Ok(());
+    }
+    let mut remaining = grants;
+    remaining.remove(index);
+    let backup = replace_grants(grants_path, &original, &remaining)?;
+    println!(
+        "Revoked. The server applies it on the next request. Previous file kept as {backup}.\n\
+         Also run `python3 deploy/pair.py revoke <device>` on the administrator machine, or a later \
+         `pair.py export` will restore this grant."
+    );
+    Ok(())
+}
+
+/// Writes a new file with the permissions and ownership of `like`.
+fn write_like(path: &Path, bytes: &[u8], like: &fs::Metadata) -> Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    file.write_all(bytes)?;
+    // The server may run as another user (UID 10001 in Compose); keep it able to read.
+    if (file.metadata()?.uid(), file.metadata()?.gid()) != (like.uid(), like.gid()) {
+        std::os::unix::fs::fchown(&file, Some(like.uid()), Some(like.gid())).with_context(
+            || {
+                let _ = fs::remove_file(path);
+                format!(
+                    "keeping owner {}:{} of the grants file (run as that user or root)",
+                    like.uid(),
+                    like.gid()
+                )
+            },
+        )?;
+    }
+    file.set_permissions(fs::Permissions::from_mode(like.mode() & 0o7777))?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Shared by the CLI and the authenticated console.
+pub fn collect(db: &Connection, grants: &Path, only: Option<&str>) -> Result<Vec<Credential>> {
+    let grants = crate::load_grants(grants)
+        .map_err(|err| anyhow::anyhow!("{err}"))
+        .with_context(|| format!("reading {}", grants.display()))?;
+    let mut credentials = Vec::new();
+    for grant in grants.iter().filter(|g| only.is_none_or(|s| s == g.share)) {
+        credentials.push(Credential {
+            share: grant.share.clone(),
+            source: if grant.owner {
+                Source::Owner
+            } else {
+                Source::Grant
+            },
+            hash: Some(if grant.owner {
+                crate::web::effective(db, &grant.share, &grant.token_hash)?
+            } else {
+                grant.token_hash.clone()
+            }),
+            role: if grant.write { "editor" } else { "viewer" }.to_owned(),
+            label: None,
+            member_id: None,
+            expires: None,
+            first_seen: None,
+            last_seen: None,
+            retention_capable_at: None,
+            cursor: None,
+        });
+    }
+    let mut stmt = db.prepare(
+        "SELECT share,id,label,role,expires,device FROM members_v1
+         WHERE ?1 IS NULL OR share=?1 ORDER BY share,label,id",
+    )?;
+    let members = stmt.query_map([only], |r| {
+        let device: Option<String> = r.get(5)?;
+        Ok(Credential {
+            share: r.get(0)?,
+            source: if device.is_some() {
+                Source::Member
+            } else {
+                Source::Invitation
+            },
+            member_id: Some(r.get(1)?),
+            label: Some(r.get(2)?),
+            role: r.get(3)?,
+            expires: device.is_none().then(|| r.get(4)).transpose()?,
+            hash: device,
+            first_seen: None,
+            last_seen: None,
+            retention_capable_at: None,
+            cursor: None,
+        })
+    })?;
+    for member in members {
+        credentials.push(member?);
+    }
+    for credential in &mut credentials {
+        let Some(hash) = &credential.hash else {
+            continue;
+        };
+        if let Some((first, last, capable, cursor)) = db
+            .query_row(
+                "SELECT first_seen,last_seen,capable_at,cursor FROM access_v1
+                 WHERE share=?1 AND credential=?2",
+                params![credential.share, hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?
+        {
+            credential.first_seen = Some(first);
+            credential.last_seen = Some(last);
+            credential.retention_capable_at = capable;
+            credential.cursor = Some(cursor);
+        }
+    }
+    credentials.sort_by(|a, b| a.share.cmp(&b.share));
+    Ok(credentials)
+}
+
+pub fn add_owner(path: &Path, share: &str, token_hash: &str) -> Result<()> {
+    let original = fs::read(path)?;
+    let mut grants = crate::parse_grants(&original).map_err(|e| anyhow::anyhow!("{e}"))?;
+    ensure!(
+        !grants.iter().any(|g| g.share == share),
+        "share already exists"
+    );
+    grants.push(Grant {
+        share: share.to_owned(),
+        token_hash: token_hash.to_owned(),
+        write: true,
+        folder_only: true,
+        owner: true,
+    });
+    replace_grants(path, &original, &grants)?;
+    Ok(())
+}
+
+fn replace_grants(grants_path: &Path, original: &[u8], remaining: &[Grant]) -> Result<String> {
+    let mut bytes = serde_json::to_vec_pretty(remaining)?;
+    bytes.push(b'\n');
+    let reparsed = crate::parse_grants(&bytes).map_err(|err| anyhow::anyhow!("{err}"))?;
+    ensure!(reparsed == remaining, "rewritten grants do not round-trip");
+    let metadata = fs::metadata(grants_path)?;
+    let dir = grants_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = grants_path
+        .file_name()
+        .context("grants path has no file name")?
+        .to_string_lossy();
+    let stamp = format!(
+        "{}-{}",
+        file_stamp(now()),
+        getrandom::u32().map_err(|e| anyhow::anyhow!("{e}"))?
+    );
+    write_like(
+        &dir.join(format!("{name}.{stamp}.bak")),
+        original,
+        &metadata,
+    )?;
+    let temporary = dir.join(format!(".{name}.{stamp}.tmp"));
+    write_like(&temporary, &bytes, &metadata)?;
+    ensure!(fs::read(grants_path)? == original, "grants changed");
+    fs::rename(&temporary, grants_path).with_context(|| {
+        let _ = fs::remove_file(&temporary);
+        format!("replacing {}", grants_path.display())
+    })?;
+    File::open(dir)?.sync_all()?;
+    Ok(format!("{name}.{stamp}.bak"))
+}
