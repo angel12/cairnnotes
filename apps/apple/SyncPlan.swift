@@ -212,6 +212,11 @@ struct SyncPlan: Codable, Sendable {
           droppedHistory = true
           warnings.append("Co-editing history does not match the file · merged as text · " + name)
         }
+        // This note's co-editing history ends here. Live edits that only this
+        // device's checkpoint holds would be lost with it, so keep them.
+        if let unsaved = history.stranded(old: old, remote: other, local: bytes) {
+          recover(path, unsaved)
+        }
       }
       let merged: Data
       if bytes == other.bytes || other.bytes == old.bytes {

@@ -356,6 +356,45 @@ struct LiveHistory: Sendable {
     return value
   }
 
+  private func cache(for old: SyncRevision) -> (url: URL, aad: Data) {
+    let room = Self.room(share: share, key: key, file: old, version: version)
+    return (state.appending(path: "live-" + room), Data("cairn/live/v1/\(share)/\(room)/cache".utf8))
+  }
+
+  /// Text that only this device's co-editing checkpoint for `old` holds: live edits
+  /// that never reached the file. When a note's co-editing history is not carried
+  /// forward, the next session opens a different room and would never read this
+  /// checkpoint again, so the planner keeps the text as a separate copy.
+  func stranded(old: SyncRevision, remote: SyncRevision, local: Data) -> Data? {
+    let cache = cache(for: old)
+    guard let sealed = try? Data(contentsOf: cache.url),
+      let box = try? AES.GCM.SealedBox(combined: sealed),
+      let opened = try? AES.GCM.open(box, using: key, authenticating: cache.aad),
+      let checkpoint = try? JSONDecoder().decode(LiveCheckpoint.self, from: opened)
+    else { return nil }
+    let base =
+      (try? Self.replica(old, text: String(decoding: old.bytes, as: UTF8.self))) ?? liveSeed(body: "")
+    guard let saved = try? merge(state: base.bytes, remote: checkpoint.working) else { return nil }
+    let body = Data(saved.body.utf8)
+    // Equal to the file as it was when the checkpoint was written: nothing unsaved.
+    guard body != local, body != old.bytes, body != remote.bytes,
+      checkpoint.diskHash != Data(SHA256.hash(data: body))
+    else { return nil }
+    return body
+  }
+
+  /// Writes the checkpoint a live session keeps for `old`. For tests.
+  func storeCheckpoint(working: Replica, disk: Data?, for old: SyncRevision) throws {
+    let cache = cache(for: old)
+    let checkpoint = LiveCheckpoint(
+      received: 0, confirmed: working.bytes, working: working.bytes,
+      diskHash: disk.map { Data(SHA256.hash(data: $0)) }, baseline: version)
+    let box = try AES.GCM.seal(
+      JSONEncoder().encode(checkpoint), using: key, authenticating: cache.aad)
+    guard let combined = box.combined else { throw SyncFault.invalidResponse }
+    try combined.write(to: cache.url, options: .atomic)
+  }
+
   func combine(old: SyncRevision, remote: SyncRevision, path: String, local: Data) throws -> SyncRevision? {
     guard path.lowercased().hasSuffix(".md"), max(old.bytes.count, local.count, remote.bytes.count) <= 512 * 1024
     else { return nil }

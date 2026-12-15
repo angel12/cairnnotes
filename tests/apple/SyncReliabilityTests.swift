@@ -172,6 +172,32 @@ final class SyncReliabilityTests: XCTestCase {
     XCTAssertEqual(plan.result.first?.document, remote.document)
   }
 
+  func testUnsavedLiveEditsSurviveADroppedCoeditingHistory() throws {
+    let version = UUID()
+    let history = LiveHistory(
+      share: hex(32), key: SymmetricKey(size: .bits256), state: try temporaryDirectory(),
+      version: version)
+    let old = SyncRevision(fileID: UUID(), path: "Note.md", bytes: Data("one\ntwo\n".utf8))
+    // Another device dropped the history and published plain text.
+    let remote = SyncRevision(fileID: old.fileID, path: old.path, bytes: Data("one\ntwo\nthree\n".utf8))
+    let seed = liveSeed(body: "one\ntwo\n")
+    let typed = try edit(state: seed.bytes, body: "zero\none\ntwo\n", name: "")
+    // The checkpoint was written while the file still held the old text.
+    try history.storeCheckpoint(working: typed, disk: old.bytes, for: old)
+    let plan = try SyncPlan.make(
+      base: [old], remote: [remote], local: [old.path: old.bytes], parent: version,
+      deleteMissing: false, history: history)
+    let copy = try XCTUnwrap(plan.result.first { $0.path == "Note recovered 1.md" })
+    XCTAssertEqual(String(decoding: copy.bytes, as: UTF8.self), "zero\none\ntwo\n")
+    XCTAssertFalse(plan.warnings.isEmpty)
+    // A checkpoint that matched the file when it was written holds nothing unsaved.
+    try history.storeCheckpoint(working: typed, disk: Data("zero\none\ntwo\n".utf8), for: old)
+    let quiet = try SyncPlan.make(
+      base: [old], remote: [remote], local: [old.path: old.bytes], parent: version,
+      deleteMissing: false, history: history)
+    XCTAssertNil(quiet.result.first { $0.path.contains("recovered") })
+  }
+
   // MARK: #120 consent records
 
   private func stateWithBaseline() throws -> (URL, UUID) {
