@@ -399,3 +399,389 @@ fn real_model_retrieval_and_freshness() {
         assert_eq!(changed["structuredContent"]["hits"], json!([]));
     });
 }
+
+/// A Mac-issued grant for `root`, as the AI Agents panel writes it.
+fn grant_for(root: &Path, create: bool, append: bool) -> (tempfile::TempDir, std::path::PathBuf) {
+    let state = tempfile::tempdir().unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let folder = state.path().join("Agents").join(&id);
+    fs::create_dir_all(&folder).unwrap();
+    fs::create_dir_all(state.path().join("AgentDecisions").join(&id)).unwrap();
+    let policies = state.path().join("AgentGrants");
+    fs::create_dir(&policies).unwrap();
+    let meta = fs::metadata(root).unwrap();
+    let policy = json!({"id":id,"device":meta.dev(),"inode":meta.ino(),"create":create,"append":append,"active":true});
+    fs::write(policies.join(&id), policy.to_string()).unwrap();
+    (state, folder)
+}
+
+fn requests(folder: &Path) -> Vec<Value> {
+    let mut found: Vec<Value> = fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "request"))
+        .map(|path| serde_json::from_slice(&fs::read(path).unwrap()).unwrap())
+        .collect();
+    found.sort_by_key(|request| request["path"].as_str().unwrap().to_owned());
+    found
+}
+
+#[test]
+fn requested_paths_resolve_to_the_listed_spelling() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join("Folder")).unwrap();
+    fs::write(root.join("Folder/Welcome.md"), "hello").unwrap();
+    fs::write(root.join("Café.md"), "[[welcome]] [[Folder/Welcome]]").unwrap();
+    fs::write(root.join("Other.md"), "[[folder/welcome.md]]").unwrap();
+    let vault = Vault::open(root).unwrap();
+    let note = vault.read("folder/WELCOME.md").unwrap();
+    assert_eq!(note.path, "Folder/Welcome.md");
+    assert_eq!(vault.read("Cafe\u{301}.md").unwrap().path, "Café.md");
+    assert_eq!(vault.canonical("CAFÉ.md").unwrap(), "Café.md");
+    assert_eq!(
+        vault.backlinks("folder/welcome.md").unwrap().paths,
+        ["Café.md", "Other.md"]
+    );
+    assert_eq!(
+        vault.links("cafe\u{301}.md").unwrap().paths,
+        ["Folder/Welcome.md"]
+    );
+    assert_eq!(
+        vault.read("Missing.md").unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_cairn"))
+        .arg("--vault")
+        .arg(root)
+        .args(["related", "other.md", "--json"])
+        .env("HOME", root)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+
+    // Proposals record the stored spelling and refuse names that differ only in case.
+    let (_state, folder) = grant_for(root, true, true);
+    let grant = cairn_agent::Grant::open(&folder, &vault).unwrap();
+    let error = grant.propose(&vault, "folder/welcome.md", "x", None);
+    assert!(error.unwrap_err().to_string().contains("exists"));
+    grant.propose(&vault, "folder/New.md", "x", None).unwrap();
+    grant
+        .propose(&vault, "FOLDER/welcome.md", "!", Some(&note.revision))
+        .unwrap();
+    let queued = requests(&folder);
+    assert_eq!(queued[0]["path"], "Folder/New.md");
+    assert_eq!(queued[1]["path"], "Folder/Welcome.md");
+    assert_eq!(queued[1]["operation"], "append");
+}
+
+#[test]
+fn names_with_invisible_characters_are_neither_listed_nor_proposed() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let family = "👨\u{200D}👩\u{200D}👧.md";
+    let persian = "می\u{200C}خواهم.md";
+    for name in [family, persian, "Plain.md"] {
+        fs::write(root.join(name), "ok").unwrap();
+    }
+    for name in [
+        "\u{202E}dm.txt.md",
+        "Zero\u{200B}width.md",
+        "\u{200C}Lead.md",
+        "Tail\u{200D}.md",
+        " Space.md",
+    ] {
+        fs::write(root.join(name), "hidden").unwrap();
+    }
+    fs::create_dir(root.join("Trailing ")).unwrap();
+    fs::write(root.join("Trailing /Note.md"), "hidden").unwrap();
+    fs::create_dir(root.join(".trash")).unwrap();
+    fs::write(root.join(".trash/a.md"), "deleted").unwrap();
+    let vault = Vault::open(root).unwrap();
+    let listed = vault.list().unwrap();
+    let mut expected = vec![family, persian, "Plain.md"];
+    expected.sort();
+    assert_eq!(listed.paths, expected);
+    assert_eq!(listed.warnings.len(), 6, "{:?}", listed.warnings);
+    assert!(
+        listed
+            .warnings
+            .iter()
+            .all(|w| w.is_ascii() || !w.contains('\u{202E}'))
+    );
+    for path in [
+        "\u{200C}.trash/a.md",
+        "\u{FEFF}.trash/a.md",
+        "Zero\u{200B}width.md",
+        "Trailing /Note.md",
+        " Space.md",
+    ] {
+        assert!(vault.read(path).is_err(), "{path:?}");
+    }
+    assert_eq!(vault.read(family).unwrap().body, "ok");
+
+    let (_state, folder) = grant_for(root, true, false);
+    let grant = cairn_agent::Grant::open(&folder, &vault).unwrap();
+    for path in [
+        "Invoice\u{202E}dm.exe.md",
+        "New\u{2066}.md",
+        "\u{200D}New.md",
+        "New\u{00AD}.md",
+        "Plain/ Sub.md",
+        "New.md ",
+        "Tab\t.md",
+    ] {
+        assert!(grant.propose(&vault, path, "x", None).is_err(), "{path:?}");
+    }
+    grant
+        .propose(&vault, "👩\u{200D}🚀 Notes.md", "x", None)
+        .unwrap();
+}
+
+#[test]
+fn pending_proposals_are_capped_and_deduplicated() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(root.join("Note.md"), "body").unwrap();
+    let vault = Vault::open(root).unwrap();
+    let (state, folder) = grant_for(root, true, true);
+    let grant = cairn_agent::Grant::open(&folder, &vault).unwrap();
+    let revision = vault.read("Note.md").unwrap().revision;
+
+    grant
+        .propose(&vault, "Note.md", "more", Some(&revision))
+        .unwrap();
+    let duplicate = grant
+        .propose(&vault, "note.md", "more", Some(&revision))
+        .unwrap_err();
+    assert!(duplicate.to_string().contains("identical"), "{duplicate}");
+    grant
+        .propose(&vault, "Note.md", "other", Some(&revision))
+        .unwrap();
+    for i in 2..cairn_agent::MAX_PENDING {
+        grant
+            .propose(&vault, &format!("New {i}.md"), "x", None)
+            .unwrap();
+    }
+    let full = grant.propose(&vault, "One more.md", "x", None).unwrap_err();
+    assert!(
+        full.to_string().contains("review pending proposals"),
+        "{full}"
+    );
+
+    // A decision recorded by Cairn frees the slot even if the inbox copy remains.
+    let name = fs::read_dir(&folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .find(|name| name.to_string_lossy().ends_with(".request"))
+        .unwrap();
+    let id = folder.file_name().unwrap();
+    fs::write(
+        state.path().join("AgentDecisions").join(id).join(&name),
+        "{}",
+    )
+    .unwrap();
+    grant.propose(&vault, "One more.md", "x", None).unwrap();
+    assert!(grant.propose(&vault, "Another.md", "x", None).is_err());
+    fs::remove_file(folder.join(&name)).unwrap();
+    assert!(grant.propose(&vault, "Another.md", "x", None).is_err());
+}
+
+#[test]
+fn pending_proposal_bytes_are_capped() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let vault = Vault::open(root).unwrap();
+    let (_state, folder) = grant_for(root, true, false);
+    let grant = cairn_agent::Grant::open(&folder, &vault).unwrap();
+    let text = "x".repeat(4 * 1024 * 1024);
+    let mut accepted = 0;
+    let error = loop {
+        match grant.propose(&vault, &format!("Big {accepted}.md"), &text, None) {
+            Ok(_) => accepted += 1,
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(accepted, 7);
+    assert!(error.to_string().contains("32 MiB"), "{error}");
+    let total: u64 = fs::read_dir(&folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().metadata().unwrap().len())
+        .sum();
+    assert!(total <= cairn_agent::MAX_PENDING_BYTES);
+}
+
+#[test]
+fn backlinks_match_resolving_against_every_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let notes = [
+        ("A/Camp.md", "[[Camp]] [[../B/camp]] [[/C/Deep/Camp.md]]"),
+        ("B/camp.md", "[[A/Camp]] [[Camp]] [[#Top]]"),
+        ("C/Deep/Camp.md", "[[Deep/Camp]] [[Trip]]"),
+        (
+            "Trip.md",
+            "[[trip]] [[C/Deep/Camp]] [Rel](A/Camp.md) [[Missing]]",
+        ),
+        ("Solo.md", "[[Camp]] [[B/Camp]] [[Trip#Day 1]]"),
+    ];
+    for (path, body) in notes {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+    let vault = Vault::open(root).unwrap();
+    let paths = vault.list().unwrap().paths;
+    for target in &paths {
+        let expected: Vec<_> = notes
+            .iter()
+            .map(|(source, _)| source.to_string())
+            .filter(|source| {
+                cairn::note_links(&vault.read(source).unwrap().body)
+                    .iter()
+                    .any(|link| {
+                        cairn::resolve(&paths, source, &link.target).as_ref() == Some(target)
+                    })
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        assert_eq!(vault.backlinks(target).unwrap().paths, expected, "{target}");
+    }
+}
+
+#[test]
+fn list_tools_and_reads_are_paged() {
+    with_server(cli(), |send| {
+        let call = |id: u64, name: &str, arguments: Value| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        let all = send(
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"note_list"}}),
+        );
+        let all = all["structuredContent"]["paths"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(all.len(), 5);
+        let first = &send(call(3, "note_list", json!({"limit":2})))["structuredContent"];
+        assert_eq!(first["paths"], json!(all[..2]));
+        assert_eq!(first["next_offset"], 2);
+        let last = &send(call(4, "note_list", json!({"offset":4,"limit":2})))["structuredContent"];
+        assert_eq!(last["paths"], json!(all[4..]));
+        assert!(last.get("next_offset").is_none());
+        for arguments in [
+            json!({"limit":0}),
+            json!({"limit":1001}),
+            json!({"offset":6}),
+        ] {
+            assert_eq!(send(call(5, "note_list", arguments))["isError"], true);
+        }
+        let tasks = &send(call(6, "tasks_list", json!({"limit":1})))["structuredContent"];
+        assert_eq!(tasks["paths"], json!(["Pack list.md"]));
+        let search =
+            &send(call(7, "note_search", json!({"query":"a","limit":1})))["structuredContent"];
+        assert_eq!(search["next_offset"], 1);
+        let links = &send(call(
+            8,
+            "outgoing_links",
+            json!({"path":"Welcome.md","offset":1}),
+        ))["structuredContent"];
+        assert_eq!(links["paths"], json!(["Pack list.md"]));
+        let backlinks = &send(call(9, "backlinks", json!({"path":"welcome.md","limit":1})))["structuredContent"];
+        assert_eq!(backlinks["paths"], json!(["North/Camp.md"]));
+
+        let whole = include_str!("../../tests/fixtures/Vault/Welcome.md");
+        let full = &send(call(10, "note_read", json!({"path":"Welcome.md"})))["structuredContent"];
+        assert_eq!(full["body"], whole);
+        assert_eq!(full["size"], whole.len());
+        assert!(full.get("next_offset").is_none());
+        let mut body = String::new();
+        let mut offset = 0;
+        let mut pages = 0;
+        loop {
+            let page = &send(call(
+                11,
+                "note_read",
+                json!({"path":"Welcome.md","offset":offset,"limit":40}),
+            ))["structuredContent"];
+            assert_eq!(page["revision"], full["revision"]);
+            assert_eq!(page["offset"], offset);
+            let text = page["body"].as_str().unwrap();
+            assert!(text.len() <= 40);
+            assert_eq!(
+                page["start_line"],
+                whole[..offset].matches('\n').count() + 1
+            );
+            body.push_str(text);
+            pages += 1;
+            match page.get("next_offset") {
+                Some(next) => offset = next.as_u64().unwrap() as usize,
+                None => break,
+            }
+        }
+        assert_eq!(body, whole);
+        assert!(pages > 3);
+        for arguments in [
+            json!({"path":"Welcome.md","limit":0}),
+            json!({"path":"Welcome.md","limit":1048577}),
+            json!({"path":"Welcome.md","offset":whole.len() + 1}),
+            // Inside the multibyte mountain emoji.
+            json!({"path":"Welcome.md","offset":whole.find('🏔').unwrap() + 1}),
+        ] {
+            assert_eq!(send(call(12, "note_read", arguments))["isError"], true);
+        }
+    });
+    let output = cli()
+        .args(["list", "--limit", "2", "--json"])
+        .output()
+        .unwrap();
+    let page: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(page["next_offset"], 2);
+    assert_eq!(page["paths"].as_array().unwrap().len(), 2);
+    let output = cli()
+        .args([
+            "read",
+            "Welcome.md",
+            "--offset",
+            "4",
+            "--limit",
+            "3",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let page: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(page["body"], "tag");
+    assert_eq!(page["next_offset"], 7);
+}
+
+#[test]
+fn propose_append_over_mcp() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(root.join("Log.md"), "first\n").unwrap();
+    let (_state, folder) = grant_for(root, false, true);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cairn"));
+    command.arg("--vault").arg(root).arg("--grant").arg(&folder);
+    with_server(command, |send| {
+        let info = send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
+        let tools = info["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|tool| tool["name"] == "propose_append"));
+        assert!(!tools.iter().any(|tool| tool["name"] == "propose_create"));
+        let read = send(
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"note_read","arguments":{"path":"log.md"}}}),
+        );
+        let revision = read["structuredContent"]["revision"].as_str().unwrap();
+        let append = |id: u64, revision: &str, text: &str| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"propose_append","arguments":{"path":"log.md","revision":revision,"text":text}}});
+        assert_eq!(send(append(4, "stale", "second\n"))["isError"], true);
+        let receipt = send(append(5, revision, "second\n"));
+        let id = receipt["structuredContent"]["id"].as_str().unwrap();
+        assert_eq!(send(append(6, revision, "second\n"))["isError"], true);
+        let queued = requests(&folder);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(
+            queued[0],
+            json!({"id":id,"operation":"append","path":"Log.md","text":"second\n","revision":revision})
+        );
+    });
+    assert_eq!(fs::read_to_string(root.join("Log.md")).unwrap(), "first\n");
+}

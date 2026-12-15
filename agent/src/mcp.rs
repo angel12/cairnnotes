@@ -1,5 +1,7 @@
 use cairn_agent::retrieval::{Query, Results, Retriever};
-use cairn_agent::{Grant, Matches, Note, Receipt, Vault};
+use cairn_agent::{
+    Grant, Matches, NotePage, PAGE_DEFAULT, PAGE_MAX, READ_DEFAULT, READ_MAX, Receipt, Vault,
+};
 use rmcp::{
     Json, ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -10,15 +12,58 @@ use std::sync::{Arc, Mutex};
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct Page {
+    /// Number of paths to skip, such as a previous result's next_offset. Defaults to 0.
+    offset: Option<usize>,
+    /// Maximum paths to return, 1 to 1000. Defaults to 200.
+    limit: Option<usize>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct Target {
-    /// Exact relative .md path returned by note_list or note_search.
+    /// Relative .md path returned by note_list or note_search.
     path: String,
+    /// Number of paths to skip, such as a previous result's next_offset. Defaults to 0.
+    offset: Option<usize>,
+    /// Maximum paths to return, 1 to 1000. Defaults to 200.
+    limit: Option<usize>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Read {
+    /// Relative .md path returned by note_list or note_search.
+    path: String,
+    /// Byte offset to start from, such as a previous result's next_offset. Defaults to 0.
+    offset: Option<usize>,
+    /// Maximum bytes to return, 1 to 1048576. Defaults to 65536.
+    limit: Option<usize>,
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Search {
     query: String,
+    /// Number of paths to skip, such as a previous result's next_offset. Defaults to 0.
+    offset: Option<usize>,
+    /// Maximum paths to return, 1 to 1000. Defaults to 200.
+    limit: Option<usize>,
+}
+
+/// Apply a list tool's paging, with a default and maximum page size.
+fn page(
+    offset: Option<usize>,
+    limit: Option<usize>,
+    list: impl FnOnce(&Vault) -> std::io::Result<Matches>,
+) -> impl FnOnce(&Vault) -> std::io::Result<Matches> {
+    move |vault| {
+        let limit = limit.unwrap_or(PAGE_DEFAULT);
+        if !(1..=PAGE_MAX).contains(&limit) {
+            return Err(std::io::Error::other("limit must be between 1 and 1000"));
+        }
+        list(vault)?.page(offset.unwrap_or(0), Some(limit))
+    }
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -95,19 +140,25 @@ impl Server {
             .await
     }
 
-    /// List visible Markdown paths in the selected vault.
+    /// List visible Markdown paths in the selected vault, one page at a time.
     #[tool]
-    async fn note_list(&self) -> Result<Json<Matches>, String> {
-        self.run(Vault::list).await
+    async fn note_list(
+        &self,
+        Parameters(input): Parameters<Page>,
+    ) -> Result<Json<Matches>, String> {
+        self.run(page(input.offset, input.limit, Vault::list)).await
     }
 
-    /// Match a case-insensitive literal phrase in paths and saved Markdown.
+    /// Match a case-insensitive literal phrase in paths and saved Markdown, one page at a time.
     #[tool]
     async fn note_search(
         &self,
         Parameters(input): Parameters<Search>,
     ) -> Result<Json<Matches>, String> {
-        self.run(move |v| v.search(&input.query)).await
+        self.run(page(input.offset, input.limit, move |v| {
+            v.search(&input.query)
+        }))
+        .await
     }
 
     /// Rank passages with citations. Mode is hybrid with a local model or keyword without one.
@@ -130,34 +181,56 @@ impl Server {
             .await
     }
 
-    /// Read one saved UTF-8 Markdown note.
+    /// Read part of one saved UTF-8 Markdown note, 64 KiB by default. Continue from
+    /// next_offset while it is present.
     #[tool]
-    async fn note_read(&self, Parameters(input): Parameters<Target>) -> Result<Json<Note>, String> {
-        self.run(move |v| v.read(&input.path)).await
+    async fn note_read(
+        &self,
+        Parameters(input): Parameters<Read>,
+    ) -> Result<Json<NotePage>, String> {
+        self.run(move |v| {
+            let limit = input.limit.unwrap_or(READ_DEFAULT);
+            if !(1..=READ_MAX).contains(&limit) {
+                return Err(std::io::Error::other("limit must be between 1 and 1048576"));
+            }
+            v.read(&input.path)?
+                .page(input.offset.unwrap_or(0), Some(limit))
+        })
+        .await
     }
 
-    /// List paths containing unchecked Markdown tasks.
+    /// List paths containing unchecked Markdown tasks, one page at a time.
     #[tool]
-    async fn tasks_list(&self) -> Result<Json<Matches>, String> {
-        self.run(Vault::open_tasks).await
+    async fn tasks_list(
+        &self,
+        Parameters(input): Parameters<Page>,
+    ) -> Result<Json<Matches>, String> {
+        self.run(page(input.offset, input.limit, Vault::open_tasks))
+            .await
     }
 
-    /// List notes linking to the specified path.
+    /// List notes linking to the specified path, one page at a time.
     #[tool]
     async fn backlinks(
         &self,
         Parameters(input): Parameters<Target>,
     ) -> Result<Json<Matches>, String> {
-        self.run(move |v| v.backlinks(&input.path)).await
+        self.run(page(input.offset, input.limit, move |v| {
+            v.backlinks(&input.path)
+        }))
+        .await
     }
 
-    /// List resolved Markdown destinations of this note's links.
+    /// List resolved Markdown destinations of this note's links, one page at a time.
     #[tool]
     async fn outgoing_links(
         &self,
         Parameters(input): Parameters<Target>,
     ) -> Result<Json<Matches>, String> {
-        self.run(move |v| v.links(&input.path)).await
+        self.run(page(input.offset, input.limit, move |v| {
+            v.links(&input.path)
+        }))
+        .await
     }
 }
 
