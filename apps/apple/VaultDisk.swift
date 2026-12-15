@@ -18,6 +18,8 @@ struct Draft: Codable {
   let path: String
   let base: String
   let body: String
+  // During a collaborative file swap the checkpoint can outlive either side.
+  var priorInkBase: String? = nil
 }
 
 struct MovePlan: Codable, Identifiable {

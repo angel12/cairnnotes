@@ -134,6 +134,58 @@ enum InkLink {
 // queued behind an in-flight checkpoint reuses that exact revision.
 private final class InkCheckpoint: @unchecked Sendable {
   private var cached: (UUID, Data)?
+  private var installed: VaultSync.Drawing?
+  private var pendingChanges: InkContributions?
+
+  // The canvas may still show an older revision during a gesture. Always
+  // checkpoint local edits over the latest file, including other writers' ink.
+  func protectTogether(
+    _ changes: InkContributions, initial: VaultSync.Drawing,
+    disk: VaultDisk, path: String
+  ) throws {
+    let drawing = installed ?? initial
+    let merged = try changes.applying(to: drawing.document)
+    if merged == drawing.document {
+      try disk.clear(path)
+    } else {
+      try writeDraft(merged, over: drawing, disk: disk, path: path)
+    }
+    // Undo can restore the current file while an earlier addition is uploading.
+    // Retain the intent so it is reapplied when that upload lands.
+    pendingChanges = changes
+  }
+
+  private func writeDraft(
+    _ document: InkDocument, over drawing: VaultSync.Drawing, prior: Data? = nil,
+    disk: VaultDisk, path: String
+  ) throws {
+    let data =
+      document == drawing.document
+      ? drawing.bytes : try writeInk(original: drawing.bytes, edited: document.encoded())
+    try disk.checkpoint(
+      Draft(
+        path: path, base: VaultDisk.digest(drawing.bytes),
+        body: String(decoding: data, as: UTF8.self), priorInkBase: prior.map(VaultDisk.digest)))
+  }
+
+  // Serialize the file swap with autosaves. Stage a matching checkpoint first
+  // so even a process exit immediately after replacement is recoverable.
+  func install(
+    _ next: VaultSync.Drawing, file: NoteFile, prior: Data,
+    disk: VaultDisk, path: String
+  ) throws {
+    let merged = try pendingChanges?.applying(to: next.document)
+    if let merged {
+      try writeDraft(merged, over: next, prior: prior, disk: disk, path: path)
+    }
+    try file.replace(next.bytes, expecting: prior)
+    installed = next
+    if merged == next.document {
+      try disk.clear(path)
+      pendingChanges = nil
+    }
+  }
+
   func protect(
     _ id: UUID, disk: VaultDisk, path: String, base: String, original: Data, document: InkDocument
   ) throws -> Data {
@@ -440,6 +492,15 @@ private final class InkCheckpoint: @unchecked Sendable {
   }
 
   private func checkpoint() -> @Sendable () throws -> Void {
+    if let together {
+      return {
+        [
+          disk, path, checkpointCache, changes = together.contributions,
+          initial = together.installed
+        ] in
+        try checkpointCache.protectTogether(changes, initial: initial, disk: disk, path: path)
+      }
+    }
     let document = current.document
     return { [disk, path, original, base, checkpointCache, contentID] in
       _ = try checkpointCache.protect(
@@ -548,7 +609,7 @@ private final class InkCheckpoint: @unchecked Sendable {
 
 extension InkSession {
   private func stepTogether(_ shared: InkTogether, redo: Bool) {
-    guard !saving, gestureStart == nil else { return }
+    guard !saving, !closingTogether, gestureStart == nil else { return }
     var next = shared.contributions
     guard let page = next.step(redo: redo),
       let index = current.document.pages.firstIndex(where: { $0.id == page })
@@ -583,7 +644,13 @@ extension InkSession {
         guard shared.generation == SavedPair.generation else { throw SyncFault.historyChanged }
         previewStatus = "Sharing changes…"
       }
-      let next = try await shared.engine.exchangeDrawing(shared.installed, changes: changes)
+      try Task.checkCancellation()
+      let next = try await shared.engine.exchangeDrawing(shared.installed, changes: changes) {
+        [queue, checkpointCache, disk, path] next, file, bytes in
+        try queue.sync {
+          try checkpointCache.install(next, file: file, prior: bytes, disk: disk, path: path)
+        }
+      }
       if next.version == shared.installed.version && changes == nil { return }
       shared.awaitingCanvas = next
     }
@@ -591,7 +658,7 @@ extension InkSession {
 
     // Never reset PencilKit underneath an active gesture. The Mac canvas
     // also uses prepareCanvas to reject a reset while the pointer is down.
-    while true {
+    while !closingTogether {
       try Task.checkCancellation()
       if gestureStart == nil {
         do {
@@ -601,7 +668,7 @@ extension InkSession {
       }
       try await Task.sleep(for: .milliseconds(32))
     }
-    defer { resumeCanvas?() }
+    defer { if !closingTogether { resumeCanvas?() } }
     let integrated = try shared.contributions.applying(to: received.document)
     let needsRender = integrated != current.document
     let previousIndex = current.index
@@ -628,7 +695,11 @@ extension InkSession {
     guard let together else { return }
     together.paused = false
     previewStatus = "Drawing together"
-    while !Task.isCancelled && !closingTogether {
+    while !Task.isCancelled {
+      if closingTogether {
+        do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+        continue
+      }
       do {
         try await exchangeTogether()
         if !dirty { previewStatus = "Drawing together" }
@@ -647,14 +718,18 @@ extension InkSession {
     }
   }
 
-  func finishTogether() async throws {
+  func finishTogether(keepingDraft: Bool = false) async throws {
     guard together != nil, !closingTogether else { throw SyncFault.busy }
     try prepareCanvas?()
     finishPreviewGesture(cancelled: false)
     closingTogether = true
-    defer { resumeCanvas?() }
+    defer { if !closingTogether { resumeCanvas?() } }
     do {
       while exchanging { try await Task.sleep(for: .milliseconds(30)) }
+      if keepingDraft {
+        try flush()
+        return
+      }
       if together?.awaitingCanvas != nil { try await exchangeTogether() }
       if dirty { try await exchangeTogether() }
       guard !dirty else { throw SyncFault.busy }
@@ -662,7 +737,7 @@ extension InkSession {
       closingTogether = false
       // A failed final exchange can always fall back to a protected draft.
       // Only errors from preparing the canvas require finishing a gesture.
-      if error is VaultIssue { throw SyncFault.historyChanged }
+      if !keepingDraft && error is VaultIssue { throw SyncFault.historyChanged }
       throw error
     }
   }

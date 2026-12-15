@@ -100,10 +100,12 @@ struct InkEditor: View {
         titleVisibility: .visible
       ) {
         Button("Keep local draft and close") {
-          do {
-            try session.flush()
-            finish(session.path)
-          } catch { session.issue = error.localizedDescription }
+          Task {
+            do {
+              try await session.finishTogether(keepingDraft: true)
+              finish(session.path)
+            } catch { session.issue = error.localizedDescription }
+          }
         }
         Button("Continue drawing", role: .cancel) {}
       } message: {

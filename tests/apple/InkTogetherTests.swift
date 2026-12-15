@@ -177,7 +177,29 @@ final class InkTogetherTests: XCTestCase {
     #if os(macOS)
       try Data("local only".utf8).write(to: other)
       draw("mac")
-      try await awaitStrokes(["mac", "ipad", "ready"])
+      // Start the foreground loop while Done owns the canvas. Cancel the
+      // final exchange at its first checkpoint to simulate an interrupted close.
+      var loop: Task<Void, Never>?
+      session.prepareCanvas = {
+        session.prepareCanvas = nil
+        loop = Task { await session.runTogether() }
+        withUnsafeCurrentTask { $0?.cancel() }
+      }
+      let close = Task { try await session.finishTogether() }
+      do {
+        try await close.value
+        XCTFail("Interrupted close succeeded")
+      } catch is CancellationError {}
+      XCTAssertFalse(session.closingTogether)
+      let active = try XCTUnwrap(loop)
+      defer { active.cancel() }
+      while session.dirty || !ids().contains("ready") {
+        guard ContinuousClock.now < deadline else { throw SyncFault.historyChanged }
+        try await Task.sleep(for: .milliseconds(50))
+      }
+      active.cancel()
+      await active.value
+      XCTAssertEqual(Set(ids()), ["mac", "ipad", "ready"])
       session.undo()
       XCTAssertFalse(session.canUndo)
       XCTAssertFalse(ids().contains("mac"))
@@ -185,16 +207,37 @@ final class InkTogetherTests: XCTestCase {
       session.redo()
     #else
       draw("ipad", marker: true)
-      // An input callback during the response must survive integration and
-      // publish on the next pass, even when both authors are sending.
+      // Interrupt integration after the file swap. Restarting the vault
+      // index must not present a recovered copy of already installed strokes.
+      var interrupted = false
       session.prepareCanvas = {
         guard
           shared.awaitingCanvas?.document.pages[0].strokes.contains(where: { $0.id == "mac" })
             == true
         else { return }
         session.prepareCanvas = nil
+        XCTAssertTrue(try VaultIndex(disk).drafts.isEmpty)
         draw("ready")
+        try session.flush()
+        interrupted = true
+        withUnsafeCurrentTask { $0?.cancel() }
+        throw VaultIssue("Gesture in progress")
       }
+      let integration = Task {
+        while !interrupted && ContinuousClock.now < deadline {
+          do { try await session.exchangeTogether() } catch SyncFault.busy {}
+          try await Task.sleep(for: .milliseconds(50))
+        }
+      }
+      do {
+        try await integration.value
+        XCTFail("Did not interrupt canvas integration")
+      } catch is CancellationError {}
+      let draft = try XCTUnwrap(VaultIndex(disk).drafts.first)
+      let installed = try Data(contentsOf: url)
+      XCTAssertEqual(draft.base, VaultDisk.digest(installed))
+      let recovered = try InkDocument.read(Data(draft.body.utf8))
+      XCTAssertEqual(Set(recovered.pages[0].strokes.map(\.id)), ["mac", "ipad", "ready"])
       try await awaitStrokes(["ipad", "ready"])
       draw("ack")
     #endif

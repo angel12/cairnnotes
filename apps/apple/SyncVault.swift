@@ -455,7 +455,10 @@ actor VaultSync {
 
   /// Commit just this file against the latest compatible encrypted manifest.
   /// Nothing is installed until the server has accepted the conditional write.
-  func exchangeDrawing(_ prior: Drawing, changes: InkContributions?) async throws -> Drawing {
+  func exchangeDrawing(
+    _ prior: Drawing, changes: InkContributions?,
+    install: (@Sendable (Drawing, NoteFile, Data) throws -> Void)? = nil
+  ) async throws -> Drawing {
     let lock = try acquire()
     defer { Darwin.close(lock) }
     try await archive.transport.checkOwnership()
@@ -490,10 +493,16 @@ actor VaultSync {
       if next != document {
         bytes = try writeInk(original: bytes, edited: next.encoded())
         document = next
-        var updated = archive
+        try Task.checkCancellation()
         do {
-          version = try await updated.publishInk(bytes, file: prior.file, parent: head)
-          archive = updated
+          // A scene change must not interrupt the refresh after a successful
+          // conditional publication. Only shield the commit and local handoff.
+          let publication = Task { [archive, bytes] in
+            var updated = archive
+            let id = try await updated.publishInk(bytes, file: prior.file, parent: head)
+            return (id, updated)
+          }
+          (version, archive) = try await publication.value
         } catch SyncFault.historyChanged {
           // Another client committed while we were uploading parts. Refresh
           // from the same installed base and replay our stroke IDs next time.
@@ -503,15 +512,22 @@ actor VaultSync {
         }
       }
     }
-    try Task.checkCancellation()
+    // Once published, finish the local install even if the editor went inactive.
+    if version == head { try Task.checkCancellation() }
     try folder.validate()
+    let next = Drawing(path: prior.path, file: prior.file, version: version, bytes: bytes, document: document)
     if bytes != prior.bytes {
-      try folder.disk.file(prior.path).replace(bytes, expecting: prior.bytes)
+      let file = try folder.disk.file(prior.path)
+      if let install {
+        try install(next, file, prior.bytes)
+      } else {
+        try file.replace(bytes, expecting: prior.bytes)
+      }
     }
     if version != prior.version {
       try JSONEncoder().encode(version).write(to: baseline, options: VaultDisk.privateWrite)
     }
-    return Drawing(path: prior.path, file: prior.file, version: version, bytes: bytes, document: document)
+    return next
   }
 
   // Populated by the authenticated pull in liveBase, including on an empty response.

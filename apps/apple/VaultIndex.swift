@@ -75,7 +75,15 @@ struct VaultIndex {
         if path == draft.path {
           let current = try? disk.file(path).read(limit: Self.isInk(path) ? 16 * 1024 * 1024 : nil)
           if current != Data(draft.body.utf8) {
-            drafts.append(draft)
+            if Self.isInk(path), let prior = draft.priorInkBase, let current,
+              VaultDisk.digest(current) == prior
+            {
+              // The app stopped after staging the draft but before replacing
+              // the drawing. Only the exact pre-swap file is safe to resume.
+              drafts.append(Draft(path: path, base: prior, body: draft.body))
+            } else {
+              drafts.append(draft)
+            }
           } else if Self.isInk(path) {
             try disk.clear(path)
           }
