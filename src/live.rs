@@ -27,6 +27,22 @@ pub fn live_delta(state: &[u8], acknowledged: &[u8]) -> Result<Vec<u8>, Failure>
     Ok(restore(state)?.transact().encode_state_as_update_v1(&base))
 }
 
+/// Whether `offered` already holds every insert and delete in `state`.
+/// A room checkpoint replaces the history, so a device checks this before it
+/// treats the checkpoint as everything the server has.
+///
+/// # Errors
+/// Rejects invalid Yrs state.
+#[uniffi::export]
+pub fn live_covers(offered: &[u8], state: &[u8]) -> Result<bool, Failure> {
+    let doc = restore(offered)?;
+    let before = doc.transact().snapshot();
+    if !state.is_empty() {
+        apply(&doc, state)?;
+    }
+    Ok(doc.transact().snapshot() == before)
+}
+
 // Native selections and Yrs item clocks count UTF-16 code units.
 fn cursor_doc(state: &[u8]) -> Result<Doc, Failure> {
     let doc = Doc::with_options(Options {
@@ -98,6 +114,41 @@ mod tests {
             live_offset(&empty.bytes, &live_anchor(&empty.bytes, 0)?)?,
             Some(0)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_checkpoint_covers_only_what_it_contains() -> Result<(), Failure> {
+        let seed = live_seed("one two three");
+        let mut left = edit(&seed.bytes, "one 2 three", "")?;
+        let right = edit(&seed.bytes, "one two three four", "")?;
+        // Many rounds of inserts and deletes from both sides, as a real room
+        // accumulates before a checkpoint.
+        let mut all = merge(&left.bytes, &right.bytes)?;
+        for round in 0..40 {
+            let body = if round % 2 == 0 {
+                format!("{} +{round}", all.body)
+            } else {
+                all.body.replacen("one", "", 1) + "one"
+            };
+            left = edit(&all.bytes, &body, "")?;
+            all = merge(&all.bytes, &live_delta(&left.bytes, &all.bytes)?)?;
+        }
+        let empty = live_seed("");
+        let checkpoint = merge(&empty.bytes, &all.bytes)?;
+        assert!(live_covers(&checkpoint.bytes, &all.bytes)?);
+        assert!(live_covers(&checkpoint.bytes, &seed.bytes)?);
+        assert!(live_covers(&checkpoint.bytes, &right.bytes)?);
+        assert!(live_covers(&checkpoint.bytes, &[])?);
+        // A checkpoint that lacks an insert, or only a delete, does not cover it.
+        assert!(!live_covers(&right.bytes, &all.bytes)?);
+        let deleted = edit(&all.bytes, &all.body[1..], "")?;
+        assert!(!live_covers(&all.bytes, &deleted.bytes)?);
+        assert!(live_covers(&deleted.bytes, &all.bytes)?);
+        // An update whose dependencies are missing holds nothing usable yet.
+        let partial = merge(&empty.bytes, &live_delta(&deleted.bytes, &all.bytes)?)?;
+        assert!(!live_covers(&partial.bytes, &seed.bytes)?);
+        assert!(live_covers(&empty.bytes, &[]).is_ok());
         Ok(())
     }
 }
