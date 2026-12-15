@@ -486,7 +486,9 @@ struct Workspace: View {
   /// sidebar width instead of collapsing into the toolbar overflow.
   private var sidebarBar: some View {
     VStack(spacing: 0) {
-      Divider()
+      // On macOS 26 the sidebar is a rounded floating panel, so an edge-to-edge
+      // divider and opaque bar background run into its curved corners.
+      Divider().padding(.horizontal, BottomBar.floatingSidebarInset > 0 ? 12 : 0)
       HStack(spacing: 4) {
         Menu {
           vaultMenuItems
@@ -508,10 +510,24 @@ struct Workspace: View {
           .layoutPriority(1)
       }
       .padding(.horizontal, 12)
-      .padding(.vertical, 8)
+      .frame(height: BottomBar.height)
     }
-    .background(.bar)
+    .background(BottomBar.floatingSidebarInset > 0 ? AnyShapeStyle(.clear) : AnyShapeStyle(.bar))
     .disabled(library.locked)
+  }
+}
+
+/// Shared metrics so the sidebar's vault bar and the editor's status bar line up
+/// across the whole window.
+enum BottomBar {
+  static let height: CGFloat = 30
+  /// macOS 26 floats the sidebar this far above the window's bottom edge. The
+  /// status bar adds the same space below its row so both rows share a centre line.
+  static var floatingSidebarInset: CGFloat {
+    #if os(macOS)
+      if #available(macOS 26, *) { return 8 }
+    #endif
+    return 0
   }
 }
 

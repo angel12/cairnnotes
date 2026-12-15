@@ -410,7 +410,12 @@ struct NoteView: View {
       .font(.caption)
       .foregroundStyle(.secondary)
       .padding(.horizontal, 16)
-      .padding(.vertical, 6)
+      #if os(macOS)
+        .frame(height: BottomBar.height)
+        .padding(.bottom, BottomBar.floatingSidebarInset)
+      #else
+        .padding(.vertical, 6)
+      #endif
     }
     .background(.bar)
     .accessibilityElement(children: .combine)
