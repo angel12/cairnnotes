@@ -19,9 +19,13 @@ struct MembersView: View {
       do {
         try await action()
         report = try await pair.membership()
+      } catch SyncFault.http(412) {
+        do {
+          report = try await pair.membership()
+          error = "Membership changed. Review the updated list and try again."
+        } catch { self.error = error.localizedDescription }
       } catch {
         self.error = error.localizedDescription
-        report = nil
       }
     }
   }
@@ -115,18 +119,27 @@ extension Library {
   func watchShares(_ vault: URL, interval: Duration = .seconds(5)) async {
     var observed: [String: String] = [:]
     var pending = Set<String>()
+    var entries: [SavedPair] = []
+    var snapshot: UUID?
+    var retryAt = ContinuousClock.now
     while !Task.isCancelled && root == vault {
       do { try await Task.sleep(for: interval) } catch { return }
       guard canSync(vault) else { continue }
       do {
-        let entries = try SavedPair.read(vault).filter {
-          $0.live == true && $0.pair.folderOnly == true
+        if snapshot != SavedPair.generation || ContinuousClock.now >= retryAt {
+          entries = try SavedPair.read(vault).filter {
+            $0.live == true && $0.pair.folderOnly == true
+          }
+          if snapshot != SavedPair.generation { observed.removeAll() }
+          snapshot = SavedPair.generation
+          for id in pending { observed[id] = nil }
+          retryAt = .now.advanced(by: .seconds(60))
         }
         let active = Set(entries.map { $0.pair.share })
         pending.formIntersection(active)
         observed = observed.filter { active.contains($0.key) }
         for entry in entries {
-          guard canSync(vault) else { break }
+          guard canSync(vault), snapshot == SavedPair.generation else { break }
           let pair = entry.pair
           let id = pair.share
           let generation = syncGeneration
@@ -138,7 +151,8 @@ extension Library {
             guard observed[id] != signature else { continue }
             guard canSync(vault), current == revision else { break }
             let client = try VaultSync(
-              root: vault, scope: entry.folder, pair: pair, keys: pair.keys(report))
+              root: vault, scope: entry.folder, pair: pair, keys: pair.keys(report),
+              expectedIdentity: entry.folderIdentity)
             let preview = try await client.preview()
             guard canSync(vault), current == revision, generation == syncGeneration,
               try SavedPair.read(vault).contains(entry)

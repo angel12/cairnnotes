@@ -84,6 +84,10 @@ with tempfile.TemporaryDirectory() as tmp:
         grants.write_text("{")
         assert request(url, "next/start", writer)[0] == 503
         assert request(url, op, writer, body)[0] == 503
+        # A managed group cannot also authorize static device grants.
+        grants.write_text(json.dumps([dict(grant(share, writer, True), folder_only=True, owner=True),
+                                      dict(grant(share, reader, False), folder_only=True)]))
+        assert request(url, "next/start", reader)[0] == 503
         grants.write_text(json.dumps([dict(grant(share, writer, True), folder_only=True)]))
         assert request(url, "next/start", writer)[0] == 403
         assert request(url, op, writer, body)[0] == 403

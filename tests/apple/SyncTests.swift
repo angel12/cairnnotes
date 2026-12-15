@@ -271,6 +271,29 @@ final class SyncTests: XCTestCase {
     XCTAssertEqual(recovery.output[path], remote.bytes)
   }
 
+  func testMovedAndReplacedFolderCannotReceiveAnInstall() throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? fm.removeItem(at: root) }
+    let original = root.appending(path: "Trips")
+    let moved = root.appending(path: "Travel")
+    try fm.createDirectory(at: original, withIntermediateDirectories: true)
+    let identity = try SyncIdentity.account(original)
+    let folder = try SyncFolder(root: root, folder: "Trips", expectedIdentity: identity)
+    let file = SyncRevision(fileID: UUID(), path: "Plan.md", bytes: Data("remote".utf8))
+    let plan = try SyncPlan.make(
+      base: [], remote: [file], local: folder.scan(), parent: UUID(), deleteMissing: false)
+    try fm.moveItem(at: original, to: moved)
+    XCTAssertThrowsError(try folder.scan())
+    XCTAssertThrowsError(try folder.install(plan))
+    XCTAssertFalse(fm.fileExists(atPath: original.path))
+    try fm.createDirectory(at: original, withIntermediateDirectories: false)
+    XCTAssertThrowsError(try SyncFolder(root: root, folder: "Trips", expectedIdentity: identity))
+    XCTAssertThrowsError(try folder.install(plan))
+    XCTAssertTrue(try fm.contentsOfDirectory(atPath: original.path).isEmpty)
+    XCTAssertTrue(try fm.contentsOfDirectory(atPath: moved.path).isEmpty)
+  }
+
   func testInvalidDestinations() throws {
     let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

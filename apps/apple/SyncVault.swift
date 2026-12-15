@@ -91,17 +91,22 @@ struct SyncFolder: Sendable {
   let vault: VaultDisk
   let disk: VaultDisk
   let folder: String
+  private let identity: String
 
-  init(root: URL, folder: String) throws {
+  init(root: URL, folder: String, expectedIdentity: String? = nil) throws {
     self.folder = folder
     vault = VaultDisk(root: root)
     let scoped = folder.isEmpty ? root : try vault.file(folder).url
     disk = VaultDisk(root: scoped)
+    identity = try expectedIdentity ?? SyncIdentity.account(scoped)
     try validate()
   }
 
-  private func validate() throws {
+  func validate() throws {
     if !folder.isEmpty { _ = try vault.file(folder) }
+    guard try SyncIdentity.account(disk.root) == identity else {
+      throw VaultIssue("Shared folder changed. Verify the files before pairing again.")
+    }
     let values = try URL(fileURLWithPath: disk.root.path).resourceValues(forKeys: [
       .isDirectoryKey, .isSymbolicLinkKey,
     ])
@@ -155,10 +160,12 @@ struct SyncFolder: Sendable {
       files[path] = try disk.file(path).read()
     }
     if let failure { throw failure }
+    try validate()
     return files
   }
 
   func checkDestinations(_ files: [SyncRevision]) throws {
+    try validate()
     let targets = Set(files.map { linkKey(path: $0.path) })
     guard targets.count == files.count else {
       throw VaultIssue("Resolve duplicate filenames before syncing.")
@@ -193,9 +200,11 @@ struct SyncFolder: Sendable {
     try checkDestinations(plan.result)
     // Retire old names before creating new ones, including case-only moves.
     for (path, bytes) in plan.local where output[path] == nil {
+      try validate()
       try disk.trash(path, expecting: bytes)
     }
     for (path, bytes) in output where plan.local[path] != bytes {
+      try validate()
       if let before = plan.local[path] {
         try disk.file(path).replace(bytes, expecting: before)
       } else {
@@ -234,7 +243,9 @@ actor VaultSync {
     return fd
   }
 
-  static func connect(root: URL, scope: String, pair: SyncPair, storage: URL? = nil) async throws
+  static func connect(
+    root: URL, scope: String, pair: SyncPair, storage: URL? = nil, expectedIdentity: String? = nil
+  ) async throws
     -> VaultSync
   {
     if pair.folderOnly != true {
@@ -243,15 +254,19 @@ actor VaultSync {
     guard !scope.isEmpty, pair.invitation != true else { throw SyncFault.invalidConfiguration }
     let report = try await pair.membership()
     return try VaultSync(
-      root: root, scope: scope, pair: pair, storage: storage, keys: pair.keys(report))
+      root: root, scope: scope, pair: pair, storage: storage, keys: pair.keys(report),
+      expectedIdentity: expectedIdentity)
   }
 
-  init(root: URL, scope: String, pair: SyncPair, storage: URL? = nil, keys: [Data] = []) throws {
+  init(
+    root: URL, scope: String, pair: SyncPair, storage: URL? = nil, keys: [Data] = [],
+    expectedIdentity: String? = nil
+  ) throws {
     guard pair.folderOnly != true || !scope.isEmpty else {
       throw VaultIssue("Select a dedicated folder for this invitation.")
     }
     guard (pair.folderOnly == true) == !keys.isEmpty else { throw SyncFault.invalidConfiguration }
-    folder = try SyncFolder(root: root, folder: scope)
+    folder = try SyncFolder(root: root, folder: scope, expectedIdentity: expectedIdentity)
     let location =
       try storage
       ?? URL.applicationSupportDirectory.appending(path: "PrivateSync")
@@ -377,6 +392,7 @@ actor VaultSync {
     guard archive.history.last?.id == plan.parent else { throw SyncFault.historyChanged }
     // Refresh rechecks the role, including when the server has no new revisions.
     if plan.uploads, await archive.transport.access == .viewer { throw SyncFault.http(403) }
+    try folder.validate()
     try record(plan)
     if plan.uploads {
       var updated = archive

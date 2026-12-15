@@ -91,6 +91,9 @@ struct SavedPair: Codable, Equatable, Sendable {
     try updateScopes(root, entries, commit: false)
   }
 
+  // All windows share the main actor. No suspension between the prior-state
+  // check, scope registration and Keychain update, including rollback.
+  @MainActor private(set) static var generation = UUID()
   @MainActor static func store(_ root: URL, replacing prior: [Self], with entries: [Self]) throws {
     guard try read(root) == prior else {
       throw VaultIssue("Connections changed in another window. Reopen sync.")
@@ -116,6 +119,7 @@ struct SavedPair: Codable, Equatable, Sendable {
       try? updateScopes(root, prior)
       throw VaultIssue("Cannot update Keychain (\(status)).")
     }
+    generation = UUID()
   }
 }
 
@@ -361,6 +365,7 @@ struct SyncSettings: View {
 
   private func perform(_ progress: String, action: @escaping @MainActor () async throws -> Void) {
     guard !library.locked else { return }
+    let claiming = saved == nil && configuration?.invitation == true
     error = nil
     message = progress
     library.busy = true
@@ -368,7 +373,14 @@ struct SyncSettings: View {
       defer { library.busy = false }
       do { try await action() } catch {
         canReset = await engine?.hasPendingWork ?? false
-        message = "Needs attention · local changes retained"
+        if claiming && saved != nil {
+          message = "Invitation claimed and saved. Retry Preview changes to finish connecting."
+        } else if canReset {
+          message =
+            "Sync interrupted. Local changes retained. Preview again to review pending work."
+        } else {
+          message = "Needs attention · local changes retained"
+        }
         self.error = error.localizedDescription
         selected = nil
         preview = nil
@@ -406,7 +418,8 @@ struct SyncSettings: View {
         }
       }
       try device.checkFolder(root)
-      let client = try await VaultSync.connect(root: root, scope: scope, pair: device.pair)
+      let client = try await VaultSync.connect(
+        root: root, scope: scope, pair: device.pair, expectedIdentity: device.folderIdentity)
       engine = client
       let report = try await client.preview(deleteMissing: deletes)
       if report.access == .viewer { deletes = false }
