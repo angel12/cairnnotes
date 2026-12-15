@@ -7,12 +7,12 @@ import XCTest
 final class InkAuthoringTests: XCTestCase {
   private let path = "Field notes/Trail #1.cairnink"
 
-  private func vault() throws -> VaultDisk {
+  private func vault(infiniteCanvas: Bool = false) throws -> VaultDisk {
     let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     addTeardownBlock { try? FileManager.default.removeItem(at: root) }
     let disk = VaultDisk(root: root, recoveryRoot: root.appending(path: ".recovery"))
-    try disk.createInk(path)
+    try disk.createInk(path, infiniteCanvas: infiniteCanvas)
     return disk
   }
 
@@ -54,18 +54,29 @@ final class InkAuthoringTests: XCTestCase {
     XCTAssertNil(library.newDrawing)
   }
 
-  @MainActor func testPaperAndCanvasRoundTrip() async throws {
+  @MainActor func testPagesAreDefaultAndInheritPaper() async throws {
     let disk = try vault()
     let session = try editor(disk)
+    XCTAssertFalse(session.current.page.isInfinite)
     XCTAssertNil(session.current.page.paperTemplate)
     XCTAssertEqual(session.current.page.editorSize, InkDocument.Page.standard)
     session.edit { $0.page.paperTemplate = .smallGraph }
-    session.setInfiniteCanvas(true)
+    session.edit {
+      let next = InkDocument.Page.blank(paper: $0.page.paperTemplate)
+      $0.document.pages.append(next)
+    }
+    _ = try await session.save()
+    let pages = try editor(disk).current.document.pages
+    XCTAssertEqual(pages.count, 2)
+    XCTAssertTrue(pages.allSatisfy { !$0.isInfinite && $0.paperTemplate == .smallGraph })
+  }
+
+  @MainActor func testPaperAndCanvasRoundTrip() async throws {
+    let disk = try vault(infiniteCanvas: true)
+    let session = try editor(disk)
+    session.edit { $0.page.paperTemplate = .smallGraph }
     XCTAssertEqual(session.current.page.bounds.size, InkDocument.Page.standard)
     XCTAssertEqual(session.current.page.editorSize.width, 2 * InkDocument.Page.limit)
-    let next = InkDocument.Page.blank(like: session.current.page)
-    XCTAssertTrue(next.isInfinite)
-    XCTAssertEqual(next.paperTemplate, .smallGraph)
     session.edit {
       $0.page.pins.append(.init(id: "far", x: 1500, y: 2600))
       $0.page.boxes.append(
@@ -75,9 +86,6 @@ final class InkAuthoringTests: XCTestCase {
     }
     XCTAssertGreaterThanOrEqual(session.current.page.width, 2200)
     XCTAssertGreaterThanOrEqual(session.current.page.height, 2600)
-    session.setInfiniteCanvas(false)
-    XCTAssertTrue(session.current.page.isInfinite)
-    XCTAssertNotNil(session.issue)
     session.undo()
     XCTAssertEqual(session.current.page.bounds.size, InkDocument.Page.standard)
     session.redo()
@@ -89,12 +97,11 @@ final class InkAuthoringTests: XCTestCase {
       $0.page.boxes = []
       $0.page.paperTemplate = .blank
     }
-    reopened.setInfiniteCanvas(false)
     _ = try await reopened.save()
     let reset = try editor(disk)
-    XCTAssertFalse(reset.current.page.isInfinite)
+    XCTAssertTrue(reset.current.page.isInfinite)
     XCTAssertEqual(reset.current.page.paperTemplate, .blank)
-    XCTAssertEqual(reset.current.page.editorSize, InkDocument.Page.standard)
+    XCTAssertEqual(reset.current.page.editorSize, session.current.page.editorSize)
   }
 
   func testInspectorAcceptsEveryApplePaperTemplate() throws {
@@ -106,41 +113,21 @@ final class InkAuthoringTests: XCTestCase {
     }
   }
 
-  @MainActor func testImportedCanvasWithStaleBoundsCannotHideInk() throws {
-    let disk = try vault()
-    var page = InkDocument.Page.blank()
-    page.infiniteCanvas = true
-    var stroke = try InkExperiment.document(InkExperiment.drawing()).pages[0].strokes[0]
-    stroke.transform[4] -= 500
-    page.strokes = [stroke]
-    let document = InkDocument(pages: [page])
-    let session = InkSession(
-      disk: disk, path: path, bytes: try document.encoded(), document: document, index: 0)
-    session.setInfiniteCanvas(false)
-    XCTAssertNotNil(session.issue)
-    XCTAssertEqual(session.current.page, page)
-    XCTAssertFalse(session.dirty)
-  }
-
   @MainActor func testCanvasExpandsForTransformedInk() throws {
-    let session = try editor(vault())
-    session.setInfiniteCanvas(true)
+    let session = try editor(vault(infiniteCanvas: true))
     var stroke = try InkExperiment.document(InkExperiment.drawing()).pages[0].strokes[0]
     stroke.transform[4] += 2000
     stroke.transform[5] += 3000
     session.edit { $0.page.strokes.append(stroke) }
     XCTAssertTrue(session.current.page.bounds.contains(try stroke.pencilStroke().renderBounds))
-    session.setInfiniteCanvas(false)
-    XCTAssertTrue(session.current.page.isInfinite)
     session.undo()
     XCTAssertEqual(session.current.page.bounds.size, InkDocument.Page.standard)
   }
 
   @MainActor func testCanvasExpandsAroundFixedOrigin() async throws {
-    let disk = try vault()
+    let disk = try vault(infiniteCanvas: true)
     let session = try editor(disk)
     let id = session.current.page.id
-    session.setInfiniteCanvas(true)
     var stroke = try InkExperiment.document(InkExperiment.drawing()).pages[0].strokes[0]
     stroke.transform[4] -= 1200
     stroke.transform[5] -= 1400
@@ -169,17 +156,7 @@ final class InkAuthoringTests: XCTestCase {
     XCTAssertEqual(doc.location("page=\(id)&x=50&y=60").point, CGPoint(x: 50, y: 60))
     XCTAssertEqual(doc.location("page=\(id)&x=120&y=-2400"), doc.location("^north"))
     XCTAssertTrue(doc.location("page=\(id)&x=-3000&y=0").missing)
-    reopened.setInfiniteCanvas(false)
     XCTAssertTrue(reopened.current.page.isInfinite)
-    reopened.edit {
-      $0.page.strokes = []
-      $0.page.boxes = []
-      $0.page.pins = []
-    }
-    reopened.setInfiniteCanvas(false)
-    _ = try await reopened.save()
-    XCTAssertEqual(
-      try editor(disk).current.page.bounds, CGRect(origin: .zero, size: InkDocument.Page.standard))
   }
 
   func testGuideAlignmentInZoomedCrop() {
@@ -446,24 +423,10 @@ final class InkAuthoringTests: XCTestCase {
       XCTAssertEqual(canvas.zoomScale, 2, accuracy: 0.01)
       XCTAssertEqual(canvas.contentOffset.x + canvas.bounds.width / 2, x, accuracy: 1)
       XCTAssertEqual(canvas.contentOffset.y + canvas.bounds.height / 2, y, accuracy: 1)
-      session.setInfiniteCanvas(true)
-      session.edit { $0.page.paperTemplate = .ruled }
-      surface.update(
-        InkCanvas(
-          session: session, mode: .pen, color: .black, finger: false,
-          revision: session.canvasRevision, tap: { _, _ in }, pin: { _, _ in }))
-      surface.layoutIfNeeded()
-      XCTAssertEqual(canvas.zoomScale, 2, accuracy: 0.01)
-      XCTAssertEqual(canvas.contentSize.width, 4 * InkDocument.Page.limit, accuracy: 1)
-      XCTAssertEqual(canvas.contentSize.height, 4 * InkDocument.Page.limit, accuracy: 1)
-      let shift = canvas.zoomScale * InkDocument.Page.limit
-      XCTAssertEqual(canvas.contentOffset.x + canvas.bounds.width / 2 - shift, x, accuracy: 1)
-      XCTAssertEqual(canvas.contentOffset.y + canvas.bounds.height / 2 - shift, y, accuracy: 1)
     }
 
-    @MainActor func testInfiniteCanvasScrollAndReturnToDefaultPage() throws {
-      let session = try editor(vault())
-      session.setInfiniteCanvas(true)
+    @MainActor func testInfiniteCanvasScrollAndMoveStrokeAcrossOrigin() throws {
+      let session = try editor(vault(infiniteCanvas: true))
       let surface = InkCanvas.Surface(frame: CGRect(x: 0, y: 0, width: 400, height: 500))
       surface.update(
         InkCanvas(
@@ -472,6 +435,8 @@ final class InkAuthoringTests: XCTestCase {
       surface.layoutIfNeeded()
       let canvas = surface.canvas
       let workspace = session.current.page.editorBounds
+      XCTAssertEqual(canvas.contentSize.width, workspace.width * canvas.zoomScale, accuracy: 1)
+      XCTAssertEqual(canvas.contentSize.height, workspace.height * canvas.zoomScale, accuracy: 1)
       func visible() -> CGRect {
         let z = canvas.zoomScale
         return CGRect(
@@ -500,15 +465,11 @@ final class InkAuthoringTests: XCTestCase {
         XCTAssertEqual(recorded.transform[5], offset, accuracy: 0.01)
       }
       XCTAssertLessThan(session.current.page.bounds.minX, 0)
-      session.setInfiniteCanvas(false)
-      XCTAssertFalse(session.current.page.isInfinite)
-      XCTAssertEqual(
-        session.current.page.bounds, CGRect(origin: .zero, size: InkDocument.Page.standard))
+      XCTAssertTrue(session.current.page.isInfinite)
     }
 
     @MainActor func testPencilKitRoundTripAcrossOrigin() throws {
-      let session = try editor(vault())
-      session.setInfiniteCanvas(true)
+      let session = try editor(vault(infiniteCanvas: true))
       var stroke = InkExperiment.drawing().strokes[0]
       stroke.transform = CGAffineTransform(translationX: 15000, y: 14500)
       let drawing = PKDrawing(strokes: [stroke])

@@ -136,7 +136,7 @@
             .frame(minWidth: geo.size.width, minHeight: geo.size.height)
         }
         .defaultScrollAnchor(initialAnchor(viewport: geo.size, scale: scale))
-        .id(page.id).id(page.isInfinite)
+        .id(page.id)
         .overlay(alignment: .bottomTrailing) {
           HStack {
             Button("Zoom out", systemImage: "minus.magnifyingglass") { zoom = max(1, zoom / 1.5) }

@@ -917,12 +917,15 @@ struct VaultSheet: View {
             .secondary)
           if action == .note {
             if handwritten {
+              Picker("Canvas size", selection: $infiniteCanvas) {
+                Text("Pages").tag(false)
+                Text("Infinite canvas").tag(true)
+              }.pickerStyle(.menu)
               Picker("Paper template", selection: $paper) {
                 ForEach(InkDocument.Paper.allCases, id: \.self) { option in
                   Text(option.title).tag(option)
                 }
               }
-              Toggle("Infinite canvas", isOn: $infiniteCanvas)
             } else {
               Picker("Template", selection: $template) {
                 Text("Blank note").tag("")

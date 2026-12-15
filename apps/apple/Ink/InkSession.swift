@@ -29,11 +29,10 @@ extension SavedPair {
 }
 
 extension InkDocument.Page {
-  static func blank(like source: Self? = nil) -> Self {
+  static func blank(paper: InkDocument.Paper? = nil) -> Self {
     .init(
       id: UUID().uuidString, width: standard.width, height: standard.height,
-      strokes: [], boxes: [], pins: [], paperTemplate: source?.paperTemplate,
-      infiniteCanvas: source?.infiniteCanvas)
+      strokes: [], boxes: [], pins: [], paperTemplate: paper)
   }
 
   // Panning alone never changes the saved sheet or creates undo history.
@@ -83,8 +82,7 @@ extension VaultDisk {
     _ path: String, paper: InkDocument.Paper = .blank, infiniteCanvas: Bool = false
   ) throws {
     guard VaultIndex.isInk(path) else { throw NoteError.unsafePath }
-    var page = InkDocument.Page.blank()
-    if paper != .blank { page.paperTemplate = paper }
+    var page = InkDocument.Page.blank(paper: paper == .blank ? nil : paper)
     if infiniteCanvas { page.infiniteCanvas = true }
     let data = try InkDocument(pages: [page]).encoded()
     _ = try inspectInk(data: data)
@@ -281,49 +279,6 @@ private final class InkCheckpoint: @unchecked Sendable {
   func removeBox(_ id: String) {
     guard let i = current.page.boxes.firstIndex(where: { $0.id == id }) else { return }
     edit { $0.page.boxes.remove(at: i) }
-  }
-
-  func setInfiniteCanvas(_ enabled: Bool) {
-    let page = current.page
-    let size = InkDocument.Page.standard
-    if !enabled {
-      do {
-        let target = CGRect(origin: .zero, size: size)
-        for stroke in page.strokes {
-          let rect = try stroke.pencilStroke().renderBounds
-          // An imported canvas can have ink beyond its recorded bounds. Fixed pages
-          // already clip strokes at their edges, so only protect the visible portion.
-          let ink = page.isInfinite ? rect : rect.intersection(page.bounds)
-          if !ink.isNull && !target.contains(ink) {
-            throw InkError.limit("Move ink inside the default page before resizing.")
-          }
-        }
-        guard
-          page.boxes.allSatisfy({
-            $0.x >= 0 && $0.y >= 0 && $0.x + $0.width <= size.width
-              && $0.y + $0.height <= size.height
-          }
-          ),
-          page.pins.allSatisfy({
-            $0.x >= 0 && $0.y >= 0 && $0.x <= size.width && $0.y <= size.height
-          })
-        else {
-          throw InkError.limit("Move labels and pins inside the default page before resizing.")
-        }
-      } catch {
-        issue = error.localizedDescription
-        return
-      }
-    }
-    edit(resetCanvas: true) {
-      $0.page.infiniteCanvas = enabled
-      if !enabled {
-        $0.page.canvasLeft = 0
-        $0.page.canvasTop = 0
-        $0.page.width = size.width
-        $0.page.height = size.height
-      }
-    }
   }
 
   func movePage(_ delta: Int) {

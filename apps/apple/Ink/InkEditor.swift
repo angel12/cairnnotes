@@ -49,54 +49,11 @@ struct InkEditor: View {
             .disabled(!session.canUndo).keyboardShortcut("z", modifiers: .command)
           Button("Redo", systemImage: "arrow.uturn.forward") { session.redo() }
             .disabled(!session.canRedo).keyboardShortcut("z", modifiers: [.shift, .command])
-          Menu {
-            Menu("Paper template", systemImage: "square.grid.3x3") {
-              Picker(
-                "Paper template",
-                selection: Binding(
-                  get: { page.paperTemplate ?? .blank },
-                  set: { value in session.edit { $0.page.paperTemplate = value } }
-                )
-              ) {
-                ForEach(InkDocument.Paper.allCases, id: \.self) { paper in
-                  Text(paper.title).tag(paper)
-                }
-              }.pickerStyle(.inline)
-            }
-            Menu("Canvas size", systemImage: "arrow.up.left.and.arrow.down.right") {
-              let standard = !page.isInfinite && page.editorSize == InkDocument.Page.standard
-              Button("Default page (768 × 1024)", systemImage: standard ? "checkmark" : "doc") {
-                session.setInfiniteCanvas(false)
-              }.disabled(standard)
-              Button("Infinite canvas", systemImage: page.isInfinite ? "checkmark" : "infinity") {
-                session.setInfiniteCanvas(true)
-              }.disabled(page.isInfinite)
-            }
-            Divider()
-            ForEach(session.current.document.pages.indices, id: \.self) { i in
-              Button("Page \(i+1)") { session.select(i) }
-            }
-            Divider()
-            Button("Extend paper", systemImage: "arrow.down.to.line") {
-              session.edit(resetCanvas: true) {
-                $0.page.height = min(InkDocument.Page.limit, $0.page.height + 1024)
-              }
-            }.disabled(page.isInfinite || page.height >= InkDocument.Page.limit)
-            Button("Move page earlier") { session.movePage(-1) }.disabled(
-              session.current.index == 0)
-            Button("Move page later") { session.movePage(1) }
-              .disabled(session.current.index + 1 == session.current.document.pages.count)
-            Button("Add page", systemImage: "plus") {
-              session.edit(resetCanvas: true) {
-                $0.document.pages.append(.blank(like: page))
-                $0.index = $0.document.pages.count - 1
-              }
-            }.disabled(session.current.document.pages.count >= 256)
-          } label: {
-            Text("\(session.current.index+1) / \(session.current.document.pages.count)")
-              .monospacedDigit()
+          if page.isInfinite && session.current.document.pages.count == 1 {
+            Menu("Paper template", systemImage: "square.grid.3x3") { paperPicker }
+          } else {
+            pageMenu
           }
-          .accessibilityLabel("Pages")
         }.labelStyle(.iconOnly).padding(12)
       }
       .navigationTitle(
@@ -208,6 +165,53 @@ struct InkEditor: View {
       }
     }
     .onDisappear { flush() }
+  }
+
+  private var paperPicker: some View {
+    Picker(
+      "Paper template",
+      selection: Binding(
+        get: { page.paperTemplate ?? .blank },
+        set: { value in session.edit { $0.page.paperTemplate = value } }
+      )
+    ) {
+      ForEach(InkDocument.Paper.allCases, id: \.self) { paper in
+        Text(paper.title).tag(paper)
+      }
+    }.pickerStyle(.inline)
+  }
+
+  private var pageMenu: some View {
+    Menu {
+      Menu("Paper template", systemImage: "square.grid.3x3") { paperPicker }
+      Divider()
+      ForEach(session.current.document.pages.indices, id: \.self) { i in
+        Button("Page \(i+1)") { session.select(i) }
+      }
+      Divider()
+      if !page.isInfinite {
+        Button("Extend paper", systemImage: "arrow.down.to.line") {
+          session.edit(resetCanvas: true) {
+            $0.page.height = min(InkDocument.Page.limit, $0.page.height + 1024)
+          }
+        }.disabled(page.height >= InkDocument.Page.limit)
+      }
+      Button("Move page earlier") { session.movePage(-1) }.disabled(session.current.index == 0)
+      Button("Move page later") { session.movePage(1) }
+        .disabled(session.current.index + 1 == session.current.document.pages.count)
+      if !page.isInfinite {
+        Button("Add page", systemImage: "plus") {
+          session.edit(resetCanvas: true) {
+            $0.document.pages.append(.blank(paper: page.paperTemplate))
+            $0.index = $0.document.pages.count - 1
+          }
+        }.disabled(session.current.document.pages.count >= 256)
+      }
+    } label: {
+      Text("\(session.current.index+1) / \(session.current.document.pages.count)")
+        .monospacedDigit()
+    }
+    .accessibilityLabel("Pages")
   }
 
   private var tools: some View {
