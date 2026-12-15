@@ -119,10 +119,10 @@ const check = (key, label, on) =>
 const pass = () =>
   field(
     "password",
-    "Password · 12 characters minimum",
+    "Password · 5 characters minimum",
     "password",
     "",
-    "minlength=12 autocomplete=new-password",
+    "minlength=5 autocomplete=new-password",
   ) +
   field(
     "repeat",

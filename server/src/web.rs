@@ -177,7 +177,7 @@ fn flag(v: &Value, key: &str) -> Result<bool, Status> {
 }
 fn password(v: &Value) -> Result<String, Status> {
     let pass = required(v, "password")?;
-    if pass.chars().count() < 12 {
+    if pass.chars().count() < 5 {
         return Err(Status::BAD_REQUEST);
     }
     let mut bytes = [0u8; 16];

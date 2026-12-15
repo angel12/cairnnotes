@@ -80,7 +80,8 @@ def run(root):
         for action in ["backup", "apply", "revoke", "edit", "create", "delete", "newShare"]:
             b.api(action, 403)
         b.api("password", 403, id=me, password=secrets.token_hex(16))
-        member["password"] = secrets.token_hex(16)
+        b.api("password", 400, id=uid, password="abcd")
+        member["password"] = "abcde"
         b.api("password", id=uid, password=member["password"])
         assert b.api("state") == {"setup": False}
         b.api("login", **member)
