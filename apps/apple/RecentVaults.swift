@@ -10,11 +10,23 @@ struct RecentVault: Codable, Identifiable {
 
   var name: String { (id as NSString).lastPathComponent }
 
+  static func make(_ url: URL) throws -> RecentVault {
+    #if os(macOS)
+      let options: URL.BookmarkCreationOptions = [.withSecurityScope]
+    #else
+      let options: URL.BookmarkCreationOptions = [.minimalBookmark]
+    #endif
+    return RecentVault(
+      id: RecentVault.path(url),
+      bookmark: try url.bookmarkData(options: options, includingResourceValuesForKeys: nil,
+        relativeTo: nil))
+  }
+
   func resolve() throws -> URL {
     #if os(macOS)
       let options: URL.BookmarkResolutionOptions = [.withSecurityScope, .withoutUI, .withoutMounting]
     #else
-      let options: URL.BookmarkResolutionOptions = [.withoutUI]
+      let options: URL.BookmarkResolutionOptions = [.withoutUI, .withoutImplicitStartAccessing]
     #endif
     // Every successful reopen replaces the bookmark, including stale ones.
     var stale = false
@@ -60,18 +72,10 @@ struct RecentVault: Codable, Identifiable {
 
   func remember(
     _ url: URL, replacing previous: RecentVault? = nil, requested: ContinuousClock.Instant = .now
-  ) throws {
+  ) async throws {
+    let entry = try await Task.detached(priority: .userInitiated) { try RecentVault.make(url) }.value
     // A different window may have forgotten this vault while the folder was opening.
     if let previous, !entries.contains(where: { $0.id == previous.id }) { return }
-    #if os(macOS)
-      let options: URL.BookmarkCreationOptions = [.withSecurityScope]
-    #else
-      let options: URL.BookmarkCreationOptions = [.minimalBookmark]
-    #endif
-    let entry = RecentVault(
-      id: RecentVault.path(url),
-      bookmark: try url.bookmarkData(options: options, includingResourceValuesForKeys: nil,
-        relativeTo: nil))
     let others = entries.filter { $0.id != entry.id && $0.id != previous?.id }
     if let lastSelection, requested < lastSelection {
       if !entries.contains(where: { $0.id == entry.id }) { save(others + [entry]) }
@@ -119,19 +123,32 @@ extension Library {
         openFolder(url, history: history, replacing: entry, requested: requested)
       } catch {
         loading = false
+        reopenFailed(entry, history: history, requested: requested)
         if root == nil { open(demo) }
-        self.error = "Could not reopen “" + entry.name
-          + "”. Choose Open vault… to locate the folder again."
       }
     }
+  }
+
+  private func reopenFailed(
+    _ entry: RecentVault, history: RecentVaults, requested: ContinuousClock.Instant
+  ) {
+    if root == nil { history.useSampleOnLaunch(requested: requested) }
+    error = "Could not reopen “" + entry.name
+      + "”. Choose Open vault… to locate the folder again."
   }
 
   func openFolder(
     _ url: URL, history: RecentVaults, replacing entry: RecentVault? = nil,
     requested: ContinuousClock.Instant = .now
   ) {
-    open(url, report: entry == nil) { [weak self] in
-      do { try history.remember(url, replacing: entry, requested: requested) } catch {
+    open(url, report: entry == nil, onFailure: { [weak self] error in
+      if let entry {
+        self?.reopenFailed(entry, history: history, requested: requested)
+      } else {
+        self?.error = error.localizedDescription
+      }
+    }) { [weak self] in
+      do { try await history.remember(url, replacing: entry, requested: requested) } catch {
         self?.error = "Opened the vault, but could not remember it. " + error.localizedDescription
       }
     }
@@ -173,7 +190,7 @@ struct ManageVaults: View {
           }
         } footer: {
           if !history.entries.isEmpty {
-            Text("Removing a vault only removes it from this list. Its files stay in place.")
+            Text("Removing a vault leaves its files in place. If you remove the last vault you opened, Cairn will start with the sample vault.")
           }
         }
       }

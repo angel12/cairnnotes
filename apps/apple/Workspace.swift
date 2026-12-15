@@ -153,7 +153,7 @@ enum VaultAction: String, Identifiable {
 
   func open(
     _ url: URL, select preferred: String? = nil, report: Bool = false, liveSync: Bool = false,
-    onOpened: (() -> Void)? = nil
+    onFailure: ((Error) -> Void)? = nil, onOpened: (() async -> Void)? = nil
   ) {
     guard !locked, autosave() else { return }
     loading = true
@@ -220,11 +220,15 @@ enum VaultAction: String, Identifiable {
         { $0 }
         selection = choices.first(where: index.paths.contains)
         revision = UUID()
-        onOpened?()
+        await onOpened?()
         if report { action = .report }
       } catch {
         if scoped { url.stopAccessingSecurityScopedResource() }
-        self.error = error.localizedDescription
+        if let onFailure {
+          onFailure(error)
+        } else {
+          self.error = error.localizedDescription
+        }
       }
     }
   }
@@ -475,7 +479,7 @@ struct Workspace: View {
     Button("Open vault…", systemImage: "folder") { picking = true }
     Button("Sample vault", systemImage: "mountain.2") {
       let requested = ContinuousClock.now
-      library.open(library.demo) { history.useSampleOnLaunch(requested: requested) }
+      library.open(library.demo, onOpened: { history.useSampleOnLaunch(requested: requested) })
     }
     if let root = library.root {
       Divider()

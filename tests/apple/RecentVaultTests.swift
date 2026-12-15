@@ -3,7 +3,7 @@ import XCTest
 @testable import Cairn
 
 final class RecentVaultTests: XCTestCase {
-  @MainActor func testRememberReopenAndForget() throws {
+  @MainActor func testRememberReopenAndForget() async throws {
     let suite = UUID().uuidString
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
     let base = FileManager.default.temporaryDirectory.appending(path: suite)
@@ -19,13 +19,15 @@ final class RecentVaultTests: XCTestCase {
     let history = RecentVaults(defaults: defaults)
     XCTAssertNil(history.launchVault)
     let earlier = ContinuousClock.now
-    try history.remember(second)
-    try history.remember(first, requested: earlier)
+    try await history.remember(second)
+    try await history.remember(first, requested: earlier)
     XCTAssertEqual(RecentVaults(defaults: defaults).launchVault?.id, RecentVault.path(second))
+    let beforeSample = ContinuousClock.now
     history.useSampleOnLaunch()
+    try await history.remember(first, requested: beforeSample)
     XCTAssertNil(RecentVaults(defaults: defaults).launchVault)
     XCTAssertEqual(history.entries.count, 2)
-    try history.remember(first)
+    try await history.remember(first)
     let restored = RecentVaults(defaults: defaults)
     XCTAssertEqual(restored.launchVault?.id, RecentVault.path(first))
     XCTAssertEqual(restored.entries.map(\.id), [RecentVault.path(first), RecentVault.path(second)])
@@ -34,7 +36,7 @@ final class RecentVaultTests: XCTestCase {
     XCTAssertEqual(try entry.resolve().resolvingSymlinksInPath().path,
       first.resolvingSymlinksInPath().path)
     restored.remove(entry)
-    try restored.remember(first, replacing: entry)
+    try await restored.remember(first, replacing: entry)
     let remaining = RecentVaults(defaults: defaults)
     XCTAssertNil(remaining.launchVault)
     XCTAssertEqual(remaining.entries.map(\.id), [RecentVault.path(second)])
@@ -44,7 +46,7 @@ final class RecentVaultTests: XCTestCase {
     let renamed = base.appending(path: "Renamed")
     try FileManager.default.moveItem(at: second, to: renamed)
     let oldEntry = try XCTUnwrap(remaining.entries.first)
-    try remaining.remember(renamed, replacing: oldEntry)
+    try await remaining.remember(renamed, replacing: oldEntry)
     XCTAssertEqual(RecentVaults(defaults: defaults).launchVault?.id, RecentVault.path(renamed))
     XCTAssertEqual(RecentVaults(defaults: defaults).entries.map(\.id), [RecentVault.path(renamed)])
   }
@@ -58,7 +60,7 @@ final class RecentVaultTests: XCTestCase {
       try? FileManager.default.removeItem(at: folder)
     }
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-    try RecentVaults(defaults: defaults).remember(folder)
+    try await RecentVaults(defaults: defaults).remember(folder)
     let history = RecentVaults(defaults: defaults)
     let first = Library()
     first.restoreVault(from: history)
@@ -74,7 +76,8 @@ final class RecentVaultTests: XCTestCase {
     restart.restoreVault(from: restored)
     try await waitForOpen(restart)
     XCTAssertEqual(restart.root, restart.demo)
-    XCTAssertNotNil(restart.error)
+    XCTAssertTrue(restart.error?.contains("Open vault") == true)
+    XCTAssertNil(RecentVaults(defaults: defaults).launchVault)
     XCTAssertEqual(restored.entries.map(\.id), [saved.id])
   }
 
