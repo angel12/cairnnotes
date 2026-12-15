@@ -103,8 +103,9 @@ struct VaultDisk: Sendable {
 
   /// Remove `installNew` temporaries left by a crash mid-install. Vault scans
   /// skip hidden files, so they would otherwise accumulate unseen. Only exact
-  /// `.cairn-<UUID>` regular files older than `age` are removed, so an install
-  /// running in another window or process is never touched. Hidden folders
+  /// `.cairn-<UUID>` regular files older than `age` are removed. An install
+  /// writes its temporary and renames it immediately, so only a writer suspended
+  /// for longer than `age` could lose one; its rename then fails visibly. Hidden folders
   /// (including `.obsidian` and the trash) are not searched.
   @discardableResult
   func sweepTemporaries(olderThan age: TimeInterval = 24 * 60 * 60, now: Date = Date()) -> Int {

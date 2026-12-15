@@ -118,7 +118,7 @@ actor PrivateSync {
 
   private func persist(_ next: [Envelope]) throws {
     try JSONEncoder().encode(next).write(
-      to: directory.appending(path: "outbox.json"), options: .atomic)
+      to: directory.appending(path: "outbox.json"), options: [.atomic, .completeFileProtectionUnlessOpen])
     queue = next
   }
 
@@ -249,11 +249,11 @@ actor PrivateSync {
       guard try JSONDecoder().decode(Envelope.self, from: Data(contentsOf: file)) == envelope
       else { throw SyncFault.historyChanged }
     } else {
-      try JSONEncoder().encode(envelope).write(to: file, options: .atomic)
+      try JSONEncoder().encode(envelope).write(to: file, options: [.atomic, .completeFileProtectionUnlessOpen])
     }
     let next = Cursor(id: id, sequence: sequence)
     try JSONEncoder().encode(next).write(
-      to: directory.appending(path: "cursor.json"), options: .atomic)
+      to: directory.appending(path: "cursor.json"), options: [.atomic, .completeFileProtectionUnlessOpen])
     cursor = next
     return revision
   }

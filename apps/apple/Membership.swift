@@ -27,6 +27,20 @@ struct ShareMember: Codable, Identifiable, Sendable {
     }
   }
 
+  /// Labels this client will send: visible, at most 100 bytes, and free of
+  /// controls, line separators and invisible format characters. U+200D stays
+  /// allowed so joined emoji work. Revoke dialogs also show the device ID.
+  static func acceptsInvitationLabel(_ label: String) -> Bool {
+    hasVisibleContent(label) && label.utf8.count <= 100
+      && !label.unicodeScalars.contains {
+        switch $0.properties.generalCategory {
+        case .control, .lineSeparator, .paragraphSeparator: true
+        case .format: $0.value != 0x200D
+        default: false
+        }
+      }
+  }
+
   static func isBidiControl(_ scalar: Unicode.Scalar) -> Bool {
     switch scalar.value {
     case 0x061C, 0x200E, 0x200F, 0x202A...0x202E, 0x2066...0x2069: true

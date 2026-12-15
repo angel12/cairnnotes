@@ -64,9 +64,7 @@ struct MembersView: View {
               label = ""
             }
           }.disabled(
-            !code.isEmpty || !ShareMember.hasVisibleContent(label)
-              || label.utf8.count > 100
-              || label.unicodeScalars.contains(where: ShareMember.isBidiControl))
+            !code.isEmpty || !ShareMember.acceptsInvitationLabel(label))
         }
         Section("Members and invitations") {
           if report.members.isEmpty { Text("Only this owner has access.") }
