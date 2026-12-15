@@ -513,10 +513,12 @@ struct NoteView: View {
         bodyText = text
       }
       dirty = Data(bodyText.utf8) != data
+      if dirty && !syncPending {
+        update(bodyText)
+        return
+      }
       links = noteLinks(source: bodyText)
-      status =
-        dirty
-        ? "Unsaved · draft protected" : sample ? "Sample · saved locally" : "Local only"
+      status = sample ? "Sample · saved locally" : "Local only"
       if syncPending { status = "Interrupted sync · retry Sync sample to finish" }
       if discard { syncFailed = false }
       recount()

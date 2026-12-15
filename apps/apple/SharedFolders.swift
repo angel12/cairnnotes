@@ -128,7 +128,7 @@ extension Library {
       do {
         let account = try SyncIdentity.account(vault)
         if needsSyncReload(account) {
-          open(vault, select: selection)
+          open(vault, select: selection, liveSync: true)
           continue
         }
         guard Self.pollingVaults.insert(account).inserted else { continue }
@@ -184,7 +184,7 @@ extension Library {
             if preview.plan.local != preview.plan.output {
               didInstallSync(vault)
               busy = false
-              open(vault, select: selection)
+              open(vault, select: selection, liveSync: true)
               break
             }
           } catch SyncFault.busy {
@@ -200,8 +200,9 @@ extension Library {
     }
   }
 
-  private func canSync(_ vault: URL) -> Bool {
-    !Task.isCancelled && root == vault && !locked && !dirty && !noteSheetOpen && action == nil
+  func canSync(_ vault: URL, now: ContinuousClock.Instant = .now) -> Bool {
+    now >= resumeLiveSyncAt && !Task.isCancelled && root == vault && !locked && !dirty
+      && !noteSheetOpen && action == nil
       && index.drafts.isEmpty && error == nil
   }
 }

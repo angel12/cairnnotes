@@ -43,6 +43,7 @@ enum VaultAction: String, Identifiable {
     let completion: (Data?, [NoteLink], String) -> Void
   }
   private var activeDraft: PendingEdit?
+  private(set) var resumeLiveSyncAt = ContinuousClock.now
 
   var draftText: String? {
     activeDraft?.text ?? index.drafts.first { $0.path == selection }?.body
@@ -52,6 +53,7 @@ enum VaultAction: String, Identifiable {
     _ pipeline: DraftPipeline, disk: VaultDisk, path: String, original: Data, text: String,
     completion: @escaping (Data?, [NoteLink], String) -> Void
   ) {
+    resumeLiveSyncAt = .now.advanced(by: .seconds(5))
     activeDraft = PendingEdit(
       pipeline: pipeline, disk: disk, path: path, original: original, text: text,
       completion: completion)
@@ -80,6 +82,10 @@ enum VaultAction: String, Identifiable {
       do {
         try edit.pipeline.flush()
         let draft = VaultDisk.draft(edit.text, path: edit.path, original: edit.original)
+        if case NoteError.changed = error, !index.drafts.contains(where: { $0.path == draft.path }) {
+          self.error = "“" + edit.path + "” changed outside Cairn. Your draft is safe. "
+            + "Choose Save to keep a separate copy or Discard changes to load the version on disk."
+        }
         index.drafts.removeAll { $0.path == draft.path }
         index.drafts.append(draft)
         edit.completion(nil, links, "Draft kept · " + reason)
@@ -121,6 +127,7 @@ enum VaultAction: String, Identifiable {
     action()
   }
   @Published var revision = UUID()
+  private(set) var editorRevision = UUID()
   @Published var anchor: String?
   var syncGeneration = UUID()
   static var pollingVaults = Set<String>()
@@ -140,7 +147,9 @@ enum VaultAction: String, Identifiable {
   private var scope: URL?
   deinit { scope?.stopAccessingSecurityScopedResource() }
 
-  func open(_ url: URL, select preferred: String? = nil, report: Bool = false) {
+  func open(
+    _ url: URL, select preferred: String? = nil, report: Bool = false, liveSync: Bool = false
+  ) {
     guard !locked, autosave() else { return }
     loading = true
     let scoped = url.startAccessingSecurityScopedResource()
@@ -180,6 +189,18 @@ enum VaultAction: String, Identifiable {
           tabs.removeAll { !result.paths.contains($0) }
           if let reference, !result.paths.contains(reference) { self.reference = nil }
         }
+        // A live update to another file should leave the native editor and undo stack intact.
+        if liveSync, root == url, let path = selection, path == preferred,
+          let before = index.text[path], let after = result.text[path],
+          before.utf8.elementsEqual(after.utf8), !result.drafts.contains(where: { $0.path == path })
+        {
+          indexedInstall = install
+          index = result
+          capture = CaptureSettings.load(url)
+          revision = UUID()
+          return
+        }
+        editorRevision = UUID()
         dirty = false
         root = url
         indexedInstall = install

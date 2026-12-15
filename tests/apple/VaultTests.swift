@@ -174,6 +174,8 @@ final class VaultTests: XCTestCase {
     XCTAssertTrue(library.autosave())
     XCTAssertFalse(library.dirty)
     XCTAssertEqual(try file.read(), Data("again".utf8))
+    XCTAssertFalse(library.canSync(disk.root))
+    XCTAssertTrue(library.canSync(disk.root, now: .now.advanced(by: .seconds(6))))
   }
 
   @MainActor func testAutosaveProtectsExternalChanges() throws {
@@ -192,7 +194,10 @@ final class VaultTests: XCTestCase {
     XCTAssertEqual(try file.read(), Data("external".utf8))
     var warnings = [String]()
     XCTAssertEqual(disk.drafts(warnings: &warnings).first?.body, "local")
+    XCTAssertTrue(library.error?.contains("separate copy") == true)
+    library.error = nil
     library.navigate("Other.md")
+    XCTAssertNil(library.error)
     XCTAssertEqual(library.index.drafts.first?.body, "local")
   }
 
@@ -594,6 +599,25 @@ final class VaultTests: XCTestCase {
     try queue.clear(disk: disk, path: path)
     try await Task.sleep(for: .milliseconds(450))
     XCTAssertTrue(disk.drafts(warnings: &warnings).isEmpty)
+  }
+
+  @MainActor func testLiveReloadPreservesEditorOnlyForUnchangedText() async throws {
+    let disk = try fixture()
+    let library = Library()
+    library.root = disk.root
+    library.index = try VaultIndex(disk)
+    library.navigate("Welcome.md")
+    let editor = library.editorRevision
+    for path in ["Pack list.md", "Welcome.md"] {
+      let file = try disk.file(path)
+      try file.replace(Data("from another device".utf8), expecting: file.read())
+      library.open(disk.root, select: "Welcome.md", liveSync: true)
+      for _ in 0..<100 where library.loading { try await Task.sleep(for: .milliseconds(25)) }
+      XCTAssertFalse(library.loading)
+      XCTAssertNil(library.error)
+      XCTAssertEqual(library.index.text[path], "from another device")
+      XCTAssertEqual(library.editorRevision == editor, path != "Welcome.md")
+    }
   }
 
   @MainActor func testMutationOffMainActor() async throws {

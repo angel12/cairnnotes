@@ -138,7 +138,7 @@ struct NotePanes: View {
             root: root, url: root.appending(path: path), path: path, library: library,
             sample: root == library.demo && path == "Welcome.md", dirty: $library.dirty
           )
-          .id(library.revision.uuidString + path)
+          .id(library.editorRevision.uuidString + path)
           .frame(maxWidth: .infinity, maxHeight: .infinity)
           if let reference = library.reference {
             Divider()
