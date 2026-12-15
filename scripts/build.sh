@@ -12,5 +12,5 @@ esac
 for library in target/$profile/libcairn.a target/aarch64-apple-ios-sim/$profile/libcairn.a; do
   [[ -f $library ]] || { echo "$library is missing; run $prepare first." >&2; exit 1; }
 done
-xcodebuild -quiet -project Cairn.xcodeproj -scheme CairnMac -configuration "$configuration" -destination 'platform=macOS,arch=arm64' -derivedDataPath build/mac build
+xcodebuild -quiet -project Cairn.xcodeproj -scheme CairnMac -configuration "$configuration" -destination 'platform=macOS,arch=arm64' -derivedDataPath build/mac ARCHS=arm64 build
 xcodebuild -quiet -project Cairn.xcodeproj -scheme CairnMobile -configuration "$configuration" -destination 'generic/platform=iOS Simulator' -derivedDataPath build/mobile ARCHS=arm64 build
