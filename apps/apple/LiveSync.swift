@@ -371,6 +371,8 @@ struct LiveHistory: Sendable {
     let cached = FileManager.default.fileExists(atPath: cache.path)
     if !cached, local == old.bytes {
       guard remote.document != nil else { return nil }
+      // Never adopt a state whose text differs from the published file.
+      _ = try Self.replica(remote, text: "")
       var file = SyncRevision(fileID: old.fileID, path: path, bytes: remote.bytes)
       file.document = remote.document
       return file

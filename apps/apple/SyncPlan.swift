@@ -197,9 +197,19 @@ struct SyncPlan: Codable, Sendable {
         recover(path, bytes)
         continue
       }
-      if let file = try history?.combine(old: old, remote: other, path: name, local: bytes) {
-        add(file)
-        continue
+      // A co-editing state that does not match its file affects this note only:
+      // drop it and merge the text as if coediting were off, then ask for review.
+      var inconsistent = false
+      if let history {
+        do {
+          if let file = try history.combine(old: old, remote: other, path: name, local: bytes) {
+            add(file)
+            continue
+          }
+        } catch {
+          inconsistent = true
+          warnings.append("Co-editing history does not match the file · merged as text · " + name)
+        }
       }
       let merged: Data
       if bytes == other.bytes || other.bytes == old.bytes {
@@ -223,7 +233,7 @@ struct SyncPlan: Codable, Sendable {
         recover(path, bytes)
       }
       add(SyncRevision(fileID: old.fileID, path: name, bytes: merged,
-        document: merged == other.bytes ? other.document : nil))
+        document: merged == other.bytes && !inconsistent ? other.document : nil))
     }
     for file in remote where previous[file.fileID] == nil {
       if remaining[file.path] != nil { localIDs[file.path] = file.fileID }

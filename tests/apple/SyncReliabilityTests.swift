@@ -140,4 +140,33 @@ final class SyncReliabilityTests: XCTestCase {
       XCTAssertTrue(error.localizedDescription.contains("a|b.md"))
     }
   }
+
+  // MARK: #117 inconsistent co-editing state
+
+  func testInconsistentCoeditingStateFallsBackToTextMerge() throws {
+    let version = UUID()
+    let history = LiveHistory(
+      share: hex(32), key: SymmetricKey(size: .bits256), state: try temporaryDirectory(),
+      version: version)
+    let old = SyncRevision(fileID: UUID(), path: "Note.md", bytes: Data("one\ntwo\nthree\n".utf8))
+    var remote = SyncRevision(
+      fileID: old.fileID, path: old.path, bytes: Data("one\ntwo\nthree\nfour\n".utf8))
+    remote.document = SyncDocument(lineage: version, state: liveSeed(body: "something else\n").bytes)
+    for local in [old.bytes, Data("zero\none\ntwo\nthree\n".utf8)] {
+      let plan = try SyncPlan.make(
+        base: [old], remote: [remote], local: [old.path: local], parent: version,
+        deleteMissing: false, history: history)
+      XCTAssertTrue(plan.warnings.contains { $0.hasPrefix("Co-editing history") && $0.hasSuffix("Note.md") })
+      let note = try XCTUnwrap(plan.result.first { $0.path == "Note.md" })
+      XCTAssertNil(note.document)
+      XCTAssertTrue(String(decoding: note.bytes, as: UTF8.self).contains("four"))
+    }
+    // A consistent state is still adopted.
+    remote.document = SyncDocument(lineage: version, state: liveSeed(body: "one\ntwo\nthree\nfour\n").bytes)
+    let plan = try SyncPlan.make(
+      base: [old], remote: [remote], local: [old.path: old.bytes], parent: version,
+      deleteMissing: false, history: history)
+    XCTAssertTrue(plan.warnings.isEmpty)
+    XCTAssertEqual(plan.result.first?.document, remote.document)
+  }
 }
