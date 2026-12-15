@@ -76,6 +76,25 @@ struct SyncPlan: Codable, Sendable {
     return !needsReplay(current)
   }
 
+  /// Automatic sync removes at most this many files from the device in one pass.
+  static let automaticRemovalLimit = 10
+
+  /// Whether an automatic sync that would remove `removals` of the `total` files
+  /// in scope must wait for review instead: more than ten files, or more than one
+  /// in ten of the scope (always allowing one). A device publishing deletions
+  /// while part of its folder was unavailable, or an empty snapshot, then cannot
+  /// empty every other device into Trash unattended.
+  static func exceedsAutomaticRemovalLimit(_ removals: Int, of total: Int) -> Bool {
+    removals > min(automaticRemovalLimit, max(1, total / 10))
+  }
+
+  /// Files this plan moves from the device to Trash. A move keeps its bytes at
+  /// the new path and is not counted.
+  func removals(moving moves: [String: String]) -> Int {
+    let kept = output
+    return local.keys.filter { kept[$0] == nil && moves[$0] == nil }.count
+  }
+
   /// Whether this plan only completes `pending`: its recovery with nothing left to
   /// write locally and nothing to review. Applying it just records the baseline.
   func finishes(_ pending: SyncPlan) -> Bool {

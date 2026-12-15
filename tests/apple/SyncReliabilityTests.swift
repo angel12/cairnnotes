@@ -75,4 +75,35 @@ final class SyncReliabilityTests: XCTestCase {
     XCTAssertTrue(
       journal.isRetired(applied: UUID(), committed: true, current: ["A.md": Data("old".utf8)]))
   }
+
+  // MARK: #116 removal limit
+
+  func testAutomaticRemovalLimit() {
+    XCTAssertFalse(SyncPlan.exceedsAutomaticRemovalLimit(0, of: 0))
+    XCTAssertFalse(SyncPlan.exceedsAutomaticRemovalLimit(1, of: 1))
+    XCTAssertTrue(SyncPlan.exceedsAutomaticRemovalLimit(2, of: 5))
+    XCTAssertFalse(SyncPlan.exceedsAutomaticRemovalLimit(5, of: 50))
+    XCTAssertTrue(SyncPlan.exceedsAutomaticRemovalLimit(6, of: 50))
+    XCTAssertFalse(SyncPlan.exceedsAutomaticRemovalLimit(10, of: 5000))
+    XCTAssertTrue(SyncPlan.exceedsAutomaticRemovalLimit(11, of: 5000))
+  }
+
+  func testEmptySnapshotExceedsTheLimitButMovesDoNot() throws {
+    let base = (0..<20).map {
+      SyncRevision(fileID: UUID(), path: "Note \($0).md", bytes: Data("text \($0)".utf8))
+    }
+    let local = Dictionary(uniqueKeysWithValues: base.map { ($0.path, $0.bytes) })
+    let emptied = try SyncPlan.make(
+      base: base, remote: [], local: local, parent: UUID(), deleteMissing: false)
+    XCTAssertTrue(emptied.warnings.isEmpty)
+    XCTAssertEqual(emptied.removals(moving: [:]), 20)
+    XCTAssertTrue(SyncPlan.exceedsAutomaticRemovalLimit(20, of: local.count))
+    let renamed = base.map {
+      SyncRevision(fileID: $0.fileID, path: "Archive/" + $0.path, bytes: $0.bytes)
+    }
+    let moved = try SyncPlan.make(
+      base: base, remote: renamed, local: local, parent: UUID(), deleteMissing: false)
+    let moves = Dictionary(uniqueKeysWithValues: base.map { ($0.path, "Archive/" + $0.path) })
+    XCTAssertEqual(moved.removals(moving: moves), 0)
+  }
 }

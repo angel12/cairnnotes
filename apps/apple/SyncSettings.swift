@@ -228,7 +228,7 @@ struct SyncSettings: View {
                 Button("Enable automatic sync") { setLive(true) }
               } message: {
                 Text(
-                  "Includes attachments, moves and notes you send to Trash in Cairn. First sync, conflicts and unexpected missing files require review."
+                  "Includes attachments, moves and notes you send to Trash in Cairn. First sync, conflicts, unexpected missing files and large removals require review."
                 )
               }
               if saved.live == true {

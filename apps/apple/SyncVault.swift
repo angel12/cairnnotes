@@ -538,6 +538,13 @@ actor VaultSync {
         && (!plan.uploads || access == .editor)
         && (automatic || (base.allSatisfy { local[$0.path] != nil && output[$0.path] != nil }
           && remote.allSatisfy { output[$0.path] != nil }))
+      if automatic, safe {
+        let removals = plan.removals(moving: moves)
+        if SyncPlan.exceedsAutomaticRemovalLimit(removals, of: plan.local.count) {
+          safe = false
+          notices.append("\(removals) files would move to Trash · more than automatic sync removes at once")
+        }
+      }
     }
     try folder.checkDestinations(plan.result)
     for file in plan.result {
