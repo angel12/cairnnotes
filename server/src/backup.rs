@@ -289,7 +289,11 @@ pub fn prune(dir: &Path, keep: usize, mode: crate::admin::Mode) -> Result<Pruned
             // The manifest goes first: an interruption leaves a manifest-less copy,
             // which a later run removes as a leftover.
             fs::remove_file(manifest_path(path))?;
-            if let Some(grants) = &manifest.grants {
+            // Only a plain name beside the backup: a manifest must not be able
+            // to point this at another directory.
+            if let Some(grants) = &manifest.grants
+                && Path::new(&grants.file).file_name() == Some(grants.file.as_ref())
+            {
                 remove_if_present(&path.with_file_name(&grants.file))?;
             }
             fs::remove_file(path)?;

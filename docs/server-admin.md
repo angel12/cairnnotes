@@ -138,7 +138,9 @@ It writes `cairn-<UTC time>.sqlite`, `….sqlite.json` (the manifest) and `….g
 
 `backup verify FILE` re-checks the file digests, integrity and contents against the manifest. Backups contain ciphertext, share and device hashes and wrapped member key bundles. They do not contain folder keys or tokens. Protect them like the database.
 
-Keep backups off the database's disk, and copies off the server. The supplied Compose file mounts a separate `backups` volume at `/backups` for console backups; replace it with a bind mount on another disk (owned by UID 10001, mode 0700) so one failed disk cannot take both. Use `--out /backups` and `--backup-dir /backups` for CLI backups in Compose. To copy backups off the server, run `docker compose -f deploy/compose.yaml cp cairn:/backups ./cairn-backups` on the host and move that directory to protected storage. See [operations](operations.md#backups-in-docker-compose) for a scheduled job.
+Keep backups off the database's disk, and copies off the server. The supplied Compose file mounts a separate `backups` volume at `/backups` for console backups; replace it with a bind mount on another disk (owned by UID 10001, mode 0700) so one failed disk cannot take both. Use `--out /backups` and `--backup-dir /backups` for CLI backups in Compose. To copy backups off the server, run `mkdir -p cairn-backups && docker compose -f deploy/compose.yaml cp cairn:/backups/. ./cairn-backups` on the host and move that directory to protected storage. See [operations](operations.md#backups-in-docker-compose) for a scheduled job.
+
+An existing Compose deployment kept console backups in `/data/log.backups` on the database volume. The console no longer lists or prunes that directory. Move those files once with `docker compose -f deploy/compose.yaml exec cairn sh -c 'mv /data/log.backups/* /backups/'`, or copy them off the server before removing them.
 
 #### Pruning backups
 
@@ -148,7 +150,7 @@ After each console backup the server prunes the backup directory, keeping the ne
 cairn-server admin backup prune --dir /backups --keep 14
 ```
 
-An older backup is removed only if the newest backup, verified first, still holds every snapshot-log and live-room operation the older one recorded. Nothing is removed if the newest backup fails verification. Two kinds of backup are always kept:
+An older backup is removed only if the newest backup, verified first, still holds every snapshot-log and live-room operation the older one recorded. Accounts, memberships and invitations are not compared, so an account or invitation deleted since then is gone once its last backup is pruned; copy a backup off the server first if you may need one back. Nothing is removed if the newest backup fails verification. Two kinds of backup are always kept:
 
 - **Pinned backups.** `retention apply` and `purge-share` pin the backup they take with a `….sqlite.pin` file, because it may be the only copy of what they delete.
 - **Backups holding data the newest backup lacks**, for example history removed by retention before pinning existed, or data removed by hand.

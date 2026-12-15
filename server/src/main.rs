@@ -693,10 +693,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let config = args.next().ok_or("Expected grants.json")?;
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?
-        .block_on(serve(first.into(), config.into()))
+        .build()?;
+    let result = runtime.block_on(serve(first.into(), config.into()));
+    // A request still waiting on SQLite must not hold the process past the grace period.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+    result
 }
 
 async fn serve(

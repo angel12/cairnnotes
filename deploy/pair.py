@@ -44,19 +44,24 @@ def hash_tokens(data):
     return changed
 
 
-def update_grants(path, data, issued, parser):
+def read_grants(path, parser):
+    """Returns the grants already in `path`, or None if it does not exist."""
+    if not path.exists():
+        return None
+    try:
+        existing = json.loads(path.read_text())
+    except ValueError:
+        existing = None
+    if not isinstance(existing, list) or not all(isinstance(g, dict) for g in existing):
+        parser.error(f"{path} is not a grants list. Repair it or move it aside to regenerate it.")
+    return existing
+
+
+def update_grants(path, data, issued, existing):
     """Writes this share's grants into `path`, keeping every grant the tool does not manage."""
     shared = data.get("folder_only", False)
     devices = data["devices"]
     ours = {d["token_hash"] for d in devices.values()} | set(data.get("revoked", []))
-    existing = None
-    if path.exists():
-        try:
-            existing = json.loads(path.read_text())
-        except ValueError:
-            existing = None
-        if not isinstance(existing, list) or not all(isinstance(g, dict) for g in existing):
-            parser.error(f"{path} is not a grants list. Repair it or move it aside to regenerate it.")
     present = {g.get("token_hash") for g in existing or [] if g.get("share") == data["share"]}
     grants = [g for g in existing or []
               if not (g.get("share") == data["share"] and g.get("token_hash") in ours)]
@@ -126,9 +131,12 @@ def main():
             parser.error("Choose a different name or revoke the previous token")
         token = secrets.token_hex(32)
         devices[args.device] = dict(share=data["share"], token_hash=digest(token), write=not args.viewer)
+    # Refuse a malformed grants file before recovery.json changes, so a failed
+    # run never records a device that got no grant and no pairing code.
+    existing = read_grants(grants, parser)
     if args.action != "export" or migrated:
         save(recovery, data)
-    update_grants(grants, data, {args.device} if token else set(), parser)
+    update_grants(grants, data, {args.device} if token else set(), existing)
     if token:
         pair = dict(server=args.server, share=data["share"], key=data["key"], token=token)
         if shared:

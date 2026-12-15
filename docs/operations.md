@@ -138,7 +138,8 @@ compose="docker compose -f deploy/compose.yaml"
 $compose exec -T cairn cairn-server admin backup create \
   --db /data/log.sqlite --grants /run/cairn/grants.json --out /backups
 $compose exec -T cairn cairn-server admin backup prune --dir /backups --keep 14 --apply
-$compose cp cairn:/backups ./cairn-backups   # then move it to protected off-host storage
+mkdir -p cairn-backups
+$compose cp cairn:/backups/. ./cairn-backups   # then move it to protected off-host storage
 ```
 
 To run this on a schedule, put the same commands in a root-owned script on the host
