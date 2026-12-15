@@ -154,7 +154,9 @@ struct SavedPair: Codable, Equatable, Sendable {
     if path.hasPrefix(rootKey + "/") {
       var current = root
       for name in path.dropFirst(rootKey.count + 1).split(separator: "/").map(String.init) {
-        let entries = (try? FileManager.default.contentsOfDirectory(atPath: current.path)) ?? []
+        // An unreadable folder may still hold the vault, so it is not known to be gone.
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: current.path)
+        else { return nil }
         let matches = entries.filter { linkKey(path: $0) == name }
         if matches.isEmpty { break }
         guard matches.count == 1 else { return nil }

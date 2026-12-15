@@ -69,7 +69,11 @@ struct SyncFileAction: Codable, Sendable {
   /// recreated), once the baseline it was tied to is no longer installed (the
   /// sync that consumed it has advanced the baseline), or if it cannot be read.
   /// A missing record only ever means review, so pruning errs towards asking.
-  static func prune(in state: URL, baseline: UUID?, local: [String: Data]) {
+  /// A record written after `scanned`, when `local` was read, is newer than what
+  /// that scan can say about its file, so it is kept for the next sync.
+  static func prune(
+    in state: URL, baseline: UUID?, local: [String: Data], scanned: Date = .distantFuture
+  ) {
     let fm = FileManager.default
     guard let names = try? fm.contentsOfDirectory(atPath: state.path) else { return }
     let records = names.filter { $0.hasPrefix("action-") }
@@ -77,6 +81,8 @@ struct SyncFileAction: Codable, Sendable {
     let present = Set(local.keys.map(digest))
     for name in records {
       let url = state.appending(path: name)
+      let written = (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+      if let written, written >= scanned { continue }
       if let action = try? JSONDecoder().decode(Self.self, from: Data(contentsOf: url)),
         "action-" + action.from == name, !present.contains(action.from), let baseline,
         action.baseline == baseline || action.nextBaseline == baseline
@@ -523,6 +529,7 @@ actor VaultSync {
     let lock = try acquire()
     defer { Darwin.close(lock) }
     try await archive.transport.checkOwnership()
+    let scanned = Date()
     let inventory = try folder.inventory()
     let local = inventory.files
     // The lock keeps the baseline fixed for the rest of the preview.
@@ -530,7 +537,7 @@ actor VaultSync {
       FileManager.default.fileExists(atPath: baseline.path)
       ? try JSONDecoder().decode(UUID.self, from: Data(contentsOf: baseline)) : nil
     // Before the network, so a note restored while offline loses its consent.
-    SyncFileAction.prune(in: state, baseline: applied, local: local)
+    SyncFileAction.prune(in: state, baseline: applied, local: local, scanned: scanned)
     try await refresh()
     let access = await archive.transport.access
     UserDefaults.standard.set(access?.rawValue ?? "legacy", forKey: roleKey)
@@ -606,7 +613,10 @@ actor VaultSync {
       }
       plan = try SyncPlan.make(
         base: base, remote: remote, local: local, parent: latest,
-        deleteMissing: deleteMissing && access != .viewer, history: history, trashed: actions.0, moved: actions.1)
+        // A file renamed to a name that cannot sync looks deleted at its old path.
+        // Never publish that as a deletion; ask for review instead.
+        deleteMissing: deleteMissing && access != .viewer && inventory.skipped.isEmpty,
+        history: history, trashed: actions.0, moved: actions.1)
       let names = Dictionary(uniqueKeysWithValues: plan.result.map { ($0.fileID, $0.path) })
       for old in base {
         if let next = names[old.fileID], old.path != next { moves[old.path] = next }

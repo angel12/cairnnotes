@@ -160,6 +160,8 @@ final class SyncReliabilityTests: XCTestCase {
       let note = try XCTUnwrap(plan.result.first { $0.path == "Note.md" })
       XCTAssertNil(note.document)
       XCTAssertTrue(String(decoding: note.bytes, as: UTF8.self).contains("four"))
+      // Published even when the bytes agree, so the mismatch does not recur.
+      XCTAssertTrue(plan.uploads)
     }
     // A consistent state is still adopted.
     remote.document = SyncDocument(lineage: version, state: liveSeed(body: "one\ntwo\nthree\nfour\n").bytes)
@@ -200,6 +202,10 @@ final class SyncReliabilityTests: XCTestCase {
     let record = state.appending(path: "action-" + SyncFileAction.digest("Note.md"))
     // Trashed, then restored or recreated: seen again at the old path.
     try SyncFileAction.record(in: state, from: "Note.md", to: nil)
+    // A scan taken before the note was trashed still lists it and proves nothing.
+    SyncFileAction.prune(
+      in: state, baseline: baseline, local: ["Note.md": Data()], scanned: .distantPast)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: record.path))
     SyncFileAction.prune(in: state, baseline: baseline, local: ["Note.md": Data()])
     XCTAssertFalse(FileManager.default.fileExists(atPath: record.path))
     let later = try SyncFileAction.read(

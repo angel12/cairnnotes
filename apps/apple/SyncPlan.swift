@@ -161,6 +161,7 @@ struct SyncPlan: Codable, Sendable {
     }
     func recover(_ path: String, _ data: Data) { recovered.append((path, data)) }
 
+    var droppedHistory = false
     for old in base {
       let other = latest[old.fileID]
       var path = old.path
@@ -208,6 +209,7 @@ struct SyncPlan: Codable, Sendable {
           }
         } catch {
           inconsistent = true
+          droppedHistory = true
           warnings.append("Co-editing history does not match the file · merged as text · " + name)
         }
       }
@@ -266,9 +268,11 @@ struct SyncPlan: Codable, Sendable {
         changes.append((output[path] == nil ? "Move to local Trash · " : "Write locally · ") + path)
       }
     }
-    // Publish a new snapshot unless the server already matches its parent.
+    // Publish a new snapshot unless the server already matches its parent. Dropping
+    // a co-editing state must be published even when the bytes agree, or the same
+    // mismatch would send every later sync to review.
     let target: UUID
-    if let parent, server == output {
+    if let parent, server == output, !droppedHistory {
       target = parent
     } else {
       target = UUID()
