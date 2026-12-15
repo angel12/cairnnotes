@@ -669,6 +669,32 @@ final class VaultTests: XCTestCase {
     XCTAssertEqual(index.backlinks("B/Log.md"), ["B/Ref.md"])
   }
 
+  func testRenameRewritesNestedEscapedAndTableLinks() throws {
+    let disk = try fixture()
+    try disk.create("img.png", data: Data([1]))
+    try disk.create("Q&A.md")
+    try disk.create("Note.md")
+    try disk.create(
+      "Ref.md",
+      data: Data(
+        ("山 [![x](img.png)](img.png) [![y](Note.md)](Note.md) [faq](Q\\&A.md#Q\\&A)\n\n"
+          + "| a |\n|---|\n| [[Note\\|Alias]] |\n").utf8))
+    try disk.move(VaultIndex(disk).plan(from: "Note.md", to: "Topic.md"))
+    try disk.move(VaultIndex(disk).plan(from: "Q&A.md", to: "Q&A 2.md"))
+    XCTAssertEqual(
+      try VaultIndex(disk).text["Ref.md"],
+      "山 [![x](img.png)](img.png) [![y](Topic.md)](Topic.md) [faq](Q%26A%202.md#Q\\&A)\n\n"
+        + "| a |\n|---|\n| [[Topic\\|Alias]] |\n")
+    try disk.move(VaultIndex(disk).plan(from: "Ref.md", to: "Archive/Ref.md"))
+    let index = try VaultIndex(disk)
+    XCTAssertEqual(
+      index.text["Archive/Ref.md"],
+      "山 [![x](../img.png)](../img.png) [![y](../Topic.md)](../Topic.md) "
+        + "[faq](../Q%26A%202.md#Q\\&A)\n\n| a |\n|---|\n| [[Topic\\|Alias]] |\n")
+    XCTAssertEqual(index.backlinks("Q&A 2.md"), ["Archive/Ref.md"])
+    XCTAssertEqual(index.backlinks("Topic.md"), ["Archive/Ref.md"])
+  }
+
   func testBacklinkEditsAndAttachmentMoves() throws {
     let disk = try fixture()
     let pdf = Data([1, 2])
