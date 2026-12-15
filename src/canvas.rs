@@ -1,37 +1,46 @@
-//! JSON Canvas mutations replace individual fields only. Unknown values stay
-//! raw, including large integers and nested plugin metadata.
+//! JSON Canvas mutations rewrite only the bytes they change. Every other
+//! byte of the file, including key order, indentation, number formatting,
+//! unknown fields and elements Cairn cannot show, is kept as written, so an
+//! edit diffs against what Obsidian wrote as one line rather than the whole
+//! file.
 use crate::Failure;
 use serde::{
     Deserialize, Deserializer,
     de::{Error, MapAccess, Visitor},
 };
-use serde_json::value::{RawValue, to_raw_value};
-use std::collections::{BTreeMap, HashSet};
+use serde_json::value::RawValue;
+use std::collections::HashSet;
 use std::fmt;
+use std::ops::Range;
 
-#[derive(Default, serde::Serialize)]
-#[serde(transparent)]
-struct Fields(BTreeMap<String, Box<RawValue>>);
+/// The largest canvas read or written.
+const MAX_CANVAS_BYTES: usize = 16 * 1024 * 1024;
 
-impl<'de> Deserialize<'de> for Fields {
+/// An object's fields in file order, each value still raw text borrowed from
+/// the source. Duplicate keys are rejected, as before.
+struct Fields<'a>(Vec<(String, &'a RawValue)>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for Fields<'a> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Unique;
-        impl<'de> Visitor<'de> for Unique {
-            type Value = Fields;
+        struct Ordered<'a>(std::marker::PhantomData<&'a ()>);
+        impl<'de: 'a, 'a> Visitor<'de> for Ordered<'a> {
+            type Value = Fields<'a>;
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 f.write_str("a JSON object")
             }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Fields, M::Error> {
-                let mut fields = Fields::default();
-                while let Some((k, v)) = map.next_entry()? {
-                    if fields.0.insert(k, v).is_some() {
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Fields<'a>, M::Error> {
+                let mut fields = Vec::new();
+                let mut seen = HashSet::new();
+                while let Some((k, v)) = map.next_entry::<String, &'de RawValue>()? {
+                    if !seen.insert(k.clone()) {
                         return Err(M::Error::custom("duplicate canvas field"));
                     }
+                    fields.push((k, v));
                 }
-                Ok(fields)
+                Ok(Fields(fields))
             }
         }
-        d.deserialize_map(Unique)
+        d.deserialize_map(Ordered(std::marker::PhantomData))
     }
 }
 
@@ -40,25 +49,33 @@ fn invalid(message: impl ToString) -> Failure {
         reason: message.to_string(),
     }
 }
-impl Fields {
-    fn get<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<T, Failure> {
-        let raw = self
-            .0
-            .get(key)
-            .ok_or_else(|| invalid(format!("Missing {key}")))?;
-        serde_json::from_str(raw.get()).map_err(invalid)
+
+impl<'a> Fields<'a> {
+    fn raw(&self, key: &str) -> Option<&'a RawValue> {
+        self.0.iter().find(|(k, _)| k == key).map(|(_, v)| *v)
     }
-    fn optional<T: serde::de::DeserializeOwned + Default>(&self, key: &str) -> Result<T, Failure> {
-        if self.0.contains_key(key) {
-            self.get(key)
-        } else {
-            Ok(T::default())
+    /// A required field of type `T`, or `None` if missing or mistyped.
+    fn get<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> {
+        serde_json::from_str(self.raw(key)?.get()).ok()
+    }
+    /// An optional field: absent or `null` reads as the default.
+    fn optional<T: serde::de::DeserializeOwned + Default>(&self, key: &str) -> Option<T> {
+        match self.raw(key) {
+            None => Some(T::default()),
+            Some(raw) if raw.get() == "null" => Some(T::default()),
+            Some(raw) => serde_json::from_str(raw.get()).ok(),
         }
     }
-    fn set(&mut self, key: &str, value: impl serde::Serialize) -> Result<(), Failure> {
-        self.0
-            .insert(key.into(), to_raw_value(&value).map_err(invalid)?);
-        Ok(())
+    /// A presentational field: anything unreadable reads as the default.
+    fn lenient<T: serde::de::DeserializeOwned + Default>(&self, key: &str) -> T {
+        self.optional(key).unwrap_or_default()
+    }
+    /// A coordinate or size: a JSON number, rounded to a whole number.
+    fn whole(&self, key: &str) -> Option<i32> {
+        let number: f64 = self.get(key)?;
+        let rounded = number.round();
+        // In range, so the cast is exact.
+        (rounded.is_finite() && rounded.abs() <= f64::from(i32::MAX)).then_some(rounded as i32)
     }
 }
 
@@ -89,98 +106,179 @@ pub struct CanvasScene {
     pub wires: Vec<CanvasWire>,
 }
 
-fn caption(kind: &str) -> Result<&'static str, Failure> {
+fn caption(kind: &str) -> Option<&'static str> {
     match kind {
-        "text" => Ok("text"),
-        "group" => Ok("label"),
-        "link" => Ok("url"),
-        "file" => Ok("file"),
-        _ => Err(invalid("Unknown canvas node type")),
+        "text" => Some("text"),
+        "group" => Some("label"),
+        "link" => Some("url"),
+        "file" => Some("file"),
+        _ => None,
     }
 }
 
-struct Document {
-    root: Fields,
-    nodes: Vec<Fields>,
-    edges: Vec<Fields>,
+/// Byte range of a raw value borrowed from `source`.
+fn span(source: &str, raw: &RawValue) -> Range<usize> {
+    let start = raw.get().as_ptr() as usize - source.as_ptr() as usize;
+    start..start + raw.get().len()
 }
-impl Document {
-    fn parse(source: &str) -> Result<Self, Failure> {
-        if source.len() > 16 * 1024 * 1024 {
+
+/// A JSON object in the source: its byte range and its fields.
+struct Object<'a> {
+    span: Range<usize>,
+    fields: Fields<'a>,
+}
+
+/// A JSON array in the source: its byte range and its elements' ranges.
+struct List {
+    span: Range<usize>,
+    items: Vec<Range<usize>>,
+}
+
+/// One element of `nodes` or `edges`: its range, and its fields when it is
+/// an object at all.
+struct Element<'a> {
+    span: Range<usize>,
+    object: Option<Object<'a>>,
+}
+
+struct Document<'a> {
+    source: &'a str,
+    root: Object<'a>,
+    nodes: Option<List>,
+    edges: Option<List>,
+    node_items: Vec<Element<'a>>,
+    edge_items: Vec<Element<'a>>,
+}
+
+/// What Cairn shows, plus where each shown element lives in the file.
+struct Scene {
+    cards: Vec<(usize, CanvasCard)>,
+    wires: Vec<(usize, CanvasWire)>,
+    /// Every string `id` in the file, shown or not, so new elements never
+    /// collide with one Cairn cannot display.
+    ids: HashSet<String>,
+}
+
+impl<'a> Document<'a> {
+    fn parse(source: &'a str) -> Result<Self, Failure> {
+        if source.len() > MAX_CANVAS_BYTES {
             return Err(invalid("Canvas exceeds 16 MiB"));
         }
-        let root: Fields = if source.trim().is_empty() {
-            Fields::default()
+        let source = if source.trim().is_empty() {
+            "{}"
         } else {
-            serde_json::from_str(source).map_err(invalid)?
+            source
         };
+        let raw: &RawValue = serde_json::from_str(source).map_err(invalid)?;
+        let fields: Fields = serde_json::from_str(raw.get()).map_err(invalid)?;
+        let root = Object {
+            span: span(source, raw),
+            fields,
+        };
+        let list = |key: &str| -> Result<Option<(List, Vec<Element<'a>>)>, Failure> {
+            let Some(raw) = root.fields.raw(key) else {
+                return Ok(None);
+            };
+            let items: Vec<&RawValue> = serde_json::from_str(raw.get())
+                .map_err(|_| invalid(format!("Canvas {key} must be a list")))?;
+            let elements = items
+                .iter()
+                .map(|item| Element {
+                    span: span(source, item),
+                    object: serde_json::from_str(item.get()).ok().map(|fields| Object {
+                        span: span(source, item),
+                        fields,
+                    }),
+                })
+                .collect::<Vec<_>>();
+            let list = List {
+                span: span(source, raw),
+                items: elements.iter().map(|e| e.span.clone()).collect(),
+            };
+            Ok(Some((list, elements)))
+        };
+        let (nodes, node_items) = list("nodes")?.unzip();
+        let (edges, edge_items) = list("edges")?.unzip();
         Ok(Self {
-            nodes: root.optional("nodes")?,
-            edges: root.optional("edges")?,
+            source,
             root,
+            nodes,
+            edges,
+            node_items: node_items.unwrap_or_default(),
+            edge_items: edge_items.unwrap_or_default(),
         })
     }
-    fn scene(&self) -> Result<CanvasScene, Failure> {
-        if self.nodes.len() > 2000 || self.edges.len() > 5000 {
+
+    /// Cards and wires Cairn can show. An element it cannot (an unknown
+    /// type, a missing or mistyped required field, a duplicate ID, a
+    /// connection to a card not shown) is skipped here and left in the file
+    /// untouched.
+    fn scene(&self) -> Result<Scene, Failure> {
+        if self.node_items.len() > 2000 || self.edge_items.len() > 5000 {
             return Err(invalid("Canvas exceeds the display limit"));
         }
-        let mut ids = HashSet::new();
+        let ids = self
+            .node_items
+            .iter()
+            .chain(&self.edge_items)
+            .filter_map(|e| e.object.as_ref()?.fields.get::<String>("id"))
+            .collect();
+        let mut shown = HashSet::new();
         let mut cards = Vec::new();
-        for node in &self.nodes {
-            let kind: String = node.get("type")?;
-            let card = CanvasCard {
-                id: node.get("id")?,
-                caption: node.optional(caption(&kind)?)?,
-                kind,
-                color: node.optional("color")?,
-                x: node
-                    .get("x")
-                    .map_err(|_| invalid("Canvas x must be a whole number"))?,
-                y: node
-                    .get("y")
-                    .map_err(|_| invalid("Canvas y must be a whole number"))?,
-                width: node
-                    .get("width")
-                    .map_err(|_| invalid("Canvas width must be a whole number"))?,
-                height: node
-                    .get("height")
-                    .map_err(|_| invalid("Canvas height must be a whole number"))?,
-            };
-            if card.id.is_empty()
-                || !ids.insert(card.id.clone())
-                || !(1..=50000).contains(&card.width)
-                || !(1..=50000).contains(&card.height)
-                || card.x.unsigned_abs() > 10_000_000
-                || card.y.unsigned_abs() > 10_000_000
+        for (i, element) in self.node_items.iter().enumerate() {
+            if let Some(card) = element.object.as_ref().and_then(|o| card(&o.fields))
+                && shown.insert(card.id.clone())
             {
-                return Err(invalid("Duplicate ID or unsupported card dimensions"));
+                cards.push((i, card));
             }
-            cards.push(card);
         }
         let mut wires = Vec::new();
-        let mut edge_ids = HashSet::new();
-        for edge in &self.edges {
-            let wire = CanvasWire {
-                id: edge.get("id")?,
-                source: edge.get("fromNode")?,
-                target: edge.get("toNode")?,
-                label: edge.optional("label")?,
-                start_side: edge.optional("fromSide")?,
-                end_side: edge.optional("toSide")?,
-                arrow: edge.optional::<String>("toEnd")? != "none",
-            };
-            if wire.id.is_empty()
-                || ids.contains(&wire.id)
-                || !edge_ids.insert(wire.id.clone())
-                || !ids.contains(&wire.source)
-                || !ids.contains(&wire.target)
+        let mut wire_ids = HashSet::new();
+        for (i, element) in self.edge_items.iter().enumerate() {
+            if let Some(wire) = element.object.as_ref().and_then(|o| wire(&o.fields))
+                && !shown.contains(&wire.id)
+                && shown.contains(&wire.source)
+                && shown.contains(&wire.target)
+                && wire_ids.insert(wire.id.clone())
             {
-                return Err(invalid("Duplicate ID or missing connection endpoint"));
+                wires.push((i, wire));
             }
-            wires.push(wire);
         }
-        Ok(CanvasScene { cards, wires })
+        Ok(Scene { cards, wires, ids })
     }
+}
+
+fn card(node: &Fields) -> Option<CanvasCard> {
+    let kind: String = node.get("type")?;
+    let card = CanvasCard {
+        id: node.get("id")?,
+        caption: node.optional(caption(&kind)?)?,
+        kind,
+        color: node.lenient("color"),
+        x: node.whole("x")?,
+        y: node.whole("y")?,
+        width: node.whole("width")?,
+        height: node.whole("height")?,
+    };
+    (!card.id.is_empty()
+        && (1..=50000).contains(&card.width)
+        && (1..=50000).contains(&card.height)
+        && card.x.unsigned_abs() <= 10_000_000
+        && card.y.unsigned_abs() <= 10_000_000)
+        .then_some(card)
+}
+
+fn wire(edge: &Fields) -> Option<CanvasWire> {
+    let wire = CanvasWire {
+        id: edge.get("id")?,
+        source: edge.get("fromNode")?,
+        target: edge.get("toNode")?,
+        label: edge.lenient("label"),
+        start_side: edge.lenient("fromSide"),
+        end_side: edge.lenient("toSide"),
+        arrow: edge.lenient::<String>("toEnd") != "none",
+    };
+    (!wire.id.is_empty()).then_some(wire)
 }
 
 #[derive(uniffi::Enum)]
@@ -216,19 +314,159 @@ pub enum CanvasChange {
 
 #[uniffi::export]
 pub fn inspect_canvas(source: &str) -> Result<CanvasScene, Failure> {
-    Document::parse(source)?.scene()
+    let scene = Document::parse(source)?.scene()?;
+    Ok(CanvasScene {
+        cards: scene.cards.into_iter().map(|(_, c)| c).collect(),
+        wires: scene.wires.into_iter().map(|(_, w)| w).collect(),
+    })
+}
+
+fn json(value: impl serde::Serialize) -> Result<String, Failure> {
+    serde_json::to_string(&value).map_err(invalid)
+}
+
+/// Byte-range replacements, applied together.
+#[derive(Default)]
+struct Splices(Vec<(Range<usize>, String)>);
+
+impl Splices {
+    fn replace(&mut self, range: Range<usize>, text: String) {
+        self.0.push((range, text));
+    }
+
+    /// Set fields of `object`: existing values are replaced in place, and
+    /// new ones are appended after its last field in the file's own style.
+    fn set(&mut self, source: &str, object: &Object, values: &[(&str, String)]) {
+        let mut added = String::new();
+        let (separator, colon) = style(source, object);
+        let separator = separator.as_str();
+        for (key, value) in values {
+            if let Some(raw) = object.fields.raw(key) {
+                self.replace(span(source, raw), value.clone());
+            } else {
+                let lead = if object.fields.0.is_empty() && added.is_empty() {
+                    separator.trim_start_matches(',')
+                } else {
+                    separator
+                };
+                added.push_str(&format!("{lead}\"{key}\"{colon}{value}"));
+            }
+        }
+        if !added.is_empty() {
+            let at = object
+                .fields
+                .0
+                .last()
+                .map_or(object.span.start + 1, |(_, raw)| span(source, raw).end);
+            self.replace(at..at, added);
+        }
+    }
+
+    /// Append `item` to `list`, separated as its existing items are.
+    fn push(&mut self, source: &str, list: &List, item: String) {
+        let text = match list.items.as_slice() {
+            [] => item,
+            [only] => format!(",{}{item}", &source[list.span.start + 1..only.start]),
+            [.., before, last] => format!("{}{item}", &source[before.end..last.start]),
+        };
+        let at = list.items.last().map_or(list.span.start + 1, |l| l.end);
+        self.replace(at..at, text);
+    }
+
+    /// Remove the items at `doomed` (ascending) from `list` together with
+    /// one separator each, leaving the rest of the list as written.
+    fn remove(&mut self, list: &List, doomed: &[usize]) {
+        let items = &list.items;
+        let Some(first_kept) = (0..items.len()).find(|i| !doomed.contains(i)) else {
+            if let Some(last) = items.last() {
+                self.replace(list.span.start + 1..last.end, String::new());
+            }
+            return;
+        };
+        if first_kept > 0 {
+            self.replace(items[0].start..items[first_kept].start, String::new());
+        }
+        for &i in doomed.iter().filter(|&&i| i > first_kept) {
+            self.replace(items[i - 1].end..items[i].end, String::new());
+        }
+    }
+
+    fn apply(mut self, source: &str) -> String {
+        self.0.sort_by_key(|(range, _)| (range.start, range.end));
+        let mut output = String::with_capacity(source.len());
+        let mut cursor = 0;
+        for (range, text) in self.0 {
+            output.push_str(&source[cursor..range.start]);
+            output.push_str(&text);
+            cursor = range.end;
+        }
+        output.push_str(&source[cursor..]);
+        output
+    }
+}
+
+/// How `object` separates its fields: the text before a key (such as `,` or
+/// `,\n\t\t`) and between a key and its value (such as `:` or `: `), taken
+/// from its last field. Compact JSON for an empty object.
+fn style<'s>(source: &'s str, object: &Object) -> (String, &'s str) {
+    let values: Vec<_> = object
+        .fields
+        .0
+        .iter()
+        .map(|(_, raw)| span(source, raw))
+        .collect();
+    let Some(last) = values.last() else {
+        return (",".into(), ":");
+    };
+    let before = values
+        .len()
+        .checked_sub(2)
+        .map_or(object.span.start + 1, |i| values[i].end);
+    // `between` is `<separator>"<key>"<colon>`; the key may hold escapes.
+    // Before a lone field the separator is only indentation.
+    let between = &source[before..last.start];
+    let open = between.find('"').unwrap_or(0);
+    let mut escaped = false;
+    let close = between[open + 1..]
+        .char_indices()
+        .find_map(|(i, c)| {
+            let end = !escaped && c == '"';
+            escaped = !escaped && c == '\\';
+            end.then_some(open + 1 + i)
+        })
+        .unwrap_or(open);
+    let separator = &between[..open];
+    let separator = if values.len() > 1 {
+        separator.to_owned()
+    } else {
+        format!(",{separator}")
+    };
+    (separator, &between[close + 1..])
 }
 
 #[uniffi::export]
 pub fn edit_canvas(source: &str, change: CanvasChange) -> Result<String, Failure> {
-    let mut doc = Document::parse(source)?;
+    let doc = Document::parse(source)?;
     let scene = doc.scene()?;
-    let index = |id: &str| {
+    let card = |id: &str| {
         scene
             .cards
             .iter()
-            .position(|n| n.id == id)
+            .find(|(_, card)| card.id == id)
             .ok_or_else(|| invalid("Card unavailable"))
+    };
+    let node = |i: usize| {
+        doc.node_items[i]
+            .object
+            .as_ref()
+            .ok_or_else(|| invalid("Card unavailable"))
+    };
+    let fresh = |id: &str| {
+        if id.is_empty() || scene.ids.contains(id) {
+            Err(invalid("Duplicate ID or unsupported card dimensions"))
+        } else {
+            Ok(())
+        }
     };
     let validate_target = |kind: &str, content: &str| {
         if matches!(kind, "file" | "link") && content.trim().is_empty() {
@@ -236,7 +474,8 @@ pub fn edit_canvas(source: &str, change: CanvasChange) -> Result<String, Failure
         }
         Ok(())
     };
-    match change {
+    let mut splices = Splices::default();
+    let target = match change {
         CanvasChange::Insert {
             id,
             kind,
@@ -245,15 +484,16 @@ pub fn edit_canvas(source: &str, change: CanvasChange) -> Result<String, Failure
             y,
         } => {
             validate_target(&kind, &content)?;
-            let mut n = Fields::default();
-            n.set("id", id)?;
-            n.set("type", &kind)?;
-            n.set(caption(&kind)?, content)?;
-            n.set("x", x)?;
-            n.set("y", y)?;
-            n.set("width", 250)?;
-            n.set("height", 160)?;
-            doc.nodes.push(n);
+            fresh(&id)?;
+            let field = caption(&kind).ok_or_else(|| invalid("Unknown canvas node type"))?;
+            let item = format!(
+                "{{\"id\":{},\"type\":{},\"{field}\":{},\"x\":{x},\"y\":{y},\"width\":250,\"height\":160}}",
+                json(&id)?,
+                json(&kind)?,
+                json(&content)?,
+            );
+            append(&mut splices, &doc, "nodes", doc.nodes.as_ref(), item);
+            Some(id)
         }
         CanvasChange::Update {
             id,
@@ -261,65 +501,115 @@ pub fn edit_canvas(source: &str, change: CanvasChange) -> Result<String, Failure
             width,
             height,
         } => {
-            let i = index(&id)?;
-            let card = &scene.cards[i];
+            let (i, card) = card(&id)?;
             validate_target(&card.kind, &content)?;
             if card.caption == content && card.width == width && card.height == height {
                 return Ok(source.into());
             }
-            let n = &mut doc.nodes[i];
-            n.set(caption(&scene.cards[i].kind)?, content)?;
-            n.set("width", width)?;
-            n.set("height", height)?;
+            let field = caption(&card.kind).ok_or_else(|| invalid("Card unavailable"))?;
+            let mut values = Vec::new();
+            if card.caption != content {
+                values.push((field, json(&content)?));
+            }
+            if card.width != width {
+                values.push(("width", width.to_string()));
+            }
+            if card.height != height {
+                values.push(("height", height.to_string()));
+            }
+            splices.set(doc.source, node(*i)?, &values);
+            Some(id)
         }
         CanvasChange::Move { id, x, y } => {
-            let i = index(&id)?;
-            if scene.cards[i].x == x && scene.cards[i].y == y {
+            let (i, card) = card(&id)?;
+            if card.x == x && card.y == y {
                 return Ok(source.into());
             }
-            let n = &mut doc.nodes[i];
-            n.set("x", x)?;
-            n.set("y", y)?;
+            let mut values = Vec::new();
+            if card.x != x {
+                values.push(("x", x.to_string()));
+            }
+            if card.y != y {
+                values.push(("y", y.to_string()));
+            }
+            splices.set(doc.source, node(*i)?, &values);
+            Some(id)
         }
         CanvasChange::Connect {
             id,
-            source,
-            target,
+            source: from,
+            target: to,
             label,
         } => {
-            let mut e = Fields::default();
-            e.set("id", id)?;
-            e.set("fromNode", source)?;
-            e.set("toNode", target)?;
-            if !label.is_empty() {
-                e.set("label", label)?;
-            }
-            doc.edges.push(e);
+            fresh(&id)?;
+            card(&from)
+                .and(card(&to))
+                .map_err(|_| invalid("Duplicate ID or missing connection endpoint"))?;
+            let label = if label.is_empty() {
+                String::new()
+            } else {
+                format!(",\"label\":{}", json(&label)?)
+            };
+            let item = format!(
+                "{{\"id\":{},\"fromNode\":{},\"toNode\":{}{label}}}",
+                json(&id)?,
+                json(&from)?,
+                json(&to)?,
+            );
+            append(&mut splices, &doc, "edges", doc.edges.as_ref(), item);
+            Some(id)
         }
         CanvasChange::Remove { id } => {
-            if let Ok(i) = index(&id) {
-                doc.nodes.remove(i);
-            } else if !scene.wires.iter().any(|w| w.id == id) {
+            if let Ok((i, _)) = card(&id) {
+                if let Some(nodes) = &doc.nodes {
+                    splices.remove(nodes, &[*i]);
+                }
+            } else if !scene.wires.iter().any(|(_, w)| w.id == id) {
                 return Err(invalid("Connection unavailable"));
             }
-            let mut wires = scene.wires.iter();
-            doc.edges.retain(|_| {
-                wires
-                    .next()
-                    .is_some_and(|w| w.id != id && w.source != id && w.target != id)
-            });
+            // The wire itself, or every connection to the removed card,
+            // whether or not Cairn shows it.
+            let doomed: Vec<usize> = doc
+                .edge_items
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    e.object.as_ref().is_some_and(|o| {
+                        ["id", "fromNode", "toNode"]
+                            .iter()
+                            .any(|key| o.fields.get::<String>(key).as_deref() == Some(&id))
+                    })
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if let (Some(edges), false) = (&doc.edges, doomed.is_empty()) {
+                splices.remove(edges, &doomed);
+            }
+            None
         }
-    }
-    doc.scene()?;
-    doc.root.set("nodes", doc.nodes)?;
-    doc.root.set("edges", doc.edges)?;
-    let output = serde_json::to_string_pretty(&doc.root).map_err(invalid)? + "\n";
-    if output.len() > 16 * 1024 * 1024 {
+    };
+    let output = splices.apply(doc.source);
+    if output.len() > MAX_CANVAS_BYTES {
         return Err(invalid("Canvas exceeds 16 MiB"));
+    }
+    // The edited element must still be one Cairn can show.
+    let after = Document::parse(&output)?.scene()?;
+    if let Some(id) = target
+        && !after.cards.iter().any(|(_, c)| c.id == id)
+        && !after.wires.iter().any(|(_, w)| w.id == id)
+    {
+        return Err(invalid("Duplicate ID or unsupported card dimensions"));
     }
     Ok(output)
 }
 
+/// Append `item` to the root list `key`, adding the list if it is missing.
+fn append(splices: &mut Splices, doc: &Document, key: &str, list: Option<&List>, item: String) {
+    match list {
+        Some(list) => splices.push(doc.source, list, item),
+        None => splices.set(doc.source, &doc.root, &[(key, format!("[{item}]"))]),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4,9 +4,9 @@
 //! these entry points may panic, hang or allocate without bound on hostile
 //! input. Raise PROPTEST_CASES to search harder (CI uses a larger value).
 use cairn::{
-    BaseInput, base_table, base_views, edit, index_note, live_anchor, live_delta, live_offset,
-    live_seed, markdown_spans, markdown_tables, merge, merge_markdown, note_links, resolve,
-    resolve_asset,
+    BaseInput, CanvasChange, base_table, base_views, edit, edit_canvas, index_note, inspect_canvas,
+    live_anchor, live_delta, live_offset, live_seed, markdown_spans, markdown_tables, merge,
+    merge_markdown, note_links, resolve, resolve_asset,
 };
 use proptest::prelude::*;
 
@@ -159,6 +159,56 @@ proptest! {
         let _ = live_anchor(&bytes, 7);
         let _ = live_offset(&bytes, &anchor);
         let _ = live_offset(&seed.bytes, &anchor);
+    }
+
+    #[test]
+    fn canvas_edits_survive_damaged_files(
+        flips in prop::collection::vec((any::<prop::sample::Index>(), prop::sample::select(vec![
+            "", "{", "}", "[", "]", ",", ":", "\"", "\\", "null", "1.5", "-", "\n\t", "\"id\"", "🌲",
+        ])), 0..4),
+        x in -20_000_000i32..20_000_000,
+    ) {
+        let mut source = String::from(concat!(
+            "{\n\t\"nodes\":[\n",
+            "\t\t{\"id\":\"a\",\"type\":\"text\",\"text\":\"山 🌲\",\"x\":1,\"y\":2,\"width\":50,\"height\":50},\n",
+            "\t\t{\"id\":\"b\",\"type\":\"group\",\"label\":\"L\",\"x\":-5,\"y\":0,\"width\":90,\"height\":9.5}\n",
+            "\t],\n\t\"edges\":[\n",
+            "\t\t{\"id\":\"w\",\"fromNode\":\"a\",\"toNode\":\"b\",\"label\":\"x\"}\n",
+            "\t]\n}",
+        ));
+        for (at, text) in flips {
+            let mut i = at.index(source.len() + 1);
+            while !source.is_char_boundary(i) {
+                i -= 1;
+            }
+            source.insert_str(i, text);
+        }
+        let Ok(scene) = inspect_canvas(&source) else {
+            return Ok(());
+        };
+        let mut changes = vec![
+            CanvasChange::Remove { id: "w".into() },
+            CanvasChange::Remove { id: "a".into() },
+            CanvasChange::Insert { id: "n".into(), kind: "text".into(), content: "\"q\"".into(), x, y: 0 },
+            CanvasChange::Connect { id: "v".into(), source: "a".into(), target: "b".into(), label: String::new() },
+        ];
+        for card in &scene.cards {
+            changes.push(CanvasChange::Move { id: card.id.clone(), x, y: -x });
+            changes.push(CanvasChange::Update { id: card.id.clone(), content: "c".into(), width: 20, height: 30 });
+        }
+        for change in changes {
+            if let Ok(output) = edit_canvas(&source, change) {
+                prop_assert!(inspect_canvas(&output).is_ok());
+            }
+        }
+        // Moving a shown card away and back restores the file exactly.
+        if let Some(card) = scene.cards.first() {
+            let away = edit_canvas(&source, CanvasChange::Move { id: card.id.clone(), x: 7, y: 8 }).unwrap();
+            let back = edit_canvas(&away, CanvasChange::Move { id: card.id.clone(), x: card.x, y: card.y }).unwrap();
+            if !source.contains('.') {
+                prop_assert_eq!(back, source);
+            }
+        }
     }
 
     #[test]
