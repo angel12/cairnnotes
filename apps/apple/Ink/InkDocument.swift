@@ -20,12 +20,55 @@ struct InkDocument: Codable, Equatable {
   var format = "cairn-ink-experiment-1"
   var pages: [Page]
 
+  enum Paper: String, Codable, CaseIterable {
+    case blank, narrowRuled, ruled, wideRuled, smallGraph, graph, largeGraph
+
+    var spacing: CGFloat {
+      switch self {
+      case .blank: 0
+      case .narrowRuled: 20
+      case .ruled: 28
+      case .wideRuled: 36
+      case .smallGraph: 12
+      case .graph: 20
+      case .largeGraph: 32
+      }
+    }
+
+    var isGraph: Bool { self == .smallGraph || self == .graph || self == .largeGraph }
+  }
+
   struct Page: Codable, Equatable {
     var id: String
     var width, height: Double
     var strokes: [Stroke]
     var boxes: [Box]
     var pins: [Pin]
+    var paperTemplate: Paper?
+    var infiniteCanvas: Bool?
+    var canvasLeft, canvasTop: Double?
+
+    var bounds: CGRect {
+      CGRect(x: canvasLeft ?? 0, y: canvasTop ?? 0, width: width, height: height)
+    }
+
+    static let standard = CGSize(width: 768, height: 1024)
+    static let limit = 16384.0
+    var isInfinite: Bool { infiniteCanvas == true }
+    var editorBounds: CGRect {
+      guard isInfinite else { return bounds }
+      return CGRect(x: -Self.limit, y: -Self.limit, width: 2 * Self.limit, height: 2 * Self.limit)
+    }
+    var editorSize: CGSize { editorBounds.size }
+
+    func clamped(_ point: CGPoint, size: CGSize = .zero) -> CGPoint {
+      CGPoint(
+        x: min(editorBounds.maxX - size.width, max(editorBounds.minX, point.x)),
+        y: min(editorBounds.maxY - size.height, max(editorBounds.minY, point.y)))
+    }
+    var fitSize: CGSize {
+      isInfinite ? Self.standard : CGSize(width: width, height: min(height, Self.standard.height))
+    }
   }
 
   struct Box: Codable, Equatable {
@@ -89,7 +132,10 @@ struct InkDocument: Codable, Equatable {
     var size = previous == nil ? 128 : 0
     for (i, page) in pages.enumerated() {
       let old = previous.flatMap { $0.pages.indices.contains(i) ? $0.pages[i] : nil }
-      if old?.id != page.id || old?.height != page.height || old?.width != page.width {
+      if old?.id != page.id || old?.height != page.height || old?.width != page.width
+        || old?.canvasLeft != page.canvasLeft || old?.canvasTop != page.canvasTop
+        || old?.paperTemplate != page.paperTemplate || old?.infiniteCanvas != page.infiniteCanvas
+      {
         size += 512
       }
       for (j, pin) in page.pins.enumerated() {
@@ -146,12 +192,17 @@ struct InkDocument: Codable, Equatable {
     for (i, page) in pages.enumerated() {
       let prior = previous.flatMap { $0.pages.indices.contains(i) ? $0.pages[i] : nil }
       try register(page.id)
-      guard (1...16384).contains(page.width), (1...16384).contains(page.height),
+      let minimum = page.isInfinite ? -Page.limit : 0
+      guard (minimum...0).contains(page.canvasLeft ?? 0),
+        (minimum...0).contains(page.canvasTop ?? 0),
+        page.width >= 1, page.height >= 1,
+        (1...Page.limit).contains(page.bounds.maxX), (1...Page.limit).contains(page.bounds.maxY),
         page.strokes.count <= 10000, page.boxes.count <= 1024, page.pins.count <= 4096
       else { throw InkError.invalid }
       for pin in page.pins {
         try register(pin.id)
-        guard (0...page.width).contains(pin.x), (0...page.height).contains(pin.y)
+        guard (page.bounds.minX...page.bounds.maxX).contains(pin.x),
+          (page.bounds.minY...page.bounds.maxY).contains(pin.y)
         else { throw InkError.invalid }
       }
       for box in page.boxes {
@@ -159,8 +210,8 @@ struct InkDocument: Codable, Equatable {
           throw InkError.limit("Each text box can hold up to 65,536 UTF-8 bytes.")
         }
         try register(box.id)
-        guard box.x >= 0, box.y >= 0, box.width > 0, box.height > 0,
-          box.x + box.width <= page.width, box.y + box.height <= page.height,
+        guard box.x >= page.bounds.minX, box.y >= page.bounds.minY, box.width > 0, box.height > 0,
+          box.x + box.width <= page.bounds.maxX, box.y + box.height <= page.bounds.maxY,
           (1...512).contains(box.fontSize)
         else { throw InkError.invalid }
       }
