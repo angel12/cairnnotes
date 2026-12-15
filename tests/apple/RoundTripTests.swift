@@ -53,16 +53,29 @@ final class RoundTripTests: XCTestCase {
   // The sample relay exchange exists only in debug builds of the app.
   #if DEBUG
   @MainActor func testCollaborativeNote() async throws {
+    try await checkCoediting(managed: true)
+  }
+
+  @MainActor func testPrivateVaultCoediting() async throws {
+    try await checkCoediting(managed: false)
+  }
+
+  @MainActor private func checkCoediting(managed: Bool) async throws {
     let fields = (ProcessInfo.processInfo.environment["CAIRN_TEST_PAIR"] ?? "")
       .components(separatedBy: ":")
     guard fields.count >= 8 else { throw XCTSkip("Use scripts/roundtrip.sh") }
     // The disposable Mac group is common to both test hosts. Real invitation
     // redemption and distinct device credentials are exercised by vault_restore.py.
-    let config: [String: Any] = [
-      "share": fields[fields.count - 2], "token": fields[fields.count - 1],
+    var config: [String: Any] = [
+      "share": managed ? fields[fields.count - 2] : fields[1],
+      "token": managed ? fields[fields.count - 1] : fields[2],
       "key": Data(SHA256.hash(data: Data(fields[3].utf8))).base64EncodedString(),
-      "owner": true, "folderOnly": true, "server": "http://127.0.0.1:" + fields[0],
+      "server": "http://127.0.0.1:" + fields[0],
     ]
+    if managed {
+      config["owner"] = true
+      config["folderOnly"] = true
+    }
     let pair = try SyncPair(
       code: JSONSerialization.data(withJSONObject: config).base64EncodedString())
     let state = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
@@ -84,8 +97,17 @@ final class RoundTripTests: XCTestCase {
       let caret = 5
       let expected = 2
     #endif
-    let client = try await LiveSync(
-      pair: pair, report: pair.membership(), version: file.fileID,
+    let report = managed ? try await pair.membership() : nil
+    var access: PrivateSync.Access?
+    if !managed {
+      let transport = try PrivateSync(root: state, server: pair.server, share: pair.share,
+        token: pair.token, key: SymmetricKey(data: pair.key))
+      _ = try await transport.pullOne()
+      access = await transport.access
+      XCTAssertEqual(access, .editor)
+    }
+    let client = try LiveSync(
+      pair: pair, report: report, privateAccess: access, version: file.fileID,
       file: file, state: state, name: name)
     let editor = EditorSession()
     var text = initial

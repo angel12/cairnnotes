@@ -223,30 +223,39 @@ struct NoteView: View {
         let generation = SavedPair.generation
         guard
           let entry = try SavedPair.read(root).first(where: {
-            $0.live == true && $0.coedit == true && $0.pair.folderOnly == true
-              && !$0.folder.isEmpty && path.hasPrefix($0.folder + "/")
+            $0.live == true && $0.coedit == true
+              && ($0.folder.isEmpty || path.hasPrefix($0.folder + "/"))
           })
         else { return }
         try entry.checkFolder(root)
-        let report = try await entry.pair.membership()
+        let report = entry.pair.folderOnly == true ? try await entry.pair.membership() : nil
         let engine = try VaultSync(
           root: root, scope: entry.folder, pair: entry.pair,
-          keys: entry.pair.keys(report), expectedIdentity: entry.folderIdentity)
+          keys: try report.map(entry.pair.keys) ?? [], expectedIdentity: entry.folderIdentity)
         guard
           let (version, file, state) = try await engine.liveBase(
-            path: String(path.dropFirst(entry.folder.count + 1)))
+            path: entry.folder.isEmpty ? path : String(path.dropFirst(entry.folder.count + 1)))
         else {
           if active() { liveStatus = "Waiting for sync" }
           try await Task.sleep(for: .seconds(5))
           continue
         }
+        let access = await engine.liveAccess
+        guard active() else { return }
+        if report == nil && access == nil {
+          liveStatus = "Coediting paused"
+          library.syncNeedsAttention = true
+          library.syncMessage = "Update the sync server to coedit this vault."
+          return
+        }
         let label = collaborationName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let roleLabel = (report?.role == "viewer" || access == .viewer) ? "Viewer " : "Editor "
         let name =
           label.isEmpty
           ? (entry.pair.owner == true
-            ? "Owner" : "Editor " + String((entry.pair.memberID ?? "").prefix(4))) : label
+            ? "Owner" : roleLabel + (entry.pair.memberID ?? liveSessionID.uuidString).prefix(4)) : label
         let live = try LiveSync(
-          pair: entry.pair, report: report, version: version,
+          pair: entry.pair, report: report, privateAccess: access, version: version,
           file: file, state: state, name: name, sessionID: liveSessionID)
         guard active() else { return }
         library.liveSession = live
@@ -255,8 +264,17 @@ struct NoteView: View {
           guard active(), SavedPair.generation == generation else { break }
           if !library.locked && !library.noteSheetOpen && !editor.liveComposing {
             try entry.checkFolder(root)
-            let (next, selection) = try live.reconcile(
-              bodyText, selection: editor.liveSelection, disk: original)
+            let next: String
+            let selection: NSRange
+            do {
+              (next, selection) = try live.reconcile(bodyText, selection: editor.liveSelection, disk: original)
+            } catch NoteError.changed where live.viewer {
+              editor.showPeers([])
+              liveStatus = "Coediting paused"
+              library.syncNeedsAttention = true
+              library.syncMessage = "Reconcile this viewer’s local edits in Private sync to resume coediting."
+              return
+            }
             if !next.utf8.elementsEqual(bodyText.utf8) {
               guard editor.applyLiveText(next, selection: selection) else { throw SyncFault.busy }
               update(next)
@@ -267,7 +285,8 @@ struct NoteView: View {
               live.viewer ? "Viewing live" : peers.isEmpty ? "Live" : "Live · \(peers.count + 1)"
             do { try await live.publish(caret: editor.liveCaret, length: editor.liveSelection.length) } catch SyncFault.http(412) {
               // Another editor won the append, or membership rotated.
-              guard try await entry.pair.membership().epoch == report.epoch else { break }
+              if let report, try await entry.pair.membership().epoch != report.epoch { break }
+              try await live.pull()
               continue
             }
           }
@@ -277,6 +296,11 @@ struct NoteView: View {
           liveStatus = ""
           editor.showPeers([])
         }
+      } catch SyncFault.busy {
+        guard active() else { return }
+        editor.showPeers([])
+        liveStatus = "Waiting for sync"
+        try? await Task.sleep(for: .seconds(1))
       } catch {
         guard active() else { return }
         editor.showPeers([])

@@ -55,6 +55,18 @@ final class SyncTests: XCTestCase {
       XCTAssertTrue(clean.canApply)
       XCTAssertFalse(clean.plan.uploads)
       try await two.apply(clean.plan)
+      let base = try await two.liveBase(path: "Trail.md")
+      let (version, file, state) = try XCTUnwrap(base)
+      let viewer = try await LiveSync(pair: pair, privateAccess: two.liveAccess,
+        version: version, file: file, state: state, name: "Reader")
+      let readOnly = await viewer.viewer
+      XCTAssertTrue(readOnly)
+      try await viewer.pull()
+      try await viewer.publish(caret: 0)
+      do {
+        _ = try await viewer.reconcile("Local viewer edit", selection: NSRange())
+        XCTFail("A viewer reconciled a local edit into the shared document")
+      } catch NoteError.changed {}
       XCTAssertEqual(try Data(contentsOf: b.appending(path: "Trail.md")), original)
       XCTAssertEqual(try Data(contentsOf: b.appending(path: "Photo.png")), blob)
       XCTAssertEqual(try Data(contentsOf: b.appending(path: "Diagram.cairnink")), ink)
@@ -101,9 +113,28 @@ final class SyncTests: XCTestCase {
     XCTAssertEqual(try Data(contentsOf: b.appending(path: "Photo.png")), blob)
     XCTAssertFalse(fm.fileExists(atPath: b.appending(path: "outside.png").path))
     XCTAssertEqual(try Data(contentsOf: b.appending(path: large)), maximum)
+    let coeditor = try VaultSync(root: a, scope: "Share", pair: pair, storage: root.appending(path: "sa"))
+    let reopenedBase = try await coeditor.liveBase(path: "Trail.md")
+    let (installed, openedFile, cache) = try XCTUnwrap(reopenedBase)
+    let role = await coeditor.liveAccess
+    XCTAssertEqual(role, .editor)
+    let session = try await LiveSync(pair: pair, privateAccess: role, version: installed,
+      file: openedFile, state: cache, name: "Writer")
+    _ = try await session.reconcile(String(decoding: original, as: UTF8.self), selection: NSRange())
     try fm.removeItem(at: scope.appending(path: large))
-    try await one.apply(one.preview(deleteMissing: true).plan)
+    let sharedPlan = try await one.preview(deleteMissing: true, coedit: true).plan
+    let unopened = try XCTUnwrap(sharedPlan.result.first { $0.path == "Summary.md" })
+    XCTAssertNil(unopened.document)
+    try await one.apply(sharedPlan)
     try await two.apply(two.preview().plan)
+    let current = try await two.liveBase(path: "Trail.md")
+    let (version, file, _) = try XCTUnwrap(current)
+    XCTAssertNotEqual(version, first)
+    XCTAssertEqual(file.document?.lineage, first)
+    let previous = try XCTUnwrap(plan.plan.result.first { $0.path == "Trail.md" })
+    let liveKey = LiveHistory.privateKey(pair)
+    XCTAssertEqual(LiveHistory.room(share: pair.share, key: liveKey, file: previous, version: first),
+      LiveHistory.room(share: pair.share, key: liveKey, file: file, version: version))
     try await exerciseDrawingSync(one: one, two: two, a: scope, b: b, original: ink)
     try Data("🌲 lake 🐟 at sunrise\r\n![[../outside.png]]".utf8).write(to: note)
     try Data("🌲 lake at dawn\r\n![[../outside.png]]".utf8).write(to: other)

@@ -49,6 +49,7 @@ wait "$mobile" || failed=1
 [[ "$failed" == 0 ]]
 for log in "$work/mac.log" "$work/mobile.log"; do
   grep "testCollaborativeNote.*passed" "$log"
+  grep "testPrivateVaultCoediting.*passed" "$log"
   grep "testLinkedNote.*passed" "$log"
   grep "testPrivateExchange.*passed" "$log"
   grep "testVaultSync.*passed" "$log"

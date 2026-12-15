@@ -33,6 +33,7 @@ targets:
     platform: macOS
     deploymentTarget: "14.0"
     settings:
+      INFOPLIST_KEY_NSLocalNetworkUsageDescription: Connect to your Cairn sync server on the local network.
       ENABLE_APP_SANDBOX: YES
       CODE_SIGN_ENTITLEMENTS: apps/apple/CairnMac.entitlements
       ENABLE_USER_SELECTED_FILES: readwrite
@@ -48,6 +49,7 @@ targets:
       properties:
         UIBackgroundModes: [fetch]
         BGTaskSchedulerPermittedIdentifiers: [com.cairnnotes.phasezero.refresh]
+        NSLocalNetworkUsageDescription: Connect to your Cairn sync server on the local network.
         NSCameraUsageDescription: Scan a Cairn pairing code to connect this device.
     settings:
       TARGETED_DEVICE_FAMILY: "1,2"

@@ -332,7 +332,7 @@ actor VaultSync {
   private let state: URL
   private let key: SymmetricKey
   private var archive: SyncArchive
-  private let liveKey: SymmetricKey?
+  private let liveKey: SymmetricKey
   private let share: String
   // Each window owns a separate engine. Serialize the whole read/modify/write
   // operation across windows, including network suspension points.
@@ -375,7 +375,7 @@ actor VaultSync {
     let directory = try SyncFileAction.directory(root: root, scope: scope, pair: pair, storage: storage)
     key = SymmetricKey(data: keys.first ?? pair.key)
     share = pair.share
-    liveKey = keys.last.map { SymmetricKey(data: $0) }
+    liveKey = keys.last.map { SymmetricKey(data: $0) } ?? LiveHistory.privateKey(pair)
     let transport = try PrivateSync(
       root: directory, server: pair.server, share: pair.share,
       token: pair.token, key: key, keys: keys)
@@ -402,10 +402,13 @@ actor VaultSync {
     try await archive.transport.checkOwnership()
     try await refresh()
     guard installed == archive.history.last?.id,
-      let file = try await archive.files(installed).first(where: { $0.path == path })
+      let file = try await archive.files(installed, matching: path).first
     else { return nil }
     return (installed, file, state)
   }
+
+  // Populated by the authenticated pull in liveBase, including on an empty response.
+  var liveAccess: PrivateSync.Access? { get async { await archive.transport.access } }
 
   private func loadPlan() throws -> SyncPlan? {
     guard FileManager.default.fileExists(atPath: journal.path) else { return nil }
@@ -503,7 +506,7 @@ actor VaultSync {
         }
       }
       var history: LiveHistory?
-      if coedit, !deferred, let applied, let liveKey, access == .editor {
+      if coedit, !deferred, let applied, access == .editor {
         history = LiveHistory(share: share, key: liveKey, state: state, version: applied)
       }
       var actions: (Set<String>, [String: String]) = ([], [:])
