@@ -18,7 +18,7 @@ The app stores multiple non-overlapping folder connections per vault. A whole-va
 
 ### Moving from the `com.cairnnotes.phasezero` builds
 
-Builds before this change used the bundle identifier `com.cairnnotes.phasezero`. The apps now use `com.cairnnotes.app`, and macOS and iOS treat that as a different app. The new app starts without the old app's settings, recent vaults, saved workspaces, sync connections or signed-in account. Notes and attachments in your vault folders are not affected.
+Builds before this change used the bundle identifier `com.cairnnotes.phasezero`. The apps now use `com.spencermcguire.cairnnotes`, and macOS and iOS treat that as a different app. The new app starts without the old app's settings, recent vaults, saved workspaces, sync connections or signed-in account. Notes and attachments in your vault folders are not affected.
 
 Before installing the new build:
 
