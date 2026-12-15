@@ -220,7 +220,7 @@ final class DraftSafetyTests: XCTestCase {
     library.index = try VaultIndex(disk)
     let path = "Sketch.cairnink"
     try disk.createInk(path)
-    library.perform(newDrawing: path) { disk in
+    library.perform(editNewDrawing: true) { disk in
       try disk.createInk(path)
       return path
     }
@@ -229,7 +229,7 @@ final class DraftSafetyTests: XCTestCase {
     XCTAssertNil(library.newDrawing)
     library.error = nil
     let fresh = "Fresh.cairnink"
-    library.perform(newDrawing: fresh) { disk in
+    library.perform(editNewDrawing: true) { disk in
       try disk.createInk(fresh)
       return fresh
     }
