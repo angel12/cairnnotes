@@ -934,3 +934,37 @@ async fn sockets_are_capped_per_credential_and_share_and_shed_commands() {
     drop(socket);
     let (_socket, _) = connect("reader").await.expect("capacity returns");
 }
+
+#[tokio::test]
+async fn quotas_refuse_writes_with_507_over_http() {
+    let fixture = Fixture::new(&standard());
+    let db = database();
+    operations::apply_quotas(
+        &db,
+        &operations::QuotaConfig::parse(br#"{"default":100}"#).unwrap(),
+    )
+    .unwrap();
+    let app = router(Arc::new(Server::new(fixture.grants(), db)));
+    assert_eq!(append_op(&app, OP, &[1; 60], None).await.status, Status::OK);
+    assert_eq!(
+        append_op(&app, OTHER_OP, &[2; 60], None).await.status,
+        Status::INSUFFICIENT_STORAGE
+    );
+    // Live rooms draw on the same budget.
+    let live = |data: &str| {
+        Request::put(format!("/v1/shares/{SHARE}/live/{}", "cd".repeat(32)))
+            .header(AUTHORIZATION, "Bearer writer")
+            .body(Body::from(
+                json!({"expected": 0, "id": OP, "data": data}).to_string(),
+            ))
+            .unwrap()
+    };
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD.encode([3; 60]);
+    assert_eq!(
+        send(&app, live(&encoded)).await.status,
+        Status::INSUFFICIENT_STORAGE
+    );
+    let encoded = base64::engine::general_purpose::STANDARD.encode([3; 30]);
+    assert_eq!(send(&app, live(&encoded)).await.status, Status::OK);
+}

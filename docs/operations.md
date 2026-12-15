@@ -51,6 +51,9 @@ Suggested alerts: `cairn_up == 0` or `/healthz` failing; `rate(cairn_http_reques
 ## Storage quotas
 
 Quotas bound the bytes a share stores in `ops` envelopes plus `live_ops_v1` payloads.
+Metadata is not counted: member key bundles (`members_v1.wrapped`, up to 64 KiB per member),
+access tracking (`access_v1`), live room records (`live_rooms_v1`) and paired private
+devices (at most 128 per issuing grant).
 They are enforced by SQLite `BEFORE INSERT` triggers, so the sync protocol, live rooms and
 every other writer are bound alike. Usage is kept in `share_usage_v1` by triggers (and
 recounted once when the table is first created); retention, compaction and purges free
@@ -63,6 +66,10 @@ Configure with a JSON file named by `CAIRN_QUOTAS`, applied atomically at startu
 ```
 
 * `default` (optional) applies to every share without its own entry; omit for unlimited.
+  There is **no default quota**: without `CAIRN_QUOTAS` (or with no `default`) every share
+  is unlimited, and any editor — including an invited folder editor — can grow the database
+  by up to 1 MiB per request until the disk fills. Set a `default` on any server whose
+  editors you do not fully trust.
 * The file **replaces** all stored quotas. Without `CAIRN_QUOTAS` the stored quotas are
   kept, so restarts and restores do not silently lift them.
 * Lowering a quota below current use keeps existing data; only further growth is refused
