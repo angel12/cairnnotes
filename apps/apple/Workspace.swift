@@ -24,15 +24,28 @@ enum VaultAction: String, Identifiable {
   #if os(macOS)
     private static let windows = NSHashTable<Library>.weakObjects()
     init() { Self.windows.add(self) }
-    static func agentReviewBlocked(_ root: URL) -> Bool {
+    static func agentReviewBlocked(_ root: URL, target: String) -> Bool {
       let path = root.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+      let destination = linkKey(path: root.appending(path: target).resolvingSymlinksInPath().standardizedFileURL.path)
       return windows.allObjects.contains { window in
-        guard window.locked || window.dirty,
-          let other = window.root?.resolvingSymlinksInPath().standardizedFileURL.pathComponents
-        else {
-          return false
+        guard let base = window.root else { return false }
+        let other = base.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        if window.locked || window.dirty {
+          return path.starts(with: other) || other.starts(with: path)
         }
-        return path.starts(with: other) || other.starts(with: path)
+        return window.index.drafts.contains { draft in
+          linkKey(path: base.appending(path: draft.path).resolvingSymlinksInPath().standardizedFileURL.path) == destination
+        }
+      }
+    }
+
+    func reloadAgentChange(_ root: URL, path: String) {
+      let changed = root.appending(path: path).resolvingSymlinksInPath().standardizedFileURL.pathComponents
+      for window in Self.windows.allObjects {
+        guard let base = window.root,
+          changed.starts(with: base.resolvingSymlinksInPath().standardizedFileURL.pathComponents)
+        else { continue }
+        window.open(base, select: window === self ? path : window.selection, liveSync: window !== self)
       }
     }
   #endif

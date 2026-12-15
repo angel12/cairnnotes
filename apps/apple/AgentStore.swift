@@ -101,10 +101,16 @@
       return grant
     }
 
-    func grants() throws -> [AgentGrant] {
+    func grants(warnings: inout [String]) throws -> [AgentGrant] {
       guard fm.fileExists(atPath: base.path) else { return [] }
       return try fm.contentsOfDirectory(atPath: base.path)
-        .filter { UUID(uuidString: $0) != nil }.map(load).sorted { $0.name < $1.name }
+        .filter { UUID(uuidString: $0) != nil }.compactMap { id in
+          do { return try load(id) }
+          catch {
+            warnings.append("Unreadable grant \(id) · \(error.localizedDescription)")
+            return nil
+          }
+        }.sorted { $0.name < $1.name }
     }
 
     private func entry(_ grant: AgentGrant, _ file: URL) throws -> AgentEntry {
@@ -121,9 +127,15 @@
         date: request.updated ?? attrs[.modificationDate] as? Date ?? .distantPast)
     }
 
-    func history(_ grant: AgentGrant) throws -> [AgentEntry] {
+    func history(_ grant: AgentGrant, warnings: inout [String]) throws -> [AgentEntry] {
       try fm.contentsOfDirectory(at: directory(grant), includingPropertiesForKeys: nil)
-        .filter { $0.pathExtension == "request" }.map { try entry(grant, $0) }
+        .filter { $0.pathExtension == "request" }.compactMap { file in
+          do { return try entry(grant, file) }
+          catch {
+            warnings.append("Unreadable request \(file.lastPathComponent) · \(error.localizedDescription)")
+            return nil
+          }
+        }
         .sorted { $0.date > $1.date }
     }
 

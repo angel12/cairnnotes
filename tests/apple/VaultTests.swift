@@ -18,10 +18,16 @@ final class VaultTests: XCTestCase {
       editor.root = disk.root.appending(path: "North")
       editor.dirty = true
       XCTAssertFalse(editor.locked)
-      XCTAssertTrue(Library.agentReviewBlocked(disk.root))
-      XCTAssertFalse(Library.agentReviewBlocked(disk.root.appending(path: "South")))
+      XCTAssertTrue(Library.agentReviewBlocked(disk.root, target: "North/Camp.md"))
+      XCTAssertFalse(Library.agentReviewBlocked(disk.root.appending(path: "South"), target: "Camp.md"))
       editor.dirty = false
-      XCTAssertFalse(Library.agentReviewBlocked(disk.root))
+      XCTAssertFalse(Library.agentReviewBlocked(disk.root, target: "North/Camp.md"))
+      editor.index.drafts = [Draft(path: "Camp.md", base: "base", body: "draft")]
+      XCTAssertTrue(Library.agentReviewBlocked(disk.root, target: "North/Camp.md"))
+      XCTAssertFalse(Library.agentReviewBlocked(disk.root, target: "South/Camp.md"))
+      editor.root = disk.root
+      editor.index.drafts = [Draft(path: "North/Camp.md", base: "base", body: "draft")]
+      XCTAssertTrue(Library.agentReviewBlocked(disk.root.appending(path: "North"), target: "Camp.md"))
     }
   #endif
 

@@ -182,27 +182,33 @@
       error = nil
       entries = []
       do {
-        grants = try store.grants()
+        var warnings: [String] = []
+        grants = try store.grants(warnings: &warnings)
         if selected == nil { selected = grants.first?.id }
         if let grant = grants.first(where: { $0.id == selected }) {
-          entries = try store.history(grant)
+          entries = try store.history(grant, warnings: &warnings)
         }
+        if !warnings.isEmpty { error = warnings.prefix(3).joined(separator: "\n") }
       } catch { self.error = error.localizedDescription }
     }
 
     private func decide(_ entry: AgentEntry, _ decision: AgentStore.Decision) {
       do {
-        guard !Library.agentReviewBlocked(root) else {
-          throw VaultIssue("Finish edits and other vault operations in all windows first.")
+        let changesNote = decision == .approve || decision == .undo
+        if changesNote && Library.agentReviewBlocked(root, target: entry.path) {
+          throw VaultIssue("Resolve drafts and finish edits in other vault windows first.")
         }
         try store.decide(entry, decision)
-        if decision == .approve || decision == .undo {
+        if changesNote {
           library.action = nil
-          library.open(root, select: entry.path)
+          library.reloadAgentChange(root, path: entry.path)
         } else {
           refresh()
         }
-      } catch { self.error = error.localizedDescription }
+      } catch {
+        refresh()
+        self.error = error.localizedDescription
+      }
     }
   }
 #endif

@@ -39,8 +39,9 @@ import Foundation
       return try JSONSerialization.jsonObject(with: data) as! [String: Any]
     }
     func request(_ receipt: [String: Any]) throws -> AgentEntry {
-      let active = try store.grants().first!
-      return try store.history(active).first { $0.request.id == receipt["id"] as? String }!
+      var warnings: [String] = []
+      let active = try store.grants(warnings: &warnings).first!
+      return try store.history(active, warnings: &warnings).first { $0.request.id == receipt["id"] as? String }!
     }
     func check(_ condition: Bool) { precondition(condition) }
     let revision = try cli("read", "Crête.md")["revision"] as! String
@@ -83,6 +84,14 @@ import Foundation
     try store.decide(request(collision), .reject)
     try check(request(collision).request.phase == .rejected)
     let last = try cli("propose-create", "Denied.md", "denied")
+    let folder = store.directory(grant)
+    try fm.createDirectory(at: folder.deletingLastPathComponent().appending(path: UUID().uuidString),
+      withIntermediateDirectories: false)
+    try Data("invalid".utf8).write(to: folder.appending(path: "broken.request"))
+    var warnings: [String] = []
+    try check(store.grants(warnings: &warnings) == [grant])
+    try check(store.history(grant, warnings: &warnings).count == 4)
+    check(warnings.count == 2)
     try store.revoke(grant)
     denied { try store.decide(request(last), .approve) }
     try store.decide(request(create), .undo)
