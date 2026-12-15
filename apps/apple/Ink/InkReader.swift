@@ -468,8 +468,23 @@ extension InkDocument.Page {
     return (drawing, try Self.bitmap(drawing, rect: bounds, scale: previewScale))
   }
 
+  /// Every off-screen ink render (reader, Mac patches, PDF export, recognition)
+  /// goes through here. Pages are white paper, so pin a light appearance as the
+  /// editor canvas does; otherwise PencilKit adapts black ink to white in Dark Mode.
   static func bitmap(_ drawing: PKDrawing, rect: CGRect, scale: CGFloat) throws -> CGImage {
-    let raster = drawing.image(from: rect, scale: min(scale, 4096 / max(rect.width, rect.height)))
+    let scale = min(scale, 4096 / max(rect.width, rect.height))
+    #if os(macOS)
+      var rendered: NSImage?
+      if let light = NSAppearance(named: .aqua) {
+        light.performAsCurrentDrawingAppearance { rendered = drawing.image(from: rect, scale: scale) }
+      }
+    #else
+      var rendered: UIImage?
+      UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+        rendered = drawing.image(from: rect, scale: scale)
+      }
+    #endif
+    guard let raster = rendered else { throw InkError.invalid }
     #if os(macOS)
       let cg = raster.cgImage(forProposedRect: nil, context: nil, hints: nil)
     #else
