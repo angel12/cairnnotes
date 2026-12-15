@@ -98,8 +98,16 @@ final class RoundTripTests: XCTestCase {
       let expected = 2
     #endif
     let report = managed ? try await pair.membership() : nil
+    var access: PrivateSync.Access?
+    if !managed {
+      let transport = try PrivateSync(root: state, server: pair.server, share: pair.share,
+        token: pair.token, key: SymmetricKey(data: pair.key))
+      _ = try await transport.pullOne()
+      access = await transport.access
+      XCTAssertEqual(access, .editor)
+    }
     let client = try LiveSync(
-      pair: pair, report: report, privateAccess: managed ? nil : .editor, version: file.fileID,
+      pair: pair, report: report, privateAccess: access, version: file.fileID,
       file: file, state: state, name: name)
     let editor = EditorSession()
     var text = initial

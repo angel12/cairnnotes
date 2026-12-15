@@ -241,12 +241,18 @@ struct NoteView: View {
           continue
         }
         let access = await engine.liveAccess
-        if report == nil && access == nil { throw VaultIssue("Update the sync server to coedit this vault.") }
+        guard active() else { return }
+        if report == nil && access == nil {
+          liveStatus = "Coediting paused"
+          library.syncNeedsAttention = true
+          library.syncMessage = "Update the sync server to coedit this vault."
+          return
+        }
         let label = collaborationName.trimmingCharacters(in: .whitespacesAndNewlines)
         let name =
           label.isEmpty
           ? (entry.pair.owner == true
-            ? "Owner" : entry.pair.memberID.map { "Editor " + $0.prefix(4) } ?? "Editor") : label
+            ? "Owner" : "Editor " + (entry.pair.memberID ?? liveSessionID.uuidString).prefix(4)) : label
         let live = try LiveSync(
           pair: entry.pair, report: report, privateAccess: access, version: version,
           file: file, state: state, name: name, sessionID: liveSessionID)
