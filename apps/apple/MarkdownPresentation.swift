@@ -64,7 +64,8 @@ enum EditorMode: String {
       mode = newMode
       markers.removeAll(keepingCapacity: true)
       let paragraph = NSMutableParagraphStyle()
-      paragraph.lineSpacing = newMode == .formatted ? 4 : 2
+      paragraph.lineSpacing = newMode == .formatted ? 5 : 3
+      paragraph.paragraphSpacing = newMode == .formatted ? 2 : 0
       storage.setAttributes(
         [
           .font: newMode == .formatted ? body : mono, .foregroundColor: foreground,
@@ -152,10 +153,18 @@ enum EditorMode: String {
     switch style {
     case .heading(let level):
       let scale: [CGFloat] = [1.9, 1.55, 1.32, 1.18, 1.08, 1]
+      let weight: EditorFont.Weight = level <= 2 ? .bold : .semibold
+      let heading = NSMutableParagraphStyle()
+      heading.lineSpacing = 2
+      heading.paragraphSpacingBefore = level <= 2 ? 14 : 8
+      heading.paragraphSpacing = 4
+      let size = body.pointSize * scale[Int(level) - 1]
       storage.addAttribute(
-        .font,
-        value: EditorFont.systemFont(ofSize: body.pointSize * scale[Int(level) - 1], weight: .bold),
-        range: range)
+        .font, value: EditorFont.systemFont(ofSize: size, weight: weight), range: range)
+      // Paragraph attributes must cover the whole line, including the hidden "#" marker.
+      storage.addAttribute(
+        .paragraphStyle, value: heading,
+        range: (storage.string as NSString).paragraphRange(for: range))
     case .strong, .emphasis:
       // Preserve outer heading sizes and combine nested bold and italic traits.
       storage.enumerateAttribute(.font, in: range) { value, subrange, _ in

@@ -4,6 +4,15 @@ import SwiftUI
   final class CairnTextView: NSTextView {
     var pasteImage: ((Data) -> Void)?
     var activate: ((Int) -> Bool)?
+    /// Keep lines at a comfortable reading length on wide windows.
+    static let readableWidth: CGFloat = 720
+    override func setFrameSize(_ newSize: NSSize) {
+      super.setFrameSize(newSize)
+      let side = max(28, (newSize.width - Self.readableWidth) / 2)
+      if abs(textContainerInset.width - side) > 0.5 {
+        textContainerInset = NSSize(width: side, height: 28)
+      }
+    }
     override func paste(_ sender: Any?) {
       if let pasteImage, let bytes = Self.clipboardImage() {
         pasteImage(bytes)
@@ -31,6 +40,14 @@ import SwiftUI
   final class CairnTextView: UITextView {
     var pasteImage: ((Data) -> Void)?
     var activate: ((Int) -> Bool)?
+    static let readableWidth: CGFloat = 700
+    override func layoutSubviews() {
+      super.layoutSubviews()
+      let side = max(16, (bounds.width - Self.readableWidth) / 2)
+      if abs(textContainerInset.left - side) > 0.5 {
+        textContainerInset = UIEdgeInsets(top: 20, left: side, bottom: 32, right: side)
+      }
+    }
     static func clipboardImage() -> Data? {
       UIPasteboard.general.data(forPasteboardType: "public.png")
         ?? UIPasteboard.general.image?.pngData()

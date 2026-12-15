@@ -19,6 +19,10 @@ struct NoteView: View {
   @Environment(\.scenePhase) private var scenePhase
   @StateObject private var drafts = DraftPipeline()
   @State private var syncPending = false
+  /// Last sample sync failed before staging anything; cleared by a retry or an edit.
+  @State private var syncFailed = false
+  @State private var wordCount = 0
+  @State private var wordGeneration = 0
   @State private var original: Data?
   @State private var bodyText = ""
   @State private var status = "Opening…"
@@ -40,6 +44,9 @@ struct NoteView: View {
     url.deletingLastPathComponent().deletingLastPathComponent().appending(path: "Welcome.yrs")
   }
 
+  private var title: String { (url.lastPathComponent as NSString).deletingPathExtension }
+  private var folder: String { (path as NSString).deletingLastPathComponent }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       SourceEditor(
@@ -47,91 +54,23 @@ struct NoteView: View {
         editable: !busy && !syncPending && !library.loading && original != nil,
         session: editor, mode: mode
       )
-      .padding(.horizontal, 12)
-      if mode == .formatted && !images.isEmpty {
-        ScrollView(.horizontal) {
-          HStack {
-            ForEach(images, id: \.self) { name in
-              Button {
-                previewImage = name
-              } label: {
-                LocalImage(disk: disk, path: name).frame(height: 76).clipShape(
-                  RoundedRectangle(cornerRadius: 6))
-              }
-              .buttonStyle(.plain)
-            }
-          }.padding(.horizontal)
-        }.frame(height: 84)
-      }
-      Divider()
-      Label(status, systemImage: "internaldrive").font(.caption).foregroundStyle(.secondary)
-        .padding()
+      if mode == .formatted && !images.isEmpty { attachments }
+      footer
     }
-    .navigationTitle(String(url.lastPathComponent.dropLast(3)))
+    .navigationTitle(title)
+    .navigationSubtitleOnMac(folder.isEmpty ? (library.root?.lastPathComponent ?? "") : folder)
     .navigationBarBackButtonHiddenOnMobile(dirty || busy)
     .toolbar {
-      ToolbarItem(placement: .primaryAction) {
-        Menu {
-          Picker("Editor mode", selection: $mode) {
-            Label("Source", systemImage: "chevron.left.forwardslash.chevron.right")
-              .tag(EditorMode.source)
-            Label("Formatted", systemImage: "textformat").tag(EditorMode.formatted)
-          }
-          .pickerStyle(.inline)
-          Divider()
-          Button("Save", systemImage: "square.and.arrow.down") { save() }
-            .keyboardShortcut("s")
-            .disabled(!dirty || busy)
-          if sample {
-            Button("Sync sample", systemImage: "arrow.triangle.2.circlepath") {
-              Task { await sync() }
-            }
-            .disabled(original == nil || busy || dirty)
-          }
-          Divider()
-          Button("New note", systemImage: "square.and.pencil") { library.action = .note }.disabled(
-            library.locked)
-          Button("Rename or move", systemImage: "folder") { library.action = .move }.disabled(
-            library.locked)
-          Button("Paste image", systemImage: "photo") {
-            if let bytes = CairnTextView.clipboardImage() {
-              paste(bytes)
-            } else {
-              status = "Copy an image first."
-            }
-          }.disabled(busy || syncPending || original == nil)
-          if bodyText.contains("|") {
-            Button("View tables", systemImage: "tablecells") {
-              tables = markdownTables(source: bodyText)
-              if tables.isEmpty {
-                status = "No Markdown tables found."
-              } else {
-                showingTables = true
-              }
-            }
-          }
-          Menu("Links", systemImage: "link") {
-            ForEach(links, id: \.start) { link in Button(link.target) { follow(link) } }
-          }.disabled(links.isEmpty)
-          let incoming = library.index.backlinks(path)
-          Menu("Backlinks (\(incoming.count))", systemImage: "arrow.uturn.backward") {
-            ForEach(incoming, id: \.self) { name in Button(name) { library.navigate(name) } }
-          }.disabled(incoming.isEmpty || library.locked)
-          Button("Move to Trash", systemImage: "trash", role: .destructive) { confirmTrash = true }
-            .disabled(library.locked)
-          if dirty {
-            Divider()
-            Button("Discard changes", systemImage: "trash", role: .destructive) {
-              read(discard: true)
-            }
-            .disabled(busy)
-          }
-        } label: {
-          Label("Note options", systemImage: "line.3.horizontal")
-        }
-        .menuIndicator(.hidden)
-      }
+      ToolbarItem(placement: .primaryAction) { linksMenu }
+      ToolbarItem(placement: .primaryAction) { noteMenu }
     }
+    #if os(iOS)
+      // Menu items only register shortcuts while open on iPad; keep ⌘S live.
+      .background {
+        Button("Save", action: save).keyboardShortcut("s").disabled(!dirty || busy)
+          .frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
+      }
+    #endif
     .sheet(isPresented: $showingTables) { TableViewer(tables: tables) }
     .onAppear {
       if original == nil { read() }
@@ -168,6 +107,176 @@ struct NoteView: View {
         }.frame(minWidth: 300, minHeight: 320)
       }
     }
+  }
+
+  private var linksMenu: some View {
+    let incoming = library.index.backlinks(path)
+    return Menu {
+      Section("Links in this note") {
+        if links.isEmpty { Text("None") }
+        ForEach(links, id: \.start) { link in
+          Button(link.target, systemImage: link.embed ? "photo" : "arrow.up.right") {
+            follow(link)
+          }
+        }
+      }
+      Section("Backlinks") {
+        if incoming.isEmpty { Text("None") }
+        ForEach(incoming, id: \.self) { name in
+          Button(name, systemImage: "arrow.uturn.backward") { library.navigate(name) }
+            .disabled(library.locked)
+        }
+      }
+    } label: {
+      Label("Links (\(links.count + incoming.count))", systemImage: "link")
+    }
+    .help("Links and backlinks")
+  }
+
+  /// Editing actions stay grouped under one menu on every platform.
+  private var noteMenu: some View {
+    Menu {
+      Picker("Editor mode", selection: $mode) {
+        Label("Formatted", systemImage: "text.alignleft").tag(EditorMode.formatted)
+        Label("Source", systemImage: "chevron.left.forwardslash.chevron.right")
+          .tag(EditorMode.source)
+      }
+      .pickerStyle(.inline)
+      Divider()
+      Button("Save", systemImage: "square.and.arrow.down") { save() }
+        #if os(macOS)
+          .keyboardShortcut("s")
+        #endif
+        .disabled(!dirty || busy)
+      if sample {
+        Button("Sync sample", systemImage: "arrow.triangle.2.circlepath") {
+          Task { await sync() }
+        }
+        .disabled(original == nil || busy || dirty)
+      }
+      Divider()
+      Button("New note", systemImage: "square.and.pencil") { library.action = .note }
+        .disabled(library.locked)
+      Button("Rename or move…", systemImage: "folder") { library.action = .move }
+        .disabled(library.locked)
+      Button("Paste image", systemImage: "photo") {
+        if let bytes = CairnTextView.clipboardImage() {
+          paste(bytes)
+        } else {
+          status = "Copy an image first."
+        }
+      }.disabled(busy || syncPending || original == nil)
+      if bodyText.contains("|") {
+        Button("View tables", systemImage: "tablecells") {
+          tables = markdownTables(source: bodyText)
+          if tables.isEmpty {
+            status = "No Markdown tables found."
+          } else {
+            showingTables = true
+          }
+        }
+      }
+      Divider()
+      if dirty {
+        Button("Discard changes", systemImage: "arrow.uturn.backward", role: .destructive) {
+          read(discard: true)
+        }
+        .disabled(busy)
+      }
+      Button("Move to Trash", systemImage: "trash", role: .destructive) { confirmTrash = true }
+        .disabled(library.locked)
+    } label: {
+      Label("Note options", systemImage: "line.3.horizontal")
+    }
+    .menuIndicator(.hidden)
+    .help("Note options")
+  }
+
+  private var attachments: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      Divider()
+      ScrollView(.horizontal, showsIndicators: false) {
+        HStack(spacing: 10) {
+          ForEach(images, id: \.self) { name in
+            Button {
+              previewImage = name
+            } label: {
+              VStack(spacing: 4) {
+                LocalImage(disk: disk, path: name)
+                  .frame(width: 72, height: 56)
+                  .background(Color.secondary.opacity(0.08))
+                  .clipShape(RoundedRectangle(cornerRadius: 6))
+                  .overlay(
+                    RoundedRectangle(cornerRadius: 6).strokeBorder(.secondary.opacity(0.25)))
+                Text((name as NSString).lastPathComponent)
+                  .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                  .frame(width: 72)
+              }
+            }
+            .buttonStyle(.plain)
+            .help("Preview " + name)
+          }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+      }
+    }
+  }
+
+  private var statusIcon: (String, Color) {
+    if busy || library.loading { return ("arrow.triangle.2.circlepath", .secondary) }
+    if dirty { return ("circle.fill", .orange) }
+    if syncPending || syncFailed || original == nil {
+      return ("exclamationmark.triangle.fill", .yellow)
+    }
+    return ("checkmark.circle.fill", .green)
+  }
+
+  /// Counts on a background task after a typing pause. A newer request
+  /// supersedes older ones, so stale counts are dropped.
+  func recount(after delay: Duration = .zero) {
+    wordGeneration += 1
+    let generation = wordGeneration
+    let text = bodyText
+    Task {
+      if delay > .zero { try? await Task.sleep(for: delay) }
+      guard generation == wordGeneration else { return }
+      let count = await Task.detached(priority: .utility) { Self.countWords(text) }.value
+      guard generation == wordGeneration else { return }
+      wordCount = count
+    }
+  }
+
+  nonisolated static func countWords(_ text: String) -> Int {
+    var count = 0
+    var inWord = false
+    for scalar in text.unicodeScalars {
+      let space = scalar.properties.isWhitespace
+      if !space && !inWord { count += 1 }
+      inWord = !space
+    }
+    return count
+  }
+
+  private var footer: some View {
+    VStack(spacing: 0) {
+      Divider()
+      HStack(spacing: 6) {
+        Image(systemName: statusIcon.0).foregroundStyle(statusIcon.1)
+          .imageScale(.small)
+        Text(status).lineLimit(1).truncationMode(.middle)
+        Spacer(minLength: 12)
+        Text("\(wordCount) words").monospacedDigit()
+        Text("·")
+        Text(mode == .formatted ? "Formatted" : "Source")
+      }
+      .font(.caption)
+      .foregroundStyle(.secondary)
+      .padding(.horizontal, 16)
+      .padding(.vertical, 6)
+    }
+    .background(.bar)
+    .accessibilityElement(children: .combine)
   }
 
   func activate(_ offset: Int) -> Bool {
@@ -227,6 +336,8 @@ struct NoteView: View {
   func update(_ value: String) {
     guard let original else { return }
     bodyText = value
+    syncFailed = false
+    recount(after: .milliseconds(400))
     dirty = !value.utf8.elementsEqual(original)
     if dirty {
       status = "Unsaved changes"
@@ -279,6 +390,8 @@ struct NoteView: View {
         dirty
         ? "Recovered draft · save or discard" : sample ? "Sample · saved locally" : "Local only"
       if syncPending { status = "Interrupted sync · retry Sync sample to finish" }
+      if discard { syncFailed = false }
+      recount()
     } catch { status = error.localizedDescription }
   }
 
@@ -331,22 +444,34 @@ struct NoteView: View {
         return merged
       }.value
       syncPending = false
+      syncFailed = false
       self.original = data
       bodyText = String(decoding: data, as: UTF8.self)
       library.saved(path: path, body: bodyText)
       links = library.index.links[path] ?? []
       try drafts.clear(disk: disk, path: path)
+      recount()
       status = "Sample synced"
     } catch {
       syncPending = store.pending
+      syncFailed = !syncPending
       status =
-        (syncPending ? "Sync pending · retry before editing · " : "") + error.localizedDescription
+        (syncPending ? "Sync pending · retry before editing · " : "Sync failed · ")
+        + error.localizedDescription
     }
   }
 
 }
 
 extension View {
+  @ViewBuilder func navigationSubtitleOnMac(_ subtitle: String) -> some View {
+    #if os(macOS)
+      navigationSubtitle(subtitle)
+    #else
+      self
+    #endif
+  }
+
   @ViewBuilder func navigationBarBackButtonHiddenOnMobile(_ hidden: Bool) -> some View {
     #if os(iOS)
       navigationBarBackButtonHidden(hidden)
