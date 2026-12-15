@@ -24,7 +24,7 @@ struct InkPDF: FileDocument {
       let bitmap = try await Task.detached(priority: .userInitiated) {
         try page.preview().image
       }.value
-      var bounds = page.bounds
+      var bounds = CGRect(origin: .zero, size: page.bounds.size)
       context.beginPDFPage(
         [
           kCGPDFContextMediaBox as String:
@@ -32,6 +32,16 @@ struct InkPDF: FileDocument {
         ] as CFDictionary)
       context.setFillColor(gray: 1, alpha: 1)
       context.fill(bounds)
+      if let paper = page.paperTemplate, paper != .blank {
+        context.saveGState()
+        context.translateBy(x: 0, y: page.height)
+        context.scaleBy(x: 1, y: -1)
+        context.setStrokeColor(InkDocument.Paper.guideColor)
+        context.setLineWidth(0.75)
+        context.addPath(paper.guides(in: page.bounds))
+        context.strokePath()
+        context.restoreGState()
+      }
       context.draw(bitmap, in: bounds)
       for box in page.boxes {
         let text =
@@ -42,7 +52,7 @@ struct InkPDF: FileDocument {
           .frame(width: box.width, height: box.height, alignment: .topLeading).clipped()
         ImageRenderer(content: label).render { _, draw in
           context.saveGState()
-          context.translateBy(x: box.x, y: page.height - box.y - box.height)
+          context.translateBy(x: box.x - page.bounds.minX, y: page.bounds.maxY - box.y - box.height)
           draw(context)
           context.restoreGState()
         }

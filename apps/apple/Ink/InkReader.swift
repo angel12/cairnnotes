@@ -35,7 +35,8 @@ extension InkDocument {
     }
     guard fields.count == 3, let index = pages.firstIndex(where: { $0.id == fields["page"] }),
       let x = fields["x"].flatMap(Double.init), let y = fields["y"].flatMap(Double.init),
-      (0...pages[index].width).contains(x), (0...pages[index].height).contains(y)
+      (pages[index].bounds.minX...pages[index].bounds.maxX).contains(x),
+      (pages[index].bounds.minY...pages[index].bounds.maxY).contains(y)
     else { return missing }
     return InkLocation(page: index, point: CGPoint(x: x, y: y))
   }
@@ -327,9 +328,9 @@ private struct InkPageView<Pages: View>: View {
       let fit = max(0.001, min((size.width - 32) / page.width, (size.height - 78) / page.height, 3))
       let initial = point == nil ? fit : max(1.5, fit)
       let scale = min(8, max(fit, (zoom ?? initial) * pinch))
-      let focus = center ?? point ?? CGPoint(x: page.width / 2, y: page.height / 2)
-      let x = min(page.width, max(0, focus.x - drag.width / scale))
-      let y = min(page.height, max(0, focus.y - drag.height / scale))
+      let focus = center ?? point ?? CGPoint(x: page.bounds.midX, y: page.bounds.midY)
+      let x = min(page.bounds.maxX, max(page.bounds.minX, focus.x - drag.width / scale))
+      let y = min(page.bounds.maxY, max(page.bounds.minY, focus.y - drag.height / scale))
       let visible = CGRect(
         x: x - size.width / (2 * scale), y: y - size.height / (2 * scale),
         width: size.width / scale, height: size.height / scale
@@ -344,8 +345,8 @@ private struct InkPageView<Pages: View>: View {
           } else if let image {
             sheet(image, scale: scale)
               .position(
-                x: size.width / 2 + (page.width / 2 - x) * scale,
-                y: middle + (page.height / 2 - y) * scale)
+                x: size.width / 2 + (page.bounds.midX - x) * scale,
+                y: middle + (page.bounds.midY - y) * scale)
           } else {
             ProgressView()
           }
@@ -374,8 +375,10 @@ private struct InkPageView<Pages: View>: View {
           DragGesture().updating($drag) { v, state, _ in state = v.translation }
             .onEnded { v in
               center = CGPoint(
-                x: min(page.width, max(0, focus.x - v.translation.width / scale)),
-                y: min(page.height, max(0, focus.y - v.translation.height / scale)))
+                x: min(
+                  page.bounds.maxX, max(page.bounds.minX, focus.x - v.translation.width / scale)),
+                y: min(
+                  page.bounds.maxY, max(page.bounds.minY, focus.y - v.translation.height / scale)))
             }
         )
         .simultaneousGesture(
@@ -393,7 +396,7 @@ private struct InkPageView<Pages: View>: View {
           .disabled(scale <= fit)
           Button("Fit") {
             zoom = fit
-            center = CGPoint(x: page.width / 2, y: page.height / 2)
+            center = CGPoint(x: page.bounds.midX, y: page.bounds.midY)
           }.labelStyle(.titleOnly)
           Button {
             zoom = min(8, scale * 1.4)
@@ -422,12 +425,22 @@ private struct InkPageView<Pages: View>: View {
 
   private func sheet(_ bitmap: CGImage, scale: CGFloat) -> some View {
     ZStack(alignment: .topLeading) {
-      Color.white.shadow(radius: 3, y: 1)
+      InkPaper(
+        template: page.paperTemplate, scale: scale,
+        origin: CGPoint(x: page.bounds.minX * scale, y: page.bounds.minY * scale)
+      ).shadow(radius: 3, y: 1)
       Image(decorative: bitmap, scale: 1).resizable()
       if let detail {
-        Image(decorative: detail.image, scale: 1).resizable().background(.white)
+        Image(decorative: detail.image, scale: 1).resizable()
+          .background(
+            InkPaper(
+              template: page.paperTemplate, scale: scale,
+              origin: CGPoint(x: detail.rect.minX * scale, y: detail.rect.minY * scale))
+          )
           .frame(width: detail.rect.width * scale, height: detail.rect.height * scale)
-          .offset(x: detail.rect.minX * scale, y: detail.rect.minY * scale)
+          .offset(
+            x: (detail.rect.minX - page.bounds.minX) * scale,
+            y: (detail.rect.minY - page.bounds.minY) * scale)
       }
       ForEach(page.boxes, id: \.id) { box in
         let line =
@@ -444,11 +457,14 @@ private struct InkPageView<Pages: View>: View {
           ).font(.system(size: box.fontSize * scale))
           .foregroundStyle(.black).textSelection(.enabled)
           .frame(width: box.width * scale, height: box.height * scale, alignment: .topLeading)
-          .clipped().offset(x: box.x * scale, y: box.y * scale)
+          .clipped().offset(
+            x: (box.x - page.bounds.minX) * scale, y: (box.y - page.bounds.minY) * scale)
       }
       if let point, highlight {
         Circle().fill(.yellow.opacity(0.35)).overlay(Circle().stroke(.orange, lineWidth: 3))
-          .frame(width: 38, height: 38).position(x: point.x * scale, y: point.y * scale)
+          .frame(width: 38, height: 38).position(
+            x: (point.x - page.bounds.minX) * scale, y: (point.y - page.bounds.minY) * scale
+          )
           .allowsHitTesting(false)
       }
     }.frame(width: page.width * scale, height: page.height * scale)
@@ -462,7 +478,6 @@ private struct InkViewport: Equatable {
 }
 
 extension InkDocument.Page {
-  var bounds: CGRect { CGRect(x: 0, y: 0, width: width, height: height) }
   var previewScale: CGFloat { min(3, 2048 / max(width, height)) }
 
   func preview() throws -> (drawing: PKDrawing, image: CGImage) {
