@@ -61,6 +61,7 @@ mac_reader=$(openssl rand -hex 32)
 mobile_reader=$(openssl rand -hex 32)
 printf '[{"share":"%s","token_hash":"%s","write":false},{"share":"%s","token_hash":"%s","write":false}]' \
   "$mobile_share" "$(token_hash "$mac_reader")" "$mac_share" "$(token_hash "$mobile_reader")" > "$work/readers.json"
+chmod 600 "$work/readers.json"
 CAIRN_PORT=0 target/debug/cairn-server "$work/backup.sqlite" "$work/readers.json" > "$work/restore-url" &
 private=$!
 trap 'kill "$relay" "$private" 2>/dev/null || true' EXIT
