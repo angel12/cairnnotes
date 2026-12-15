@@ -169,6 +169,7 @@ enum VaultAction: String, Identifiable {
           }
           let disk = VaultDisk(root: url)
           disk.sweepTemporaries()
+          disk.protectExistingState()
           var syncWarning: String?
           if isDemo {
             do {

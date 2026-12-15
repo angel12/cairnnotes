@@ -8,13 +8,23 @@ struct ShareMember: Codable, Identifiable, Sendable {
   let pending: Bool
   let expires: Int
 
-  /// The label as untrusted plain text. Other members choose labels, and the
-  /// server only rejects control characters, so bidirectional overrides could
-  /// make one label read like another (for example in the revoke dialog).
+  /// The label as untrusted plain text. Other members choose labels, and
+  /// servers before #49 accepted bidirectional overrides, which could make one
+  /// label read like another (for example in the revoke dialog).
   /// Always render this with `Text(verbatim:)`, never as Markdown.
   var displayLabel: String {
     let shown = String(label.unicodeScalars.filter { !Self.isBidiControl($0) }.map(Character.init))
-    return shown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Unnamed device" : shown
+    return Self.hasVisibleContent(shown) ? shown : "Unnamed device"
+  }
+
+  /// False for labels made only of whitespace and invisible format
+  /// characters (such as U+200D, U+2060, U+FEFF), which would render blank.
+  /// Joined emoji still count because they contain visible scalars.
+  static func hasVisibleContent(_ label: String) -> Bool {
+    label.unicodeScalars.contains {
+      !$0.properties.isWhitespace && $0.properties.generalCategory != .format
+        && $0.properties.generalCategory != .control
+    }
   }
 
   static func isBidiControl(_ scalar: Unicode.Scalar) -> Bool {

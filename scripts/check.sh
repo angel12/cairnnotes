@@ -4,7 +4,16 @@ cd "$(dirname "$0")/.."
 export PATH="$(dirname "$(rustup which cargo)"):$PATH"
 cargo fmt --all --check
 # Shipped Swift must not crash on an unexpected nil or failed cast (#46).
-if grep -nE '[A-Za-z0-9_)\]]!([^="]|$)|try!|as! ' apps/apple/*.swift; then
+unwrap='[]A-Za-z0-9_)]!([^="]|$)|try!|as! '
+# Guard the pattern itself: BSD grep treats `\]` in a bracket as a literal
+# backslash and once missed most unwraps.
+for sample in 'a.b!' 'f()!' 'x[0]!' 'p!.q' 'try! f()' 'x as! T'; do
+  /usr/bin/grep -qE "$unwrap" <<<"$sample" || { echo "unwrap lint misses: $sample" >&2; exit 1; }
+done
+for sample in 'a != b' '!flag' 'x as? T' 'print("hi!")'; do
+  if /usr/bin/grep -qE "$unwrap" <<<"$sample"; then echo "unwrap lint flags: $sample" >&2; exit 1; fi
+done
+if /usr/bin/grep -nE "$unwrap" apps/apple/*.swift; then
   echo "Replace force unwraps, try! and as! in apps/apple with guarded errors." >&2
   exit 1
 fi

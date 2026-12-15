@@ -35,6 +35,27 @@ import Foundation
     precondition([fresh, named, hidden].allSatisfy { fm.fileExists(atPath: $0.path) })
     for url in [fresh, named, hidden] { try fm.removeItem(at: url) }
     try fm.removeItem(at: root.appending(path: ".hidden"))
+    // A swapped-in directory is never removed recursively.
+    let swapped = root.appending(path: ".cairn-" + UUID().uuidString)
+    try fm.createDirectory(at: swapped, withIntermediateDirectories: false)
+    try Data("keep".utf8).write(to: swapped.appending(path: "inside"))
+    try fm.setAttributes([.modificationDate: old], ofItemAtPath: swapped.path)
+    precondition(disk.sweepTemporaries() == 0 && fm.fileExists(atPath: swapped.path))
+    try fm.removeItem(at: swapped)
+
+    // An unreadable move journal (as when the device is locked) is retried, not archived.
+    let journal = disk.state.appending(path: "move.json")
+    try fm.createDirectory(at: disk.state, withIntermediateDirectories: true)
+    try Data("{}".utf8).write(to: journal)
+    try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: journal.path)
+    var pending: [String] = []
+    disk.finishMove(warnings: &pending)
+    precondition(fm.fileExists(atPath: journal.path))
+    precondition(pending.count == 1 && pending[0].hasPrefix("Move pending"))
+    let archives = try fm.contentsOfDirectory(atPath: disk.state.path)
+    precondition(!archives.contains { $0.hasSuffix(".unresolved") })
+    try fm.removeItem(at: journal)
+    disk.protectExistingState()
 
     var warnings: [String] = []
     let drafts = disk.drafts(warnings: &warnings)

@@ -64,7 +64,7 @@ struct MembersView: View {
               label = ""
             }
           }.disabled(
-            !code.isEmpty || label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            !code.isEmpty || !ShareMember.hasVisibleContent(label)
               || label.utf8.count > 100
               || label.unicodeScalars.contains(where: ShareMember.isBidiControl))
         }
@@ -110,8 +110,10 @@ struct MembersView: View {
         } label: {
           Text(verbatim: "Revoke " + member.displayLabel)
         }
-      } message: { _ in
-        Text("Other members keep access. Existing copies cannot be taken back.")
+      } message: { member in
+        Text(
+          verbatim: "Device " + member.id.prefix(8)
+            + ". Other members keep access. Existing copies cannot be taken back.")
       }
   }
 }

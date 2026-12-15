@@ -122,7 +122,9 @@ struct VaultDisk: Sendable {
         UUID(uuidString: String(name.dropFirst(Self.temporaryPrefix.count))) != nil,
         let modified = values.contentModificationDate, now.timeIntervalSince(modified) > age
       else { continue }
-      if (try? fm.removeItem(at: url)) != nil { removed += 1 }
+      // unlink(2), not removeItem: if the entry was swapped for a directory
+      // since it was listed, this fails instead of deleting recursively.
+      if unlink(url.path) == 0 { removed += 1 }
     }
     return removed
   }
@@ -203,6 +205,20 @@ struct VaultDisk: Sendable {
     excluded.isExcludedFromBackup = true
     var directory = state
     try directory.setResourceValues(excluded)
+  }
+
+  /// Apply the same protection to state written before it existed, such as
+  /// drafts and archived moves from an earlier version. Best effort: macOS
+  /// and some volumes do not support per-file protection.
+  func protectExistingState() {
+    guard fm.fileExists(atPath: state.path) else { return }
+    try? prepareState()
+    guard let items = try? fm.contentsOfDirectory(at: state, includingPropertiesForKeys: nil)
+    else { return }
+    for item in items {
+      try? fm.setAttributes(
+        [.protectionKey: FileProtectionType.completeUnlessOpen], ofItemAtPath: item.path)
+    }
   }
 
   static func writePrivately(_ data: Data, to url: URL) throws {
@@ -296,9 +312,17 @@ struct VaultDisk: Sendable {
       }
     }
     guard fm.fileExists(atPath: journal.path) else { return }
+    // A journal that exists but cannot be read (for example, protected data
+    // while the device is locked) is retried later, never archived.
+    let recorded: Data
+    do { recorded = try Data(contentsOf: journal) } catch {
+      warnings.append(
+        "Move pending · will retry when the journal is readable · " + error.localizedDescription)
+      return
+    }
     var failures: [String] = []
     do {
-      let plan = try JSONDecoder().decode(MovePlan.self, from: Data(contentsOf: journal))
+      let plan = try JSONDecoder().decode(MovePlan.self, from: recorded)
       let sourceExists = fm.fileExists(atPath: try location(plan.from).path)
       let destExists = fm.fileExists(atPath: try location(plan.to).path)
       guard sourceExists != destExists else {
@@ -327,8 +351,7 @@ struct VaultDisk: Sendable {
     do {
       try fm.moveItem(at: journal, to: archived)
       warnings.append(detail + " · " + archived.path)
-      try? detail.write(
-        to: archived.appendingPathExtension("txt"), atomically: true, encoding: .utf8)
+      try? Self.writePrivately(Data(detail.utf8), to: archived.appendingPathExtension("txt"))
     } catch { warnings.append(detail + " · journal retained at " + journal.path) }
   }
 }
