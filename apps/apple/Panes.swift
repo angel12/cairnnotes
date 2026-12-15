@@ -75,7 +75,8 @@ private struct ReferenceText: View, Equatable {
     lhs.text.utf8.elementsEqual(rhs.text.utf8)
   }
   var body: some View {
-    SourceEditor(text: .constant(text), editable: false, session: editor, mode: .formatted)
+    SourceEditor(
+      text: .constant(text), loadRevision: nil, editable: false, session: editor, mode: .formatted)
   }
 }
 

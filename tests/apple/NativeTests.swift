@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 
 @testable import Cairn
@@ -9,6 +10,80 @@ import XCTest
 #endif
 
 final class NativeTests: XCTestCase {
+  @MainActor func testFirstWordSurvivesStaleRedraw() async throws {
+    let session = EditorSession()
+    var model = ""
+    var revision = 0
+    func note(_ snapshot: String, mode: EditorMode) -> SourceEditor {
+      SourceEditor(
+        text: Binding(get: { snapshot }, set: { model = $0 }), loadRevision: revision,
+        editable: true,
+        session: session, mode: mode)
+    }
+    #if os(macOS)
+      let host = NSHostingView(rootView: note("", mode: .formatted))
+      let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 500, height: 500), styleMask: .titled,
+        backing: .buffered, defer: false)
+      window.contentView = host
+      window.makeKeyAndOrderFront(nil)
+      defer { window.orderOut(nil) }
+    #else
+      let window = try XCTUnwrap(
+        UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first?.keyWindow)
+      let controller = UIHostingController(rootView: note("", mode: .formatted))
+      let host = try XCTUnwrap(controller.view)
+      host.frame = window.bounds
+      window.addSubview(host)
+      defer { host.removeFromSuperview() }
+    #endif
+    func refresh(_ snapshot: String, mode: EditorMode) async throws {
+      #if os(macOS)
+        host.rootView = note(snapshot, mode: mode)
+        host.layoutSubtreeIfNeeded()
+      #else
+        controller.rootView = note(snapshot, mode: mode)
+        host.layoutIfNeeded()
+      #endif
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    try await refresh("", mode: .formatted)
+    let editor = session.view
+    XCTAssertTrue(editor.isEditable)
+    #if os(macOS)
+      XCTAssertTrue(window.makeFirstResponder(editor))
+    #else
+      XCTAssertTrue(editor.becomeFirstResponder())
+    #endif
+    var expected = ""
+    for letter in "Test" {
+      expected.append(letter)
+      session.insert(String(letter))
+      XCTAssertEqual(model, expected)
+      if letter == "T" {
+        // A redraw queued before the first keystroke still has the empty snapshot.
+        try await refresh("", mode: .source)
+      }
+      try await refresh(model, mode: .formatted)
+      #if os(macOS)
+        XCTAssertEqual(editor.string, expected)
+        XCTAssertEqual(editor.selectedRange().location, expected.utf16.count)
+      #else
+        XCTAssertEqual(editor.text, expected)
+        XCTAssertEqual(editor.selectedRange.location, expected.utf16.count)
+      #endif
+    }
+
+    // Discarding edits must still reload the original empty file.
+    revision += 1
+    try await refresh("", mode: .formatted)
+    #if os(macOS)
+      XCTAssertEqual(editor.string, "")
+    #else
+      XCTAssertEqual(editor.text, "")
+    #endif
+  }
+
   func testVault() throws {
     let fixture = try XCTUnwrap(Bundle.main.resourceURL).appending(path: "Vault")
     let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
