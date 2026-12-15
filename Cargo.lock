@@ -435,6 +435,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "clap",
+ "futures-util",
  "getrandom 0.4.4",
  "http-body",
  "rusqlite",
@@ -443,6 +444,7 @@ dependencies = [
  "sha2 0.10.9",
  "subtle",
  "tokio",
+ "tokio-tungstenite",
  "tower",
 ]
 

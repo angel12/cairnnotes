@@ -849,3 +849,88 @@ async fn one_credential_cannot_take_every_slot() {
     drop(held);
     assert_eq!(send(&app, read("reader")).await.status, Status::NO_CONTENT);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sockets_are_capped_per_credential_and_share_and_shed_commands() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{self, Message, client::IntoClientRequest};
+    let fixture = Fixture::new(&standard());
+    let server = Arc::new(Server::new(fixture.grants(), database()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(axum::serve(listener, router(server.clone())).into_future());
+    let room = "ab".repeat(32);
+    let connect = |token: &str| {
+        let mut request = format!("ws://{address}/v1/shares/{SHARE}/live/{room}/socket")
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert(AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+        tokio_tungstenite::connect_async(request)
+    };
+    let refused = |result: Result<_, tungstenite::Error>| match result {
+        Err(tungstenite::Error::Http(response)) => response.status(),
+        Err(other) => panic!("unexpected error {other}"),
+        Ok(_) => panic!("socket opened"),
+    };
+
+    // One credential at its cap is refused while another still connects.
+    let events = &server.events;
+    let full: Vec<_> = (0..socket::SOCKETS_PER_CREDENTIAL)
+        .map(|_| {
+            events
+                .credentials
+                .try_acquire(&hash("reader"), socket::SOCKETS_PER_CREDENTIAL)
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(refused(connect("reader").await), Status::TOO_MANY_REQUESTS);
+    let (mut socket, _) = connect("writer")
+        .await
+        .expect("another credential connects");
+    drop(full);
+
+    // A pull reply carries the page as JSON data.
+    socket
+        .send(Message::text(r#"{"action":"pull","after":0}"#))
+        .await
+        .unwrap();
+    let reply: Value = match socket.next().await.unwrap().unwrap() {
+        Message::Text(text) => serde_json::from_str(&text).unwrap(),
+        other => panic!("unexpected frame {other:?}"),
+    };
+    assert_eq!(reply["status"], 200);
+    assert_eq!(reply["role"], "editor");
+    assert_eq!(reply["data"]["head"], 0);
+    assert!(reply["data"]["ops"].as_array().unwrap().is_empty());
+
+    // Socket commands are shed like HTTP requests when every slot is taken.
+    let slots: Vec<_> = (0..IN_FLIGHT)
+        .map(|_| server.slots.clone().try_acquire_owned().unwrap())
+        .collect();
+    socket
+        .send(Message::text(r#"{"action":"pull","after":0}"#))
+        .await
+        .unwrap();
+    let reply: Value = match socket.next().await.unwrap().unwrap() {
+        Message::Text(text) => serde_json::from_str(&text).unwrap(),
+        other => panic!("unexpected frame {other:?}"),
+    };
+    assert_eq!(reply, json!({"status": 503}));
+    drop(slots);
+
+    // A share at its cap refuses every further credential.
+    let full: Vec<_> = (0..socket::SOCKETS_PER_SHARE - 1)
+        .map(|_| {
+            events
+                .shares
+                .try_acquire(SHARE, socket::SOCKETS_PER_SHARE)
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(refused(connect("reader").await), Status::TOO_MANY_REQUESTS);
+    drop(full);
+    drop(socket);
+    let (_socket, _) = connect("reader").await.expect("capacity returns");
+}
