@@ -213,9 +213,11 @@ Without `--apply` it only reports, including why applying would be refused.
 Every removal leaves a verified backup taken immediately before it. To recover:
 
 1. Run `cairn-server admin backup verify <backup>.sqlite`.
-2. Stop the server. In Compose, run `docker compose -f deploy/compose.yaml stop cairn`.
-3. Move the current database aside. **Do not** delete it. Copy the backup to the database path with the service user's ownership and mode 0600. Restore `…grants.json` too if grants were changed.
+2. Stop the server. In Compose, run `docker compose -f deploy/compose.yaml stop cairn`. The server finishes open requests and exits on SIGTERM.
+3. Move the current database aside together with any `-journal`, `-wal` and `-shm` file beside it, for example `log.sqlite-journal`. **Do not** delete them, and do not leave them next to the restored file, where SQLite could apply a leftover journal to it. Copy the backup to the database path with the service user's ownership and mode 0600. Restore `…grants.json` too if grants were changed.
 4. Start the server and run `admin stats`.
+
+[Operations](operations.md#restore) gives the exact commands for Compose, where the database is `/data/log.sqlite` in the `data` volume.
 
 Restoring a backup rolls the whole server back. It brings back revoked grants, used invitations and earlier key generations. It also drops everything written after the backup was taken. Clients that synced later detect the rollback (409 on their cursor). See [private sync](private-sync.md#backup-and-recovery) and [shared folders](shared-folders.md) for client-side recovery. To recover only one pruned room or share, start a second server on a copy of the backup, bound to loopback, with a grants file for a recovery device. Read the data with a client, then publish it again to the production share. Never run two writable copies of the same share for longer than the recovery.
 

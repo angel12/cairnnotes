@@ -4,6 +4,9 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
     restart: unless-stopped
+    # A minimal init forwards SIGTERM from `docker compose stop` to the server, which
+    # finishes open requests and exits instead of being killed mid-transaction.
+    init: true
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]

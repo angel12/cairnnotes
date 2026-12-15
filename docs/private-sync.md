@@ -73,9 +73,17 @@ Base images are pinned by digest in `deploy/Dockerfile` and `deploy/compose.yaml
 
 ### Backup and recovery
 
-Stop the writer before copying the database. In Compose use `docker compose -f deploy/compose.yaml stop cairn`, then `docker compose -f deploy/compose.yaml cp cairn:/data/log.sqlite ./log.sqlite.backup` and start the service again. All committed attachment chunks are in SQLite. Keep a protected copy of grants and a separate offline recovery file. Never copy an active SQLite file on its own.
+Take backups with `cairn-server admin backup create` while the server runs. It copies one consistent SQLite transaction, verifies the copy and stores the grants beside it; see [server administration](server-admin.md#backups). All committed attachment chunks are in SQLite. In Compose:
 
-To test restore, use a **new** data directory and a copy of the stopped database. Set ownership for the service user. Generate a fresh device grant with the original recovery file and the restored server URL. Install updated grants, start the restored service, and pair a clean client to an empty folder. Verify filenames, links and hashes before redirecting other clients. Do not run two writable copies of the same share.
+```sh
+docker compose -f deploy/compose.yaml exec -T cairn cairn-server admin backup create \
+  --db /data/log.sqlite --grants /run/cairn/grants.json --out /backups
+docker compose -f deploy/compose.yaml cp cairn:/backups ./cairn-backups
+```
+
+Move the copied directory to protected storage off the host. [Operations](operations.md#disaster-recovery) covers scheduling, restore and restore drills. Keep a separate offline recovery file. Do not copy `log.sqlite` with `cp` or `docker compose cp` while the server runs. A file copy is consistent only with the server stopped, and only together with any `log.sqlite-journal`, `log.sqlite-wal` or `log.sqlite-shm` file beside it.
+
+To test restore, use a **new** data directory and a verified backup. Set ownership for the service user. Generate a fresh device grant with the original recovery file and the restored server URL. Install updated grants, start the restored service, and pair a clean client to an empty folder. Verify filenames, links and hashes before redirecting other clients. Do not run two writable copies of the same share.
 
 ## Protocol and limits
 
