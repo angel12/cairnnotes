@@ -1,0 +1,666 @@
+//! Negative-path coverage for authorization, membership and append.
+use super::*;
+use axum::{
+    body::{Body, to_bytes},
+    http::Request,
+};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use tower::ServiceExt;
+
+const SHARE: &str = "0123456789abcdef0123456789abcdef";
+const FOLDER: &str = "fedcba9876543210fedcba9876543210";
+const OP: &str = "11111111111111111111111111111111";
+const OTHER_OP: &str = "22222222222222222222222222222222";
+const MEMBER: &str = "33333333333333333333333333333333";
+const SECOND: &str = "44444444444444444444444444444444";
+
+fn hash(token: &str) -> String {
+    format!("{:x}", Sha256::digest(token.as_bytes()))
+}
+
+struct Fixture {
+    dir: PathBuf,
+}
+
+impl Fixture {
+    fn new(grants: &Value) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "cairn-server-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = Self { dir };
+        fixture.write(grants);
+        fixture
+    }
+
+    fn grants(&self) -> PathBuf {
+        self.dir.join("grants.json")
+    }
+
+    /// Replace the grants file atomically, as pair.py does.
+    fn write(&self, grants: &Value) {
+        let staged = self.dir.join("grants.json.new");
+        std::fs::write(&staged, serde_json::to_vec(grants).unwrap()).unwrap();
+        std::fs::rename(staged, self.grants()).unwrap();
+    }
+
+    fn router(&self) -> Router {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE ops (
+              share TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL,
+              envelope BLOB NOT NULL, PRIMARY KEY(share,seq), UNIQUE(share,id)
+            ) STRICT;",
+        )
+        .unwrap();
+        membership::initialize(&db).unwrap();
+        router(Arc::new(Server::new(self.grants(), db)))
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn standard() -> Value {
+    json!([
+        {"share": SHARE, "token_hash": hash("writer"), "write": true},
+        {"share": SHARE, "token_hash": hash("reader"), "write": false},
+        {"share": FOLDER, "token_hash": hash("owner"), "write": true, "folder_only": true, "owner": true},
+    ])
+}
+
+struct Reply {
+    status: Status,
+    headers: HeaderMap,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap()
+    }
+}
+
+async fn send(app: &Router, request: Request<Body>) -> Reply {
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap()
+        .to_vec();
+    Reply {
+        status,
+        headers,
+        body,
+    }
+}
+
+fn put_op(share: &str, id: &str, token: &str) -> axum::http::request::Builder {
+    Request::put(format!("/v1/shares/{share}/ops/{id}"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+}
+
+async fn append_op(app: &Router, id: &str, body: &[u8], expected: Option<&str>) -> Reply {
+    let mut request = put_op(SHARE, id, "writer");
+    if let Some(expected) = expected {
+        request = request.header("x-cairn-expected", expected);
+    }
+    send(app, request.body(Body::from(body.to_vec())).unwrap()).await
+}
+
+fn members(token: &str, change: Option<Value>) -> Request<Body> {
+    let builder = Request::builder()
+        .uri(format!("/v1/shares/{FOLDER}/members"))
+        .header(AUTHORIZATION, format!("Bearer {token}"));
+    match change {
+        None => builder.method("GET").body(Body::empty()).unwrap(),
+        Some(change) => builder
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(Body::from(change.to_string()))
+            .unwrap(),
+    }
+}
+
+fn bundle() -> String {
+    "w".repeat(48)
+}
+
+// --- load_grants rejection cases ---
+
+fn rejects(grants: Value) {
+    let fixture = Fixture::new(&grants);
+    assert!(load_grants(&fixture.grants()).is_err(), "accepted {grants}");
+}
+
+#[test]
+fn load_grants_accepts_standard_file() {
+    let fixture = Fixture::new(&standard());
+    assert_eq!(load_grants(&fixture.grants()).unwrap().len(), 3);
+}
+
+#[test]
+fn load_grants_rejects_bad_share_ids() {
+    for share in [
+        "",
+        "0123",
+        "0123456789ABCDEF0123456789ABCDEF",
+        "g123456789abcdef0123456789abcdef",
+    ] {
+        rejects(json!([{"share": share, "token_hash": hash("a"), "write": true}]));
+    }
+}
+
+#[test]
+fn load_grants_rejects_bad_token_hashes() {
+    for token_hash in [
+        String::new(),
+        "ab".repeat(16),
+        hash("a").to_uppercase(),
+        format!("{}z", &hash("a")[1..]),
+    ] {
+        rejects(json!([{"share": SHARE, "token_hash": token_hash, "write": true}]));
+    }
+}
+
+#[test]
+fn load_grants_rejects_duplicate_token_hashes() {
+    rejects(json!([
+        {"share": SHARE, "token_hash": hash("a"), "write": true},
+        {"share": FOLDER, "token_hash": hash("a"), "write": false},
+    ]));
+}
+
+#[test]
+fn load_grants_enforces_owner_rules() {
+    // Owners must be folder-only writers and the only grant on their share.
+    rejects(json!([{"share": FOLDER, "token_hash": hash("o"), "write": true, "owner": true}]));
+    rejects(
+        json!([{"share": FOLDER, "token_hash": hash("o"), "write": false, "folder_only": true, "owner": true}]),
+    );
+    rejects(json!([
+        {"share": FOLDER, "token_hash": hash("o"), "write": true, "folder_only": true, "owner": true},
+        {"share": FOLDER, "token_hash": hash("x"), "write": false},
+    ]));
+}
+
+#[test]
+fn load_grants_rejects_unknown_fields_and_malformed_json() {
+    rejects(json!([{"share": SHARE, "token_hash": hash("a"), "write": true, "admin": true}]));
+    let fixture = Fixture::new(&standard());
+    std::fs::write(fixture.grants(), b"[{").unwrap();
+    assert!(load_grants(&fixture.grants()).is_err());
+}
+
+// --- grants cache ---
+
+#[tokio::test]
+async fn grants_reload_after_replacement_and_fail_closed() {
+    let fixture = Fixture::new(&standard());
+    let app = fixture.router();
+    let read = || {
+        Request::get(format!("/v1/shares/{SHARE}/next/start"))
+            .header(AUTHORIZATION, "Bearer reader")
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(send(&app, read()).await.status, Status::NO_CONTENT);
+
+    // Revoking the reader takes effect on the next request.
+    fixture.write(&json!([{"share": SHARE, "token_hash": hash("writer"), "write": true}]));
+    assert_eq!(send(&app, read()).await.status, Status::FORBIDDEN);
+
+    // A malformed replacement never revives the cached grants.
+    fixture.write(&standard());
+    assert_eq!(send(&app, read()).await.status, Status::NO_CONTENT);
+    std::fs::write(fixture.dir.join("grants.json.new"), b"not json").unwrap();
+    std::fs::rename(fixture.dir.join("grants.json.new"), fixture.grants()).unwrap();
+    assert_eq!(send(&app, read()).await.status, Status::SERVICE_UNAVAILABLE);
+    std::fs::remove_file(fixture.grants()).unwrap();
+    assert_eq!(send(&app, read()).await.status, Status::SERVICE_UNAVAILABLE);
+}
+
+// --- request validation and headers ---
+
+#[tokio::test]
+async fn malformed_share_ids_are_rejected() {
+    let fixture = Fixture::new(&standard());
+    let app = fixture.router();
+    for share in [
+        "nothex",
+        "0123456789ABCDEF0123456789ABCDEF",
+        "0123456789abcdef0123456789abcde",
+    ] {
+        let reply = send(
+            &app,
+            Request::get(format!("/v1/shares/{share}/next/start"))
+                .header(AUTHORIZATION, "Bearer reader")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(reply.status, Status::BAD_REQUEST, "{share}");
+        let reply = send(&app, members_for(share)).await;
+        assert_eq!(reply.status, Status::BAD_REQUEST, "{share}");
+    }
+}
+
+fn members_for(share: &str) -> Request<Body> {
+    Request::get(format!("/v1/shares/{share}/members"))
+        .header(AUTHORIZATION, "Bearer owner")
+        .body(Body::empty())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn every_response_is_no_store() {
+    let fixture = Fixture::new(&standard());
+    let app = fixture.router();
+    let replies = [
+        append_op(&app, OP, &[7; 28], None).await,
+        send(&app, members("owner", None)).await,
+        send(
+            &app,
+            members(
+                "owner",
+                Some(json!({"action": "bogus", "id": MEMBER, "version": 0})),
+            ),
+        )
+        .await,
+        send(
+            &app,
+            put_op(SHARE, OP, "nobody")
+                .body(Body::from(vec![1; 28]))
+                .unwrap(),
+        )
+        .await,
+        send(&app, Request::get("/healthz").body(Body::empty()).unwrap()).await,
+        send(&app, Request::get("/nowhere").body(Body::empty()).unwrap()).await,
+        send(
+            &app,
+            Request::post(format!("/v1/shares/{SHARE}/next/start"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await,
+        send(
+            &app,
+            put_op(SHARE, OP, "writer")
+                .body(Body::from(vec![0; 2 * 1024 * 1024]))
+                .unwrap(),
+        )
+        .await,
+    ];
+    for reply in replies {
+        assert_eq!(
+            reply
+                .headers
+                .get(CACHE_CONTROL)
+                .map(|v| v.to_str().unwrap()),
+            Some("no-store"),
+            "status {}",
+            reply.status
+        );
+    }
+}
+
+#[tokio::test]
+async fn health_reports_readiness() {
+    let fixture = Fixture::new(&standard());
+    let app = fixture.router();
+    let health = || Request::get("/healthz").body(Body::empty()).unwrap();
+    assert_eq!(send(&app, health()).await.status, Status::OK);
+    std::fs::write(fixture.grants(), b"[").unwrap();
+    assert_eq!(
+        send(&app, health()).await.status,
+        Status::SERVICE_UNAVAILABLE
+    );
+}
+
+// --- append idempotency and preconditions ---
+
+#[tokio::test]
+async fn append_replays_and_conflicts() {
+    let fixture = Fixture::new(&standard());
+    let app = fixture.router();
+    let first = append_op(&app, OP, &[1; 28], Some("start")).await;
+    assert_eq!(
+        (first.status, first.body.as_slice()),
+        (Status::OK, &b"1"[..])
+    );
+
+    // A lost acknowledgment replays identically, even with a now-stale precondition.
+    let replay = append_op(&app, OP, &[1; 28], Some("start")).await;
+    assert_eq!(
+        (replay.status, replay.body.as_slice()),
+        (Status::OK, &b"1"[..])
+    );
+
+    // Reusing the ID with different bytes is a conflict.
+    assert_eq!(
+        append_op(&app, OP, &[2; 28], None).await.status,
+        Status::CONFLICT
+    );
+
+    // A new operation whose expected head moved on fails its precondition.
+    assert_eq!(
+        append_op(&app, OTHER_OP, &[3; 28], Some("start"))
+            .await
+            .status,
+        Status::PRECONDITION_FAILED
+    );
+    let second = append_op(&app, OTHER_OP, &[3; 28], Some(OP)).await;
+    assert_eq!(
+        (second.status, second.body.as_slice()),
+        (Status::OK, &b"2"[..])
+    );
+
+    // An unknown anchor is a conflict, short bodies and bad IDs are malformed.
+    let unknown = send(
+        &app,
+        put_op(SHARE, MEMBER, "writer")
+            .header("x-cairn-after", SECOND)
+            .body(Body::from(vec![4; 28]))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(unknown.status, Status::CONFLICT);
+    assert_eq!(
+        append_op(&app, MEMBER, &[4; 27], None).await.status,
+        Status::BAD_REQUEST
+    );
+    assert_eq!(
+        append_op(&app, "start", &[4; 28], None).await.status,
+        Status::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn append_requires_write_access() {
+    let fixture = Fixture::new(&standard());
+    let app = fixture.router();
+    let reader = put_op(SHARE, OP, "reader")
+        .body(Body::from(vec![1; 28]))
+        .unwrap();
+    assert_eq!(send(&app, reader).await.status, Status::FORBIDDEN);
+    let anonymous = Request::put(format!("/v1/shares/{SHARE}/ops/{OP}"))
+        .body(Body::from(vec![1; 28]))
+        .unwrap();
+    assert_eq!(send(&app, anonymous).await.status, Status::UNAUTHORIZED);
+}
+
+// --- membership ---
+
+async fn invite(app: &Router, id: &str, ticket: &str, version: i64) -> Status {
+    let change = json!({
+        "action": "invite", "id": id, "version": version, "label": "Phone",
+        "role": "editor", "ticket": hash(ticket), "wrapped": {id: bundle()},
+    });
+    send(app, members("owner", Some(change))).await.status
+}
+
+async fn claim(app: &Router, id: &str, ticket: &str, device: &str) -> Status {
+    let change = json!({"action": "claim", "id": id, "device": hash(device)});
+    send(app, members(ticket, Some(change))).await.status
+}
+
+#[tokio::test]
+async fn stale_epoch_reports_the_current_epoch() {
+    let fixture = Fixture::new(&standard());
+    let app = fixture.router();
+    let folder_read = |epoch: Option<&str>| {
+        let mut request = Request::get(format!("/v1/shares/{FOLDER}/next/start"))
+            .header(AUTHORIZATION, "Bearer owner")
+            .header("x-cairn-scope", "folder");
+        if let Some(epoch) = epoch {
+            request = request.header("x-cairn-epoch", epoch);
+        }
+        request.body(Body::empty()).unwrap()
+    };
+    for epoch in [None, Some("1"), Some("nope")] {
+        let reply = send(&app, folder_read(epoch)).await;
+        assert_eq!(reply.status, Status::PRECONDITION_FAILED);
+        let body = reply.json();
+        assert_eq!(body["error"], "stale_epoch");
+        assert_eq!(body["epoch"], 0);
+    }
+    assert_eq!(
+        send(&app, folder_read(Some("0"))).await.status,
+        Status::NO_CONTENT
+    );
+}
+
+#[tokio::test]
+async fn revoke_missing_a_bundle_commits_nothing() {
+    let fixture = Fixture::new(&standard());
+    let app = fixture.router();
+    assert_eq!(
+        invite(&app, MEMBER, "ticket-a", 0).await,
+        Status::NO_CONTENT
+    );
+    assert_eq!(
+        invite(&app, SECOND, "ticket-b", 1).await,
+        Status::NO_CONTENT
+    );
+
+    // Revoking MEMBER must rewrap SECOND; omitting its bundle rolls back the rotation.
+    let partial = json!({"action": "revoke", "id": MEMBER, "version": 2, "wrapped": {}});
+    assert_eq!(
+        send(&app, members("owner", Some(partial))).await.status,
+        Status::BAD_REQUEST
+    );
+    let report = send(&app, members("owner", None)).await.json();
+    assert_eq!(
+        (report["epoch"].as_i64(), report["version"].as_i64()),
+        (Some(0), Some(2))
+    );
+    assert_eq!(report["members"].as_array().unwrap().len(), 2);
+
+    let complete =
+        json!({"action": "revoke", "id": MEMBER, "version": 2, "wrapped": {SECOND: bundle()}});
+    assert_eq!(
+        send(&app, members("owner", Some(complete))).await.status,
+        Status::NO_CONTENT
+    );
+    let report = send(&app, members("owner", None)).await.json();
+    assert_eq!(
+        (report["epoch"].as_i64(), report["version"].as_i64()),
+        (Some(1), Some(3))
+    );
+    assert_eq!(report["members"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn owner_changes_need_the_current_version() {
+    let fixture = Fixture::new(&standard());
+    let app = fixture.router();
+    assert_eq!(
+        invite(&app, MEMBER, "ticket-a", 0).await,
+        Status::NO_CONTENT
+    );
+    assert_eq!(
+        invite(&app, SECOND, "ticket-b", 0).await,
+        Status::PRECONDITION_FAILED
+    );
+    // Only the owner may invite.
+    let change = json!({"action": "role", "id": MEMBER, "version": 1, "role": "viewer"});
+    assert_eq!(
+        send(&app, members("ticket-a", Some(change))).await.status,
+        Status::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn claims_distinguish_conflicts_from_refusals() {
+    let fixture = Fixture::new(&standard());
+    let app = fixture.router();
+    assert_eq!(
+        invite(&app, MEMBER, "ticket-a", 0).await,
+        Status::NO_CONTENT
+    );
+    assert_eq!(
+        invite(&app, SECOND, "ticket-b", 1).await,
+        Status::NO_CONTENT
+    );
+    assert_eq!(
+        claim(&app, MEMBER, "ticket-a", "phone").await,
+        Status::NO_CONTENT
+    );
+    // A ticket works once.
+    assert_eq!(
+        claim(&app, MEMBER, "ticket-a", "laptop").await,
+        Status::FORBIDDEN
+    );
+    // One device cannot hold two memberships: a genuine conflict.
+    assert_eq!(
+        claim(&app, SECOND, "ticket-b", "phone").await,
+        Status::CONFLICT
+    );
+    // Duplicate invitations conflict too.
+    assert_eq!(invite(&app, MEMBER, "ticket-c", 3).await, Status::CONFLICT);
+}
+
+#[test]
+fn storage_failures_are_not_conflicts() {
+    let db = Connection::open_in_memory().unwrap();
+    let missing = db.execute("UPDATE nowhere SET x=1", []).unwrap_err();
+    assert_eq!(membership::conflict(missing), Status::INTERNAL_SERVER_ERROR);
+    db.execute_batch("CREATE TABLE t (x TEXT UNIQUE); INSERT INTO t VALUES('a');")
+        .unwrap();
+    let duplicate = db.execute("INSERT INTO t VALUES('a')", []).unwrap_err();
+    assert_eq!(membership::conflict(duplicate), Status::CONFLICT);
+    db.execute_batch("CREATE TABLE c (x INTEGER PRIMARY KEY, y TEXT NOT NULL CHECK(y <> 'bad'))")
+        .unwrap();
+    db.execute("INSERT INTO c VALUES(1, 'ok')", []).unwrap();
+    let key = db.execute("INSERT INTO c VALUES(1, 'ok')", []).unwrap_err();
+    assert_eq!(membership::conflict(key), Status::CONFLICT);
+    for statement in [
+        "INSERT INTO c VALUES(2, NULL)",
+        "INSERT INTO c VALUES(3, 'bad')",
+    ] {
+        let err = db.execute(statement, []).unwrap_err();
+        assert_eq!(
+            membership::conflict(err),
+            Status::INTERNAL_SERVER_ERROR,
+            "{statement}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stale_epoch_is_hidden_from_unauthorized_callers() {
+    let fixture = Fixture::new(&standard());
+    let app = fixture.router();
+    for (token, status) in [
+        (None, Status::UNAUTHORIZED),
+        (Some("stranger"), Status::FORBIDDEN),
+    ] {
+        let mut request = Request::get(format!("/v1/shares/{FOLDER}/next/start"))
+            .header("x-cairn-scope", "folder")
+            .header("x-cairn-epoch", "9");
+        if let Some(token) = token {
+            request = request.header(AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let reply = send(&app, request.body(Body::empty()).unwrap()).await;
+        assert_eq!(reply.status, status);
+        assert!(reply.body.is_empty());
+    }
+}
+
+fn database() -> Connection {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE ops (
+          share TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL,
+          envelope BLOB NOT NULL, PRIMARY KEY(share,seq), UNIQUE(share,id)
+        ) STRICT;",
+    )
+    .unwrap();
+    membership::initialize(&db).unwrap();
+    db
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "the test holds the database lock on purpose to queue a request behind it"
+)]
+async fn requests_queued_behind_the_database_see_revocations() {
+    let fixture = Fixture::new(&standard());
+    let server = Arc::new(Server::new(fixture.grants(), database()));
+    let app = router(server.clone());
+
+    // Hold the database while a reader's request loads the current grants and queues.
+    let held = server.db.lock().unwrap();
+    let request = tokio::spawn({
+        let app = app.clone();
+        async move {
+            let read = Request::get(format!("/v1/shares/{SHARE}/next/start"))
+                .header(AUTHORIZATION, "Bearer reader")
+                .body(Body::empty())
+                .unwrap();
+            send(&app, read).await.status
+        }
+    });
+    for _ in 0..200 {
+        if server.grants.lock().unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        server.grants.lock().unwrap().is_some(),
+        "request never loaded grants"
+    );
+
+    // Revoke the reader while it waits, then release the database.
+    fixture.write(&json!([{"share": SHARE, "token_hash": hash("writer"), "write": true}]));
+    drop(held);
+    assert_eq!(request.await.unwrap(), Status::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn health_needs_the_application_tables() {
+    let fixture = Fixture::new(&standard());
+    let db = Connection::open_in_memory().unwrap();
+    membership::initialize(&db).unwrap();
+    let app = router(Arc::new(Server::new(fixture.grants(), db)));
+    let reply = send(&app, Request::get("/healthz").body(Body::empty()).unwrap()).await;
+    assert_eq!(reply.status, Status::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn invitation_labels_refuse_control_and_bidi_characters() {
+    let fixture = Fixture::new(&standard());
+    let app = fixture.router();
+    let mut version = 0;
+    for (label, status) in [
+        ("Phone", Status::NO_CONTENT),
+        ("Ana\u{202E}enohP", Status::BAD_REQUEST),
+        ("\u{2067}Laptop\u{2069}", Status::BAD_REQUEST),
+        ("Tab\there", Status::BAD_REQUEST),
+        ("Téléphone 山", Status::NO_CONTENT),
+    ] {
+        let id = format!("{:032x}", version + 1);
+        let change = json!({
+            "action": "invite", "id": id, "version": version, "label": label,
+            "role": "viewer", "ticket": hash(&format!("t{version}")), "wrapped": {id.clone(): bundle()},
+        });
+        assert_eq!(
+            send(&app, members("owner", Some(change))).await.status,
+            status,
+            "{label:?}"
+        );
+        if status == Status::NO_CONTENT {
+            version += 1;
+        }
+    }
+}

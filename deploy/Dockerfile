@@ -10,4 +10,6 @@ COPY --from=build /src/target/release/cairn-server /usr/local/bin/cairn-server
 RUN mkdir /data && chown 10001:10001 /data
 USER 10001:10001
 ENV CAIRN_BIND=0.0.0.0
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD ["cairn-server", "--healthcheck"]
 ENTRYPOINT ["cairn-server", "/data/log.sqlite", "/run/cairn/grants.json"]

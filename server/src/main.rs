@@ -1,10 +1,15 @@
 //! Cairn v1 development server. The append-only log contains opaque client envelopes.
 mod membership;
+#[cfg(test)]
+mod tests;
 use axum::{
     Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, State},
-    http::{HeaderMap, StatusCode as Status, header::AUTHORIZATION},
+    http::{
+        HeaderMap, HeaderValue, StatusCode as Status,
+        header::{AUTHORIZATION, CACHE_CONTROL},
+    },
     response::{IntoResponse, Response},
     routing::{get, put},
 };
@@ -14,6 +19,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex},
+    time::SystemTime,
 };
 use subtle::ConstantTimeEq;
 
@@ -29,8 +35,65 @@ struct Grant {
     owner: bool,
 }
 
+/// A request failure. Most are a bare status; a stale epoch also tells the
+/// client which epoch to send next.
+#[derive(Debug)]
+enum Failure {
+    Status(Status),
+    StaleEpoch(i64),
+}
+
+impl From<Status> for Failure {
+    fn from(status: Status) -> Self {
+        Self::Status(status)
+    }
+}
+
+impl IntoResponse for Failure {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Status(status) => status.into_response(),
+            Self::StaleEpoch(epoch) => (
+                Status::PRECONDITION_FAILED,
+                axum::Json(serde_json::json!({
+                    "error": "stale_epoch",
+                    "epoch": epoch,
+                    "hint": "Send X-Cairn-Epoch with the current epoch from GET /v1/shares/{share}/members",
+                })),
+            )
+                .into_response(),
+        }
+    }
+}
+
+/// Identifies one version of the grants file. Atomic replacement changes the
+/// inode; an in-place rewrite changes the modification time or length.
+#[derive(Clone, PartialEq, Eq)]
+struct Stamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    inode: (u64, u64, i64, i64),
+}
+
+impl Stamp {
+    fn of(config: &std::path::Path) -> std::io::Result<Self> {
+        let meta = std::fs::metadata(config)?;
+        Ok(Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            #[cfg(unix)]
+            inode: {
+                use std::os::unix::fs::MetadataExt;
+                (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+            },
+        })
+    }
+}
+
 struct Server {
     config: std::path::PathBuf,
+    grants: Mutex<Option<(Stamp, Arc<Vec<Grant>>)>>,
     db: Mutex<Connection>,
 }
 
@@ -75,20 +138,66 @@ fn credential(headers: &HeaderMap) -> Result<String, Status> {
 }
 
 impl Server {
+    fn new(config: std::path::PathBuf, db: Connection) -> Self {
+        Self {
+            config,
+            grants: Mutex::new(None),
+            db: Mutex::new(db),
+        }
+    }
+
+    /// The current grants, re-read only when the file changes. Runs before the
+    /// database lock so floods of requests never hold it during file I/O.
+    /// A missing or malformed file fails closed: a revoked credential must
+    /// never keep working from a stale cache.
+    fn grants(&self) -> Result<Arc<Vec<Grant>>, Status> {
+        fn unavailable<E>(_: E) -> Status {
+            Status::SERVICE_UNAVAILABLE
+        }
+        let mut cache = self
+            .grants
+            .lock()
+            .map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
+        for _ in 0..3 {
+            let stamp = Stamp::of(&self.config).map_err(unavailable)?;
+            if let Some((cached, grants)) = cache.as_ref()
+                && *cached == stamp
+            {
+                return Ok(grants.clone());
+            }
+            *cache = None;
+            let grants = Arc::new(load_grants(&self.config).map_err(unavailable)?);
+            // Only grants read from an unchanged file are trusted; a write that
+            // raced the read may have returned the file before a revocation.
+            if Stamp::of(&self.config).map_err(unavailable)? == stamp {
+                *cache = Some((stamp, grants.clone()));
+                return Ok(grants);
+            }
+        }
+        Err(Status::SERVICE_UNAVAILABLE)
+    }
+
+    /// Takes the database lock with grants that are current as of acquiring it.
+    /// Reading grants first keeps file I/O outside the lock; re-checking after
+    /// is a cheap stat, so a request queued behind the lock never authorizes
+    /// against grants revoked while it waited.
+    fn lock(&self) -> Result<(std::sync::MutexGuard<'_, Connection>, Arc<Vec<Grant>>), Status> {
+        self.grants()?;
+        let db = self.db.lock().map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
+        Ok((db, self.grants()?))
+    }
+
     fn authorize(
-        &self,
         db: &Connection,
+        grants: &[Grant],
         headers: &HeaderMap,
         share: &str,
         writing: bool,
-    ) -> Result<&'static str, Status> {
+    ) -> Result<&'static str, Failure> {
         let digest = credential(headers)?;
-        // Re-open the atomically replaced file for every operation. A malformed
-        // replacement must never leave a revoked credential working.
-        let grants = load_grants(&self.config).map_err(|_| Status::SERVICE_UNAVAILABLE)?;
         if let Some(owner) = grants.iter().find(|g| g.share == share && g.owner) {
             if headers.get("x-cairn-scope").and_then(|v| v.to_str().ok()) != Some("folder") {
-                return Err(Status::FORBIDDEN);
+                return Err(Status::FORBIDDEN.into());
             }
             let role = membership::access(
                 db,
@@ -98,7 +207,7 @@ impl Server {
                 bool::from(owner.token_hash.as_bytes().ct_eq(digest.as_bytes())),
             )?;
             if writing && role != "editor" {
-                return Err(Status::FORBIDDEN);
+                return Err(Status::FORBIDDEN.into());
             }
             return Ok(role);
         }
@@ -109,12 +218,12 @@ impl Server {
             })
             .ok_or(Status::FORBIDDEN)?;
         if writing && !grant.write {
-            return Err(Status::FORBIDDEN);
+            return Err(Status::FORBIDDEN.into());
         }
         if grant.folder_only
             && headers.get("x-cairn-scope").and_then(|v| v.to_str().ok()) != Some("folder")
         {
-            return Err(Status::FORBIDDEN);
+            return Err(Status::FORBIDDEN.into());
         }
         Ok(if grant.write { "editor" } else { "viewer" })
     }
@@ -125,10 +234,13 @@ impl Server {
         share: String,
         writing: bool,
         work: impl FnOnce(&mut Connection, String) -> rusqlite::Result<Response> + Send + 'static,
-    ) -> Result<Response, Status> {
+    ) -> Result<Response, Failure> {
+        if !valid_id(&share) {
+            return Err(Status::BAD_REQUEST.into());
+        }
         tokio::task::spawn_blocking(move || {
-            let mut db = self.db.lock().map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
-            let role = self.authorize(&db, &headers, &share, writing)?;
+            let (mut db, grants) = self.lock()?;
+            let role = Self::authorize(&db, &grants, &headers, &share, writing)?;
             let mut response = work(&mut db, share).map_err(|err| {
                 eprintln!("Storage error: {err}");
                 Status::INTERNAL_SERVER_ERROR
@@ -143,12 +255,68 @@ impl Server {
     }
 }
 
+/// Every response carries client data or authorization state; no shared cache
+/// may store or replay one.
+async fn no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// Liveness and readiness: the grants file parses and the database answers.
+async fn health(State(server): State<Arc<Server>>) -> Status {
+    tokio::task::spawn_blocking(move || {
+        let ready = server.grants().is_ok()
+            && server.db.lock().is_ok_and(|db| {
+                // Touch the application tables, not just the SQL engine.
+                db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM ops), EXISTS(SELECT 1 FROM members_v1)",
+                    [],
+                    |_| Ok(()),
+                )
+                .is_ok()
+            });
+        if ready {
+            Status::OK
+        } else {
+            Status::SERVICE_UNAVAILABLE
+        }
+    })
+    .await
+    .unwrap_or(Status::SERVICE_UNAVAILABLE)
+}
+
+/// `cairn-server --healthcheck` probes `/healthz` on the local port, for
+/// container health checks in images without an HTTP client.
+fn healthcheck() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{Read, Write};
+    let port = std::env::var("CAIRN_PORT")
+        .unwrap_or_else(|_| "47392".into())
+        .parse::<u16>()?;
+    let timeout = std::time::Duration::from_secs(3);
+    let mut stream = std::net::TcpStream::connect_timeout(
+        &(std::net::Ipv4Addr::LOCALHOST, port).into(),
+        timeout,
+    )?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.write_all(b"GET /healthz HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
+    let mut reply = Vec::new();
+    stream.take(64).read_to_end(&mut reply)?;
+    if reply.starts_with(b"HTTP/1.0 200") || reply.starts_with(b"HTTP/1.1 200") {
+        Ok(())
+    } else {
+        Err("Server is not ready".into())
+    }
+}
+
 async fn append(
     State(server): State<Arc<Server>>,
     Path((share, id)): Path<(String, String)>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Response, Status> {
+) -> Result<Response, Failure> {
     if let Some(value) = headers.get("x-cairn-epoch") {
         let epoch = value
             .to_str()
@@ -156,11 +324,11 @@ async fn append(
             .and_then(|s| s.parse::<u32>().ok())
             .ok_or(Status::BAD_REQUEST)?;
         if body.len() < 32 || !body.starts_with(&epoch.to_be_bytes()) {
-            return Err(Status::BAD_REQUEST);
+            return Err(Status::BAD_REQUEST.into());
         }
     }
     if !valid_id(&id) || body.len() < 28 {
-        return Err(Status::BAD_REQUEST);
+        return Err(Status::BAD_REQUEST.into());
     }
     let expected = headers
         .get("x-cairn-expected")
@@ -238,9 +406,9 @@ async fn next(
     State(server): State<Arc<Server>>,
     Path((share, cursor)): Path<(String, String)>,
     headers: HeaderMap,
-) -> Result<Response, Status> {
+) -> Result<Response, Failure> {
     if cursor != "start" && !valid_id(&cursor) {
-        return Err(Status::BAD_REQUEST);
+        return Err(Status::BAD_REQUEST.into());
     }
     server.run(headers, share, false, move |db, share| {
         let after = if cursor == "start" { 0_i64 } else {
@@ -253,14 +421,34 @@ async fn next(
         let entry = db.query_row("SELECT id,seq,envelope FROM ops WHERE share=?1 AND seq>?2 ORDER BY seq LIMIT 1",
             params![share,after], |row| Ok((row.get::<_,String>(0)?,row.get::<_,i64>(1)?,row.get::<_,Vec<u8>>(2)?))).optional()?;
         Ok(match entry {
-            Some((id,seq,data)) => ([("x-cairn-id",id),("x-cairn-sequence",seq.to_string()),("cache-control","no-store".to_owned())],data).into_response(),
-            None => (Status::NO_CONTENT,[("cache-control","no-store")]).into_response(),
+            Some((id,seq,data)) => ([("x-cairn-id",id),("x-cairn-sequence",seq.to_string())],data).into_response(),
+            None => Status::NO_CONTENT.into_response(),
         })
     }).await
 }
 
+fn router(server: Arc<Server>) -> Router {
+    Router::new()
+        .route("/healthz", get(health))
+        .route(
+            "/v1/shares/{share}/members",
+            get(membership::list).post(membership::modify),
+        )
+        .route("/v1/shares/{share}/ops/{id}", put(append))
+        .route("/v1/shares/{share}/next/{cursor}", get(next))
+        .layer(DefaultBodyLimit::max(1024 * 1024))
+        .layer(axum::middleware::map_response(no_store))
+        .with_state(server)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--healthcheck")
+    {
+        return healthcheck();
+    }
     let mut args = std::env::args_os().skip(1);
     let db_path = args
         .next()
@@ -277,18 +465,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ) STRICT;",
     )?;
     membership::initialize(&db)?;
-    let app = Router::new()
-        .route(
-            "/v1/shares/{share}/members",
-            get(membership::list).post(membership::modify),
-        )
-        .route("/v1/shares/{share}/ops/{id}", put(append))
-        .route("/v1/shares/{share}/next/{cursor}", get(next))
-        .layer(DefaultBodyLimit::max(1024 * 1024))
-        .with_state(Arc::new(Server {
-            config,
-            db: Mutex::new(db),
-        }));
+    let app = router(Arc::new(Server::new(config, db)));
     let port = std::env::var("CAIRN_PORT")
         .unwrap_or_else(|_| "47392".into())
         .parse::<u16>()?;

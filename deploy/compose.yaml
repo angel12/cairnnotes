@@ -8,6 +8,12 @@ services:
     volumes:
       - data:/data
       - ./config:/run/cairn:ro
+    healthcheck:
+      test: ["CMD", "cairn-server", "--healthcheck"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
   https:
     image: caddy:2-alpine
     restart: unless-stopped
@@ -19,7 +25,9 @@ services:
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - certificates:/data
-    depends_on: [cairn]
+    depends_on:
+      cairn:
+        condition: service_healthy
 volumes:
   data:
   certificates:
