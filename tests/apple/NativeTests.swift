@@ -107,6 +107,53 @@ final class NativeTests: XCTestCase {
   }
 
   extension NativeTests {
+    @MainActor func testBlankNoteTapStartsEditing() throws {
+      let window = try XCTUnwrap(
+        UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first?.keyWindow)
+      let editor = SourceEditor.makeSource()
+      editor.frame = window.bounds
+      window.addSubview(editor)
+      defer { editor.removeFromSuperview() }
+      let point = CGPoint(x: editor.bounds.midX, y: editor.bounds.midY)
+      editor.isEditable = false
+      editor.handleNoteTap(at: point)
+      XCTAssertFalse(editor.isFirstResponder)
+      editor.isEditable = true
+      editor.activate = { _ in false }
+      editor.handleNoteTap(at: point)
+      XCTAssertTrue(editor.isFirstResponder)
+      editor.insertText("First line")
+      XCTAssertEqual(editor.text, "First line")
+    }
+
+    @MainActor func testExistingNoteTapRespectsLinkAndPlacesCaret() throws {
+      let window = try XCTUnwrap(
+        UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first?.keyWindow)
+      let editor = SourceEditor.makeSource()
+      editor.frame = window.bounds
+      window.addSubview(editor)
+      defer { editor.removeFromSuperview() }
+      editor.text = "See [[Map]] today"
+      editor.layoutIfNeeded()
+      func tap(at offset: Int) throws {
+        let position = try XCTUnwrap(editor.position(from: editor.beginningOfDocument, offset: offset))
+        let rect = editor.caretRect(for: position)
+        editor.handleNoteTap(at: CGPoint(x: rect.midX, y: rect.midY))
+      }
+      var activated: Int?
+      editor.activate = { offset in
+        activated = offset
+        return (4..<11).contains(offset)
+      }
+      try tap(at: 7)
+      XCTAssertEqual(activated, 7)
+      XCTAssertFalse(editor.isFirstResponder)
+      try tap(at: 2)
+      XCTAssertEqual(activated, 2)
+      XCTAssertTrue(editor.isFirstResponder)
+      XCTAssertEqual(editor.selectedRange, NSRange(location: 2, length: 0))
+    }
+
     @MainActor func testDictationResult() throws {
       let editor = SourceEditor.makeSource()
       let window = try XCTUnwrap(

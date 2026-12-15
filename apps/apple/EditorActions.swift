@@ -64,8 +64,21 @@ import SwiftUI
       super.paste(sender)
     }
     @objc func hitNote(_ tap: UITapGestureRecognizer) {
-      guard let position = closestPosition(to: tap.location(in: self)) else { return }
-      _ = activate?(offset(from: beginningOfDocument, to: position))
+      handleNoteTap(at: tap.location(in: self))
+    }
+
+    func handleNoteTap(at point: CGPoint) {
+      let position = closestPosition(to: point)
+      if let position, activate?(offset(from: beginningOfDocument, to: position)) == true {
+        return
+      }
+      // Our tap recognizer can win over UIKit's selection gesture. An empty
+      // document still needs keyboard focus even when hit testing finds no text.
+      guard isEditable, !isFirstResponder else { return }
+      if let position {
+        selectedTextRange = textRange(from: position, to: position)
+      }
+      becomeFirstResponder()
     }
   }
 #endif
