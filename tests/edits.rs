@@ -1,0 +1,119 @@
+//! Large edits through the CRDT replica: pastes, rewrites and concurrent
+//! changes must stay fast and converge.
+use cairn::{edit, merge};
+use std::time::{Duration, Instant};
+
+/// Deterministic pseudo-random prose with lines, multibyte characters and
+/// repeated words, so diffs have both long matches and scattered changes.
+fn prose(seed: u64, bytes: usize) -> String {
+    const WORDS: [&str; 12] = [
+        "camp", "lake", "trail", "山", "🌲", "sunrise", "pack", "map", "north", "Café", "ridge",
+        "\n",
+    ];
+    let mut state = seed;
+    let mut text = String::new();
+    while text.len() < bytes {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        text.push_str(WORDS[(state >> 33) as usize % WORDS.len()]);
+        text.push(' ');
+    }
+    text
+}
+
+/// The longest prefix of `text` of at most `bytes` bytes.
+fn cut(text: &str, mut bytes: usize) -> usize {
+    while !text.is_char_boundary(bytes) {
+        bytes -= 1;
+    }
+    bytes
+}
+
+/// Lines in a vocabulary `prose` never uses, so a diff cannot align them.
+fn pasted(lines: usize) -> String {
+    (0..lines).map(|i| format!("PASTE-{i}\n")).collect()
+}
+
+/// Insert a marker after every `every`-th word.
+fn sprinkle(text: &str, every: usize, marker: &str) -> String {
+    text.split(' ')
+        .enumerate()
+        .map(|(i, w)| {
+            if i % every == 0 {
+                format!("{w}{marker}")
+            } else {
+                w.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Before grouping, each character was its own yrs operation and each
+/// operation walked the item list: pasting 100 KB took about 108 s and
+/// deleting it about 116 s in a debug build.
+#[test]
+fn large_pastes_and_rewrites_finish_quickly() {
+    let note = prose(1, 2_000);
+    let base = edit(&[], &note, "Note.md").unwrap();
+    let at = cut(&note, 1_000);
+    let with_paste = format!("{}{}{}", &note[..at], prose(2, 400_000), &note[at..]);
+    let started = Instant::now();
+    let after_paste = edit(&base.bytes, &with_paste, "Note.md").unwrap();
+    assert_eq!(after_paste.body, with_paste);
+    let rewritten = prose(3, 400_000);
+    let after_rewrite = edit(&after_paste.bytes, &rewritten, "Note.md").unwrap();
+    assert_eq!(after_rewrite.body, rewritten);
+    let cleared = edit(&after_rewrite.bytes, "", "Note.md").unwrap();
+    assert_eq!(cleared.body, "");
+    assert_eq!(merge(&[], &cleared.bytes).unwrap().body, "");
+    assert_eq!(merge(&[], &after_rewrite.bytes).unwrap().body, rewritten);
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(15), "took {elapsed:?}");
+}
+
+/// Two replicas edit the same large note concurrently, one sprinkling small
+/// changes and one pasting and deleting whole blocks; both merge orders reach
+/// the same text, and that text keeps every independent change.
+#[test]
+fn large_concurrent_edits_converge() {
+    let note = prose(4, 60_000);
+    let origin = edit(&[], &note, "Note.md").unwrap();
+    let left_body = sprinkle(&note, 40, "·L");
+    let (keep, resume) = (cut(&note, 20_000), cut(&note, 30_000));
+    let block = pasted(500);
+    let right_body = format!("{block}{}{}", &note[..keep], &note[resume..]);
+    let left = edit(&origin.bytes, &left_body, "Note.md").unwrap();
+    let right = edit(&origin.bytes, &right_body, "Note.md").unwrap();
+    let ab = merge(&left.bytes, &right.bytes).unwrap();
+    let ba = merge(&right.bytes, &left.bytes).unwrap();
+    assert_eq!(ab.body, ba.body);
+    // Left only inserted markers and right never wrote one, so the merge is
+    // exactly right's text plus every one of left's markers, including those
+    // inside the block right deleted.
+    assert_eq!(ab.body.replace("·L", ""), right_body);
+    assert_eq!(
+        ab.body.matches("·L").count(),
+        left_body.matches("·L").count()
+    );
+    // Merging again is idempotent.
+    assert_eq!(merge(&ab.bytes, &left.bytes).unwrap().body, ab.body);
+    assert_eq!(merge(&ab.bytes, &right.bytes).unwrap().body, ab.body);
+}
+
+/// A rewrite too different to diff within the budget is applied as one
+/// replacement of the unresolved range: still exact, still convergent.
+#[test]
+fn over_budget_rewrites_stay_exact_and_converge() {
+    let note = prose(6, 300_000);
+    let origin = edit(&[], &note, "Note.md").unwrap();
+    let rewritten = prose(7, 300_000);
+    let left = edit(&origin.bytes, &rewritten, "Note.md").unwrap();
+    assert_eq!(left.body, rewritten);
+    let right = edit(&origin.bytes, &format!("{note}appended"), "Note.md").unwrap();
+    let ab = merge(&left.bytes, &right.bytes).unwrap();
+    let ba = merge(&right.bytes, &left.bytes).unwrap();
+    assert_eq!(ab.body, ba.body);
+    assert!(ab.body.contains("appended"));
+}

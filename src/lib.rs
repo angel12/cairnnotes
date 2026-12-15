@@ -7,6 +7,7 @@ mod graph;
 pub use graph::{GraphEdge, GraphMap, GraphPoint, graph_map};
 mod ink;
 pub use ink::{inspect_ink, merge_ink, rewrite_ink_labels, write_ink};
+mod diff;
 mod links;
 mod live;
 pub use live::{live_anchor, live_delta, live_offset, live_seed};
@@ -227,36 +228,56 @@ fn guarded<T>(operation: impl FnOnce() -> Result<T, Failure>) -> Result<T, Failu
     })
 }
 
+/// Comparisons a body diff may spend in `edit` before the unresolved part is
+/// applied as one replacement. Deterministic, so every device turns the same
+/// edit into the same operations. A complete rewrite of a 500 KB note takes
+/// about a second in a debug build and tens of milliseconds in release.
+const EDIT_DIFF_BUDGET: u64 = 5_000_000;
+
 fn edit_unguarded(state: &[u8], body: &str, name: &str) -> Result<Replica, Failure> {
     let doc = restore(state)?;
-    let previous = snapshot(&doc);
+    apply_edit(&doc, body, name)?;
+    Ok(snapshot(&doc))
+}
+
+/// Turn the replica's body into `body` with one yrs insert or removal per
+/// contiguous changed run.
+fn apply_edit(doc: &Doc, body: &str, name: &str) -> Result<(), Failure> {
+    let previous = snapshot(doc);
     let text = doc.get_or_insert_text("body");
     let meta = doc.get_or_insert_map("meta");
-    {
-        let mut txn = doc.transact_mut();
-        if previous.name != name {
-            meta.insert(&mut txn, "name", name.to_owned());
-        }
-        let mut offset: u32 = 0;
-        // Offsets and lengths are UTF-8 bytes (see `document`). Diff on
-        // characters so no change splits a multibyte sequence.
-        for change in similar::TextDiff::from_chars(previous.body.as_str(), body).iter_all_changes()
-        {
-            let value = change.value();
-            let len = u32::try_from(value.len()).map_err(|e| Failure::Invalid {
-                reason: format!("edit length {}: {e}", value.len()),
-            })?;
-            match change.tag() {
-                similar::ChangeTag::Delete => text.remove_range(&mut txn, offset, len),
-                similar::ChangeTag::Insert => {
-                    text.insert(&mut txn, offset, value);
-                    offset = advance(offset, len)?;
+    let mut txn = doc.transact_mut();
+    if previous.name != name {
+        meta.insert(&mut txn, "name", name.to_owned());
+    }
+    // Offsets and lengths are UTF-8 bytes (see `document`). Diff on
+    // characters so no change splits a multibyte sequence.
+    let old = diff::chars(&previous.body);
+    let new = diff::chars(body);
+    let span = |tokens: &[&str]| -> Result<u32, Failure> {
+        let len: usize = tokens.iter().map(|t| t.len()).sum();
+        u32::try_from(len).map_err(|e| Failure::Invalid {
+            reason: format!("edit length {len}: {e}"),
+        })
+    };
+    let mut offset: u32 = 0;
+    for op in diff::diff_tokens(&old, &new, EDIT_DIFF_BUDGET) {
+        let removed = span(&old[op.old_range()])?;
+        let inserted = &new[op.new_range()];
+        match op.tag() {
+            similar::DiffTag::Equal => offset = advance(offset, removed)?,
+            tag => {
+                if tag != similar::DiffTag::Insert {
+                    text.remove_range(&mut txn, offset, removed);
                 }
-                similar::ChangeTag::Equal => offset = advance(offset, len)?,
+                if tag != similar::DiffTag::Delete {
+                    text.insert(&mut txn, offset, &inserted.concat());
+                    offset = advance(offset, span(inserted)?)?;
+                }
             }
         }
     }
-    Ok(snapshot(&doc))
+    Ok(())
 }
 
 /// Combine two replicas of the same document.
@@ -322,4 +343,73 @@ pub fn merge_markdown(base: &str, local: &str, remote: &str) -> Option<String> {
     }
     result.extend(original[cursor..].iter().copied());
     Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixed(state: &[u8], client: u64) -> Doc {
+        let doc = Doc::with_options(Options {
+            offset_kind: OffsetKind::Bytes,
+            ..Options::with_client_id(yrs::block::ClientID::new(client))
+        });
+        if !state.is_empty() {
+            apply(&doc, state).unwrap();
+        }
+        doc
+    }
+
+    /// The per-character loop `edit` used before grouping runs.
+    fn per_character(doc: &Doc, body: &str, name: &str) {
+        let previous = snapshot(doc);
+        let text = doc.get_or_insert_text("body");
+        let meta = doc.get_or_insert_map("meta");
+        let mut txn = doc.transact_mut();
+        if previous.name != name {
+            meta.insert(&mut txn, "name", name.to_owned());
+        }
+        let mut offset: u32 = 0;
+        for change in similar::TextDiff::from_chars(previous.body.as_str(), body).iter_all_changes()
+        {
+            let len = u32::try_from(change.value().len()).unwrap();
+            match change.tag() {
+                similar::ChangeTag::Delete => text.remove_range(&mut txn, offset, len),
+                similar::ChangeTag::Insert => {
+                    text.insert(&mut txn, offset, change.value());
+                    offset += len;
+                }
+                similar::ChangeTag::Equal => offset += len,
+            }
+        }
+    }
+
+    fn sample(seed: u64, len: usize) -> String {
+        let mut state = seed;
+        (0..len)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                ['a', 'b', ' ', '\n', 'é', '山', '🌲'][(state >> 61) as usize % 7]
+            })
+            .collect()
+    }
+
+    /// Grouping runs must not change what peers receive: the encoded update
+    /// is byte-for-byte the one the per-character loop produced.
+    #[test]
+    fn grouped_runs_encode_like_per_character_edits() {
+        let mut state = Vec::new();
+        for round in 0..200u64 {
+            let body = sample(round, [0, 3, 40, 150, 400][round as usize % 5]);
+            let (grouped, single) = (fixed(&state, 7 + round), fixed(&state, 7 + round));
+            apply_edit(&grouped, &body, "Note.md").unwrap();
+            per_character(&single, &body, "Note.md");
+            let (grouped, single) = (snapshot(&grouped), snapshot(&single));
+            assert_eq!(grouped.body, body);
+            assert_eq!(grouped.bytes, single.bytes, "round {round}");
+            state = grouped.bytes;
+        }
+    }
 }
