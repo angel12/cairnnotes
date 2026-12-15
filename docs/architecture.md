@@ -66,7 +66,7 @@ The `cairn` CLI (crate `cairn-agent`) reads saved Markdown from one selected fol
 
 ## Build
 
-`scripts/prepare.sh` builds the core, generates the bindings and runs XcodeGen on `project.yml`. Debug builds link `target/<triple>/debug/libcairn.a`; Release builds link `target/<triple>/release/libcairn.a`, which `./scripts/prepare.sh --release` builds. `rust-toolchain.toml` pins the compiler. The server image is built from `deploy/Dockerfile` with digest-pinned base images.
+`scripts/prepare.sh` builds the core, generates the bindings and runs XcodeGen on `project.yml`. Debug builds link the `debug` copy of `libcairn.a` and Release builds the `release` copy, which `./scripts/prepare.sh --release` builds. The Mac app links `target/<profile>/libcairn.a`, built for the host architecture only; the iOS targets link `target/<triple>/<profile>/libcairn.a`. `rust-toolchain.toml` pins the compiler. The server image is built from `deploy/Dockerfile` with digest-pinned base images.
 
 ## Failure matrix
 
