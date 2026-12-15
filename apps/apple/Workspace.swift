@@ -25,7 +25,10 @@ enum VaultAction: String, Identifiable {
   }
   private(set) var templates: [String] = []
   @Published var index = VaultIndex()
-  @Published var root: URL?
+  private(set) var currentPath: String?
+  @Published var root: URL? {
+    didSet { if root != oldValue { currentPath = root.map(RecentVault.path) } }
+  }
   @Published var tabs: [String] = []
   @Published var reference: String?
   @Published private(set) var selection: String? {
@@ -381,24 +384,19 @@ struct Workspace: View {
     }
     .preferredColorScheme(theme == "Light" ? .light : theme == "Dark" ? .dark : nil)
     .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
-      do { openFolder(try result.get()) } catch {
+      do { library.openFolder(try result.get(), history: history) } catch {
         library.error = error.localizedDescription
       }
     }
     .task(id: scenePhase == .active ? library.root : nil) {
       if scenePhase == .active, let vault = library.root { await library.watchShares(vault) }
     }
-    .task {
-      guard library.root == nil else { return }
-      if let entry = history.launchVault {
-        reopen(entry)
-      } else {
-        library.open(library.demo)
-      }
-    }
+    .task { library.restoreVault(from: history) }
     .sheet(item: $library.action, onDismiss: { prefix = "" }) { action in
       if action == .manageVaults {
-        ManageVaults(history: history, current: currentPath, open: reopen)
+        ManageVaults(history: history, current: library.currentPath) { entry in
+          library.reopen(entry, history: history)
+        }
       } else if action == .graph {
         GraphView(library: library)
       } else if action == .collections, let root = library.root {
@@ -463,37 +461,21 @@ struct Workspace: View {
     }
   }
 
-  private var currentPath: String? { library.root?.standardizedFileURL.path }
-
-  private func openFolder(_ url: URL, replacing entry: RecentVault? = nil) {
-    library.open(url, report: entry == nil) {
-      do { try history.remember(url, replacing: entry) } catch {
-        library.error = "Opened the vault, but could not remember it. " + error.localizedDescription
-      }
-    }
-  }
-
-  private func reopen(_ entry: RecentVault) {
-    do { openFolder(try entry.resolve(), replacing: entry) } catch {
-      if library.root == nil { library.open(library.demo) }
-      library.error = "Could not reopen “" + entry.name + "”. Choose Open vault… to locate the folder again."
-    }
-  }
-
   @ViewBuilder private var vaultMenuItems: some View {
     if !history.entries.isEmpty {
-      ForEach(history.entries) { entry in
-        Button(history.title(for: entry), systemImage: currentPath == entry.id ? "checkmark" : "folder") {
-          reopen(entry)
+      ForEach(history.entries.prefix(10)) { entry in
+        Button(history.title(for: entry), systemImage: library.currentPath == entry.id ? "checkmark" : "folder") {
+          library.reopen(entry, history: history)
         }
-        .disabled(currentPath == entry.id)
+        .disabled(library.currentPath == entry.id)
       }
       Divider()
     }
     Button("Manage vaults…", systemImage: "list.bullet") { library.action = .manageVaults }
     Button("Open vault…", systemImage: "folder") { picking = true }
     Button("Sample vault", systemImage: "mountain.2") {
-      library.open(library.demo) { history.useSampleOnLaunch() }
+      let requested = ContinuousClock.now
+      library.open(library.demo) { history.useSampleOnLaunch(requested: requested) }
     }
     if let root = library.root {
       Divider()

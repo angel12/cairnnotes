@@ -4,11 +4,15 @@ struct RecentVault: Codable, Identifiable {
   let id: String
   let bookmark: Data
 
+  static func path(_ url: URL) -> String {
+    url.resolvingSymlinksInPath().standardizedFileURL.path
+  }
+
   var name: String { (id as NSString).lastPathComponent }
 
   func resolve() throws -> URL {
     #if os(macOS)
-      let options: URL.BookmarkResolutionOptions = [.withSecurityScope, .withoutUI]
+      let options: URL.BookmarkResolutionOptions = [.withSecurityScope, .withoutUI, .withoutMounting]
     #else
       let options: URL.BookmarkResolutionOptions = [.withoutUI]
     #endif
@@ -22,6 +26,8 @@ struct RecentVault: Codable, Identifiable {
 
 @MainActor final class RecentVaults: ObservableObject {
   static let shared = RecentVaults()
+  private var restored = false
+  private var lastSelection: ContinuousClock.Instant?
   private let defaults: UserDefaults
   private let key = "cairn.recentVaults"
   private let launchKey = "cairn.lastVault"
@@ -39,21 +45,40 @@ struct RecentVault: Codable, Identifiable {
     return entries.first { $0.id == path }
   }
 
-  func useSampleOnLaunch() {
+  // WindowGroup creates a Library per window. Restore only the first one.
+  func takeLaunchVault() -> RecentVault? {
+    guard !restored else { return nil }
+    restored = true
+    return launchVault
+  }
+
+  func useSampleOnLaunch(requested: ContinuousClock.Instant = .now) {
+    if let lastSelection, requested < lastSelection { return }
+    lastSelection = requested
     defaults.set("", forKey: launchKey)
   }
 
-  func remember(_ url: URL, replacing previous: RecentVault? = nil) throws {
+  func remember(
+    _ url: URL, replacing previous: RecentVault? = nil, requested: ContinuousClock.Instant = .now
+  ) throws {
+    // A different window may have forgotten this vault while the folder was opening.
+    if let previous, !entries.contains(where: { $0.id == previous.id }) { return }
     #if os(macOS)
       let options: URL.BookmarkCreationOptions = [.withSecurityScope]
     #else
       let options: URL.BookmarkCreationOptions = [.minimalBookmark]
     #endif
     let entry = RecentVault(
-      id: url.standardizedFileURL.path,
+      id: RecentVault.path(url),
       bookmark: try url.bookmarkData(options: options, includingResourceValuesForKeys: nil,
         relativeTo: nil))
-    save([entry] + entries.filter { $0.id != entry.id && $0.id != previous?.id })
+    let others = entries.filter { $0.id != entry.id && $0.id != previous?.id }
+    if let lastSelection, requested < lastSelection {
+      if !entries.contains(where: { $0.id == entry.id }) { save(others + [entry]) }
+      return
+    }
+    lastSelection = requested
+    save([entry] + others)
     defaults.set(entry.id, forKey: launchKey)
   }
 
@@ -69,6 +94,47 @@ struct RecentVault: Codable, Identifiable {
 
   func title(for entry: RecentVault) -> String {
     entries.contains { $0.id != entry.id && $0.name == entry.name } ? entry.id : entry.name
+  }
+}
+
+extension Library {
+  func restoreVault(from history: RecentVaults) {
+    guard root == nil, !locked else { return }
+    if let entry = history.takeLaunchVault() {
+      reopen(entry, history: history)
+    } else {
+      open(demo)
+    }
+  }
+
+  func reopen(_ entry: RecentVault, history: RecentVaults) {
+    guard !locked else { return }
+    let requested = ContinuousClock.now
+    loading = true
+    Task {
+      // A bookmark can point to a slow network volume or file provider.
+      do {
+        let url = try await Task.detached(priority: .userInitiated) { try entry.resolve() }.value
+        loading = false
+        openFolder(url, history: history, replacing: entry, requested: requested)
+      } catch {
+        loading = false
+        if root == nil { open(demo) }
+        self.error = "Could not reopen “" + entry.name
+          + "”. Choose Open vault… to locate the folder again."
+      }
+    }
+  }
+
+  func openFolder(
+    _ url: URL, history: RecentVaults, replacing entry: RecentVault? = nil,
+    requested: ContinuousClock.Instant = .now
+  ) {
+    open(url, report: entry == nil) { [weak self] in
+      do { try history.remember(url, replacing: entry, requested: requested) } catch {
+        self?.error = "Opened the vault, but could not remember it. " + error.localizedDescription
+      }
+    }
   }
 }
 

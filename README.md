@@ -27,6 +27,7 @@ Preparation generates the Swift bindings, Rust libraries and Xcode project. Repe
 ## Local workflows
 
 - **Vault options** in the sidebar opens a folder, switches back to the sample, refreshes the index, creates folders and opens Trash. Review the vault report for unavailable files, duplicate names and formats preserved without editing.
+- **Manage vaults** in Vault options shows the full path of each recent folder. Select a folder to switch vaults, or choose **Remove** to forget it without changing its files. Cairn reopens the last vault on launch. If that folder is unavailable, Cairn opens the sample and keeps the entry so you can try again.
 - **New note** or ⌘N accepts nested paths such as `Projects/Field trip`. Cairn creates missing directories. Search matches filenames and saved note text, including tags.
 - **Quick switcher** (⌘O) searches note names and folders. Type words in any order, such as `camp north`, to narrow the list. Use ↑ and ↓ then Return, or tap a result.
 - **Open today’s note** (⇧⌘D) opens `Daily/YYYY-MM-DD.md` using the device’s local date. Cairn creates the note with a date heading or your chosen template on first use. Opening it again leaves existing text intact.
