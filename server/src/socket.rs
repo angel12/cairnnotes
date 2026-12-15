@@ -25,6 +25,9 @@ pub(crate) const SOCKETS_PER_CREDENTIAL: usize = 32;
 /// Open sockets per share, across all of its credentials.
 pub(crate) const SOCKETS_PER_SHARE: usize = 256;
 
+/// How long a socket command waits for a request slot before it is refused.
+const SLOT_WAIT: Duration = Duration::from_secs(2);
+
 type Room = (String, String);
 pub struct Events {
     changes: broadcast::Sender<Arc<Room>>,
@@ -198,14 +201,13 @@ async fn serve(
                     notified = false;
                 }
                 // Commands share the HTTP request slots, so sockets cannot bypass load shedding.
-                let admitted = server
-                    .requests
-                    .try_acquire(&digest, PER_CREDENTIAL)
-                    .map(|mine| (mine, server.slots.clone().try_acquire_owned()));
-                let response = match admitted {
+                // A live edit waits briefly for a slot: clients treat a refusal as a failed edit.
+                let response = match server.requests.try_acquire(&digest, PER_CREDENTIAL) {
                     None => Err(Status::TOO_MANY_REQUESTS),
-                    Some((_, Err(_))) => Err(Status::SERVICE_UNAVAILABLE),
-                    Some((_mine, Ok(_slot))) => dispatch(&server, &room, &headers, cmd).await,
+                    Some(_mine) => match timeout(SLOT_WAIT, server.slots.clone().acquire_owned()).await {
+                        Ok(Ok(_slot)) => dispatch(&server, &room, &headers, cmd).await,
+                        _ => Err(Status::SERVICE_UNAVAILABLE),
+                    },
                 };
                 match response {
                     Ok(response) => {

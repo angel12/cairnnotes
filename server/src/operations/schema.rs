@@ -16,9 +16,10 @@ pub const AUDIT_KEEP: i64 = 10_000;
 /// authenticated callers and administrators did.
 pub const DENIALS_KEEP: i64 = 10_000;
 
-/// Whether an audit status records a refused caller (401, 403 or 429).
+/// Whether an audit status records a refused request (401, 403, 429 or a 507
+/// quota refusal, which an editor of a full share can repeat without limit).
 pub fn is_denial(status: u16) -> bool {
-    matches!(status, 401 | 403 | 429)
+    matches!(status, 401 | 403 | 429 | 507)
 }
 
 /// Creates the operations tables and triggers. Additive and idempotent.

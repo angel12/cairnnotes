@@ -81,7 +81,7 @@ Configure with a JSON file named by `CAIRN_QUOTAS`, applied atomically at startu
 ## Audit log
 
 `audit_v1(at, action, actor, share, status)` keeps the newest ~10,000 rows (older rows are
-pruned in batches of 256). Refusals (status 401, 403 or 429) go to `audit_denials_v1`, a
+pruned in batches of 256). Refusals (status 401, 403, 429 or 507) go to `audit_denials_v1`, a
 separate table with the same columns and its own ~10,000-row cap, so requests anyone can
 send never evict the record of what members and administrators did. `GET /ops/v1/audit`,
 `cairn_audit_rows` and the console show both tables merged, newest first. Rows come from:

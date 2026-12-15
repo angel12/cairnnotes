@@ -356,8 +356,9 @@ fn replace_grants(grants_path: &Path, original: &[u8], remaining: &[Grant]) -> R
         .file_name()
         .context("grants path has no file name")?
         .to_string_lossy();
+    // Zero-padded so names made in the same second still sort as text.
     let stamp = format!(
-        "{}-{}",
+        "{}-{:010}",
         file_stamp(now()),
         getrandom::u32().map_err(|e| anyhow::anyhow!("{e}"))?
     );
