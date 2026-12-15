@@ -334,6 +334,8 @@ private struct InkPageView<Pages: View>: View {
         x: x - size.width / (2 * scale), y: y - size.height / (2 * scale),
         width: size.width / scale, height: size.height / scale
       ).intersection(page.bounds)
+      // Typed so older Swift compilers need not choose between Double and CGFloat division.
+      let middle: CGFloat = max(0, size.height - 46) / 2
       VStack(spacing: 0) {
         ZStack {
           Color.secondary.opacity(0.09)
@@ -343,7 +345,7 @@ private struct InkPageView<Pages: View>: View {
             sheet(image, scale: scale)
               .position(
                 x: size.width / 2 + (page.width / 2 - x) * scale,
-                y: max(0, size.height - 46) / 2 + (page.height / 2 - y) * scale)
+                y: middle + (page.height / 2 - y) * scale)
           } else {
             ProgressView()
           }
