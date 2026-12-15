@@ -228,10 +228,14 @@ fn guarded<T>(operation: impl FnOnce() -> Result<T, Failure>) -> Result<T, Failu
     })
 }
 
-/// Comparisons a body diff may spend in `edit` before the unresolved part is
-/// applied as one replacement. Deterministic, so every device turns the same
-/// edit into the same operations. A complete rewrite of a 500 KB note takes
-/// about a second in a debug build and tens of milliseconds in release.
+/// Comparisons a body diff may spend in `edit`. Deterministic, so every device
+/// turns the same edit into the same operations. A character diff that does
+/// not fit, such as hundreds of scattered changes in a long note, is redone
+/// on words, which is far cheaper and still leaves unchanged words where a
+/// peer's concurrent edit expects them. Only what the word diff cannot resolve
+/// either is applied as one replacement. A complete rewrite of a 500 KB note
+/// takes a couple of seconds in a debug build and tens of milliseconds in
+/// release.
 const EDIT_DIFF_BUDGET: u64 = 5_000_000;
 
 fn edit_unguarded(state: &[u8], body: &str, name: &str) -> Result<Replica, Failure> {
@@ -252,8 +256,14 @@ fn apply_edit(doc: &Doc, body: &str, name: &str) -> Result<(), Failure> {
     }
     // Offsets and lengths are UTF-8 bytes (see `document`). Diff on
     // characters so no change splits a multibyte sequence.
-    let old = diff::chars(&previous.body);
-    let new = diff::chars(body);
+    let mut old = diff::chars(&previous.body);
+    let mut new = diff::chars(body);
+    let (mut ops, complete) = diff::diff_tokens_within(&old, &new, EDIT_DIFF_BUDGET);
+    if !complete {
+        old = diff::words(&previous.body);
+        new = diff::words(body);
+        ops = diff::diff_tokens(&old, &new, EDIT_DIFF_BUDGET);
+    }
     let span = |tokens: &[&str]| -> Result<u32, Failure> {
         let len: usize = tokens.iter().map(|t| t.len()).sum();
         u32::try_from(len).map_err(|e| Failure::Invalid {
@@ -261,7 +271,7 @@ fn apply_edit(doc: &Doc, body: &str, name: &str) -> Result<(), Failure> {
         })
     };
     let mut offset: u32 = 0;
-    for op in diff::diff_tokens(&old, &new, EDIT_DIFF_BUDGET) {
+    for op in ops {
         let removed = span(&old[op.old_range()])?;
         let inserted = &new[op.new_range()];
         match op.tag() {

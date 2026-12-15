@@ -150,6 +150,38 @@ struct Document<'a> {
     edge_items: Vec<Element<'a>>,
 }
 
+/// Every string value of an `id` key in one JSON object, repeated keys included.
+struct SpelledIds(Vec<String>);
+
+impl<'de> serde::Deserialize<'de> for SpelledIds {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = SpelledIds;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut ids = Vec::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "id" {
+                        if let serde_json::Value::String(id) = map.next_value()? {
+                            ids.push(id);
+                        }
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(SpelledIds(ids))
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
 /// What Cairn shows, plus where each shown element lives in the file.
 struct Scene {
     cards: Vec<(usize, CanvasCard)>,
@@ -217,12 +249,22 @@ impl<'a> Document<'a> {
         if self.node_items.len() > 2000 || self.edge_items.len() > 5000 {
             return Err(invalid("Canvas exceeds the display limit"));
         }
-        let ids = self
+        let mut ids: HashSet<String> = self
             .node_items
             .iter()
             .chain(&self.edge_items)
             .filter_map(|e| e.object.as_ref()?.fields.get::<String>("id"))
             .collect();
+        // An element Cairn cannot read as an object, such as one with a repeated
+        // key, still owns every `id` it spells.
+        for element in self.node_items.iter().chain(&self.edge_items) {
+            if element.object.is_none()
+                && let Ok(SpelledIds(found)) =
+                    serde_json::from_str(&self.source[element.span.clone()])
+            {
+                ids.extend(found);
+            }
+        }
         let mut shown = HashSet::new();
         let mut cards = Vec::new();
         for (i, element) in self.node_items.iter().enumerate() {

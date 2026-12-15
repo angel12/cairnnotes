@@ -119,6 +119,35 @@ fn over_budget_rewrites_stay_exact_and_converge() {
     assert!(ab.body.contains("appended"));
 }
 
+/// Hundreds of scattered changes in a long note are too many for the character
+/// diff. The word diff that replaces it must still leave unchanged words in
+/// place, so a peer's insert beside one of them stays beside it.
+#[test]
+fn scattered_edits_in_a_long_note_keep_concurrent_inserts_in_place() {
+    let words: Vec<String> = (0..20_000).map(|i| format!("w{i:05}")).collect();
+    let origin = edit(&[], &words.join(" "), "Note.md").unwrap();
+    let peer = edit(
+        &origin.bytes,
+        &origin.body.replace("w10000", "w10000 QQ"),
+        "Note.md",
+    )
+    .unwrap();
+    for (every, word) in [(50, "ZZ"), (40, "ZZZZ"), (20, "Z")] {
+        let mut changed = words.clone();
+        for i in (1..changed.len()).step_by(every) {
+            changed[i] = word.to_owned();
+        }
+        let body = changed.join(" ");
+        let local = edit(&origin.bytes, &body, "Note.md").unwrap();
+        assert_eq!(local.body, body);
+        let ab = merge(&local.bytes, &peer.bytes).unwrap();
+        let ba = merge(&peer.bytes, &local.bytes).unwrap();
+        assert_eq!(ab.body, ba.body);
+        assert!(ab.body.contains("w10000 QQ "), "every {every}");
+        assert_eq!(ab.body.len(), body.len() + 3, "every {every}");
+    }
+}
+
 /// Issue #81: every `edit` call writes with a fresh yrs client ID, so each
 /// call adds a client entry to the replica even when the text barely grows.
 /// This pins the measured cost (about 16 bytes per call) so a change in

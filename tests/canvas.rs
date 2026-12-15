@@ -283,3 +283,28 @@ fn pretty_printed_canvases_keep_their_layout() {
     );
     assert_eq!(inspect_canvas(&fresh).unwrap().cards.len(), 1);
 }
+
+/// An element with a repeated key cannot be read as an object, but a new card
+/// must still not take an ID it spells: connections may already name it.
+#[test]
+fn ids_of_unreadable_elements_stay_reserved() {
+    let source = r#"{"nodes":[{"id":"dup","id":"other","type":"text","text":"z","x":0,"y":0,"width":10,"height":10},{"id":"a","type":"text","text":"keep","x":0,"y":0,"width":10,"height":10}],"edges":[{"id":"e","fromNode":"a","toNode":"dup"}]}"#;
+    for id in ["dup", "other", "e"] {
+        let insert = CanvasChange::Insert {
+            id: id.into(),
+            kind: "text".into(),
+            content: "x".into(),
+            x: 0,
+            y: 0,
+        };
+        assert!(edit_canvas(source, insert).is_err(), "{id}");
+    }
+    let insert = CanvasChange::Insert {
+        id: "fresh".into(),
+        kind: "text".into(),
+        content: "x".into(),
+        x: 0,
+        y: 0,
+    };
+    assert!(edit_canvas(source, insert).is_ok());
+}

@@ -20,8 +20,14 @@ use std::ops::{Index, IndexMut, Range};
 /// `TextDiff::from_words`/`from_chars` without a deadline whenever the budget
 /// suffices.
 pub(crate) fn diff_tokens(old: &[&str], new: &[&str], budget: u64) -> Vec<DiffOp> {
+    diff_tokens_within(old, new, budget).0
+}
+
+/// As [`diff_tokens`], also reporting whether the budget sufficed. When it did
+/// not, some range was replaced whole instead of being diffed.
+pub(crate) fn diff_tokens_within(old: &[&str], new: &[&str], budget: u64) -> (Vec<DiffOp>, bool) {
     let mut work = Work { left: budget };
-    if old.len() > 100 || new.len() > 100 {
+    let ops = if old.len() > 100 || new.len() > 100 {
         let ih = IdentifyDistinct::<u32>::new(old, 0..old.len(), new, 0..new.len());
         capture(
             ih.old_lookup(),
@@ -32,7 +38,8 @@ pub(crate) fn diff_tokens(old: &[&str], new: &[&str], budget: u64) -> Vec<DiffOp
         )
     } else {
         capture(old, 0..old.len(), new, 0..new.len(), &mut work)
-    }
+    };
+    (ops, !work.exhausted())
 }
 
 /// Word tokens as `similar::TextDiff::from_words` splits them.
