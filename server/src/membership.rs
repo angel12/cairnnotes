@@ -61,9 +61,10 @@ pub fn access(
     Ok(role)
 }
 
+/// Logs a storage error; a busy or locked database is 503 so clients retry.
 fn internal(err: rusqlite::Error) -> Status {
     eprintln!("Storage error: {err}");
-    Status::INTERNAL_SERVER_ERROR
+    operations::sqlite_status(err)
 }
 
 /// A uniqueness violation is a genuine conflict; any other storage failure is

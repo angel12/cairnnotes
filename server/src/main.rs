@@ -282,8 +282,8 @@ impl Server {
             if headers.get("x-cairn-scope").and_then(|v| v.to_str().ok()) != Some("folder") {
                 return Err(Status::FORBIDDEN.into());
             }
-            let owner_hash = web::effective(db, share, &owner.token_hash)
-                .map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
+            let owner_hash =
+                web::effective(db, share, &owner.token_hash).map_err(operations::sqlite_status)?;
             let is_owner = bool::from(owner_hash.as_bytes().ct_eq(digest.as_bytes()));
             if headers.contains_key("x-cairn-checkpoint") && !is_owner {
                 return Err(Status::FORBIDDEN.into());
@@ -309,7 +309,7 @@ impl Server {
                     |row| row.get(0),
                 )
                 .optional()
-                .map_err(|_| Status::INTERNAL_SERVER_ERROR)?
+                .map_err(operations::sqlite_status)?
                 .ok_or(Status::FORBIDDEN)?;
             web::check_device(db, share, &parent)?;
             find(&parent)
@@ -347,6 +347,7 @@ impl Server {
                     &credential(&headers)?,
                     storage::Capability::from_headers(&headers),
                     None,
+                    1,
                 ));
             }
             let mut response = work(&mut db, share).map_err(operations::sqlite_status)?;
@@ -573,9 +574,12 @@ async fn next(
                 };
             seq
         };
-        storage::log_tracking(storage::record_access(db, &share, &digest, capability, Some(after)));
         let entry = db.query_row("SELECT id,seq,envelope FROM ops WHERE share=?1 AND seq>?2 ORDER BY seq LIMIT 1",
             params![share,after], |row| Ok((row.get::<_,String>(0)?,row.get::<_,i64>(1)?,row.get::<_,Vec<u8>>(2)?))).optional()?;
+        // Mid-download, write the confirmed cursor only every CURSOR_STRIDE envelopes
+        // instead of once per envelope; a caught-up client is always recorded.
+        let stride = if entry.is_some() { storage::CURSOR_STRIDE } else { 1 };
+        storage::log_tracking(storage::record_access(db, &share, &digest, capability, Some(after), stride));
         Ok(match entry {
             Some((id,seq,data)) => {
                 let mut response = ([("x-cairn-id",id),("x-cairn-sequence",seq.to_string()),("cache-control","no-store".to_owned())],data).into_response();

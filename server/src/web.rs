@@ -35,10 +35,10 @@ pub fn initialize(db: &Connection) -> rusqlite::Result<()> {
 pub fn check_device(db: &Connection, share: &str, hash: &str) -> Result<(), Status> {
     let denied:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM console_devices d
         LEFT JOIN console_users u ON u.id=d.user WHERE d.share=? AND d.hash=? AND coalesce(u.blocked,1)=1)",
-        params![share,hash],|r|r.get(0)).map_err(|_|Status::INTERNAL_SERVER_ERROR)?;
+        params![share,hash],|r|r.get(0)).map_err(crate::operations::sqlite_status)?;
     // A credential linked to a revoked native session stops at once.
     let denied = denied
-        || identity::revoked_link(db, share, hash).map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
+        || identity::revoked_link(db, share, hash).map_err(crate::operations::sqlite_status)?;
     if denied {
         Err(Status::FORBIDDEN)
     } else {

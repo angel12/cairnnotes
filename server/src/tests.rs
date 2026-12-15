@@ -968,3 +968,68 @@ async fn quotas_refuse_writes_with_507_over_http() {
     let encoded = base64::engine::general_purpose::STANDARD.encode([3; 30]);
     assert_eq!(send(&app, live(&encoded)).await.status, Status::OK);
 }
+
+#[test]
+fn busy_databases_answer_503_during_authorization() {
+    let path = std::env::temp_dir().join(format!("cairn-busy-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE ops (share TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL,
+           envelope BLOB NOT NULL, PRIMARY KEY(share,seq), UNIQUE(share,id)) STRICT;",
+    )
+    .unwrap();
+    initialize(&db).unwrap();
+    // Another connection holds an exclusive lock, as a long administrator write would.
+    let other = Connection::open(&path).unwrap();
+    other.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    db.busy_timeout(std::time::Duration::from_millis(10))
+        .unwrap();
+    let grants: Vec<Grant> = serde_json::from_value(standard()).unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(AUTHORIZATION, "Bearer stranger".parse().unwrap());
+    let failure = Server::authorize(&db, &grants, &headers, SHARE, false).unwrap_err();
+    assert_eq!(failure.status(), Status::SERVICE_UNAVAILABLE);
+    headers.insert("x-cairn-scope", "folder".parse().unwrap());
+    headers.insert(AUTHORIZATION, "Bearer owner".parse().unwrap());
+    let failure = Server::authorize(&db, &grants, &headers, FOLDER, false).unwrap_err();
+    assert_eq!(failure.status(), Status::SERVICE_UNAVAILABLE);
+    other.execute_batch("ROLLBACK").unwrap();
+    drop((db, other));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn downloads_record_the_cursor_per_page_not_per_envelope() {
+    let fixture = Fixture::new(&standard());
+    let server = Arc::new(Server::new(fixture.grants(), database()));
+    let app = router(server.clone());
+    let ids = ["a", "b", "c"].map(|c| c.repeat(32));
+    for id in &ids {
+        assert_eq!(append_op(&app, id, &[1; 40], None).await.status, Status::OK);
+    }
+    let next = |cursor: &str| {
+        Request::get(format!("/v1/shares/{SHARE}/next/{cursor}"))
+            .header(AUTHORIZATION, "Bearer reader")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let cursor = || -> i64 {
+        server
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT cursor FROM access_v1 WHERE credential=?1",
+                [hash("reader")],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(send(&app, next("start")).await.status, Status::OK);
+    assert_eq!(send(&app, next(&ids[0])).await.status, Status::OK);
+    assert_eq!(send(&app, next(&ids[1])).await.status, Status::OK);
+    assert_eq!(cursor(), 0, "mid-download envelopes do not each write");
+    assert_eq!(send(&app, next(&ids[2])).await.status, Status::NO_CONTENT);
+    assert_eq!(cursor(), 3, "a caught-up client is recorded");
+}
