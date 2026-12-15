@@ -79,6 +79,20 @@ with tempfile.TemporaryDirectory() as tmp:
         assert request(url, op, writer, body, expected="start") == (200, b"1")
         assert request(url, "ops/" + secrets.token_hex(16), writer, body, expected="start")[0] == 412
         assert request(url, op, writer, body + b"x")[0] == 409
+        # Replace permissions under a running server. Never continue with stale access.
+        original_grants = grants.read_bytes()
+        grants.write_text("{")
+        assert request(url, "next/start", writer)[0] == 503
+        assert request(url, op, writer, body)[0] == 503
+        grants.write_text(json.dumps([dict(grant(share, writer, True), folder_only=True)]))
+        assert request(url, "next/start", writer)[0] == 403
+        assert request(url, op, writer, body)[0] == 403
+        grants.write_text(json.dumps([grant(share, writer, False)]))
+        assert request(url, "next/start", writer)[0] == 200
+        assert request(url, op, writer, body)[0] == 403
+        grants.write_text("[]")
+        assert request(url, "next/start", writer)[0] == 403
+        grants.write_bytes(original_grants)
         assert request(url, "next/start", second, room=other)[0] == 204
         assert request(url, op, second, body, other) == (200, b"1")
     old = root / "old.sqlite"

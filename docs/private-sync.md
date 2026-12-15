@@ -2,6 +2,8 @@
 
 Cairn syncs a whole vault or one folder between separate local copies. Local editing works offline. Sync is manual. Start with disposable copies and independent backups. The protocol has not had an independent security review.
 
+For other people, create a [dedicated shared folder](shared-folders.md) with separate credentials and history.
+
 ## Pair two devices
 
 1. Set up a server and create a separate pairing code for each device as described below. Keep the recovery file offline. Anyone with a code has that device’s credentials and the share key.
@@ -12,7 +14,7 @@ Cairn syncs a whole vault or one folder between separate local copies. Local edi
 
 The app uses the volume identifier, file number and creation time to recognize a vault renamed on the same filesystem. Providers lacking these identifiers use a container-relative or provider path. Moving across volumes, reinstalling or restoring onto a new device can require pairing again. Open the moved vault’s sync settings to refresh its registered scope before connecting another vault.
 
-The app stores one connection per vault and checks for overlapping scopes on the device. **Disconnect device** removes its Keychain item and leaves files and encrypted history in place. Server access continues until the administrator revokes that token. Keep a separate backup of any unshared edits.
+The app stores multiple non-overlapping folder connections per vault. A whole-vault connection must stand alone. **Disconnect device** removes the selected connection from Keychain and leaves files and encrypted history in place. Server access continues until the administrator revokes that token. Keep a separate backup of any unshared edits.
 
 ### Conflicts, deletion and restore
 
@@ -42,7 +44,7 @@ mkdir -p "$HOME/.cairn-server"
 cargo run --locked -p cairn-server -- "$HOME/.cairn-server/log.sqlite" "$HOME/.cairn-admin/grants.json"
 ```
 
-The process listens on loopback by default. Keep the raw HTTP port private. Restart after replacing grants. Use `python3 deploy/pair.py revoke phone` to remove a device and distribute the updated grants file. Issue a replacement with `issue` and the original server URL. The server rejects an empty grants file. Stop the service if all devices are revoked. Revocation cannot retract existing keys or copies. To replace a compromised share key, provision a new share and database from verified local files.
+The process listens on loopback by default. Keep the raw HTTP port private. The current server reads grants on each request. Replace the file atomically. Use `python3 deploy/pair.py revoke phone` to remove a device and distribute the updated grants file. Issue a replacement with `issue` and the original server URL. An empty JSON array denies all devices. If the file is missing or malformed, requests fail until it is repaired. Revocation cannot retract existing keys or copies. To replace a compromised share key, provision a new share and database from verified local files.
 
 ### Docker Compose and HTTPS
 
@@ -56,7 +58,7 @@ docker compose -f deploy/compose.yaml up -d --build
 docker compose -f deploy/compose.yaml logs https cairn
 ```
 
-After updating grants, restart the cairn service. The Compose setup publishes only Caddy’s ports. The server uses plaintext HTTP on the internal network. Use a dedicated host or trusted Docker network and apply host-level capacity and access controls.
+To update grants, install a temporary file in deploy/config with the same ownership and permissions, then rename it over grants.json. The running service picks up the change on the next request. The Compose setup publishes only Caddy’s ports. The server uses plaintext HTTP on the internal network. Use a dedicated host or trusted Docker network and apply host-level capacity and access controls.
 
 ### Backup and recovery
 

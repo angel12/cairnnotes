@@ -43,6 +43,7 @@ enum VaultAction: String, Identifiable {
   }
   @Published var revision = UUID()
   @Published var anchor: String?
+  var syncGeneration = UUID()
   @Published var syncMessage: String?
   @Published var busy = false
   var locked: Bool { dirty || busy || loading }
@@ -107,6 +108,7 @@ enum VaultAction: String, Identifiable {
   }
 
   func saved(path: String, body: String) {
+    syncGeneration = UUID()
     index.saved(path: path, body: body)
     index.drafts.removeAll { $0.path == path }
   }
@@ -143,6 +145,7 @@ enum VaultAction: String, Identifiable {
 struct Workspace: View {
   @StateObject private var library = Library()
   @State private var picking = false
+  @Environment(\.scenePhase) private var scenePhase
   var body: some View {
     NavigationSplitView {
       List(selection: $library.selection) {
@@ -254,6 +257,9 @@ struct Workspace: View {
       do { library.open(try result.get(), report: true) } catch {
         library.error = error.localizedDescription
       }
+    }
+    .task(id: scenePhase == .active ? library.root : nil) {
+      if scenePhase == .active, let vault = library.root { await library.watchShares(vault) }
     }
     .task { if library.root == nil { library.open(library.demo) } }
     .sheet(item: $library.action, onDismiss: { prefix = "" }) { action in
