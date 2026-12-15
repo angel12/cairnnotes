@@ -179,6 +179,13 @@ def run(root):
     summary = json.loads(load.stdout)
     assert summary["ok"] and summary["ops_acknowledged"] == 100
 
+    # --keep never replaces a store: the restored directory above holds cairn.sqlite.
+    kept = (restored / "cairn.sqlite").read_bytes()
+    refused = subprocess.run([sys.executable, ROOT / "scripts" / "load-test.py", "--keep", restored],
+                             env=env, capture_output=True, text=True)
+    assert refused.returncode == 2 and "new or empty directory" in refused.stderr
+    assert (restored / "cairn.sqlite").read_bytes() == kept
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:

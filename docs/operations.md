@@ -97,7 +97,7 @@ share and compares each acknowledged envelope byte for byte and checks sequences
 strictly increasing. It cross-checks the server's `/ops/v1/status` (requests counted, zero
 errors, payload bytes) and prints a JSON summary with throughput and p50/p95/p99 append
 latency. It exits non-zero on any integrity failure, any 5xx, or a breached
-`--max-p95-ms`. `--keep DIR` keeps the store for inspection. Reference on a laptop debug
+`--max-p95-ms`. `--keep DIR` keeps the store (`cairn.sqlite`, `grants.json`) in `DIR` for inspection; `DIR` must be new or empty, and the script refuses anything else so it can never replace a real or restored store. Reference on a laptop debug
 build: ~1,200 appends/s, p95 ≈ 5 ms for 6 writers across 3 shares.
 
 ## Disaster recovery
