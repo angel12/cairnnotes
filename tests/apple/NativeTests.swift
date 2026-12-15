@@ -107,6 +107,29 @@ final class NativeTests: XCTestCase {
   }
 
   extension NativeTests {
+    @MainActor func testBlankNoteTapStartsEditing() throws {
+      let window = try XCTUnwrap(
+        UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first?.keyWindow)
+      let editor = SourceEditor.makeSource()
+      editor.frame = window.bounds
+      window.addSubview(editor)
+      defer { editor.removeFromSuperview() }
+      let point = CGPoint(x: editor.bounds.midX, y: editor.bounds.midY)
+      editor.isEditable = false
+      editor.handleNoteTap(at: point)
+      XCTAssertFalse(editor.isFirstResponder)
+      editor.isEditable = true
+      editor.activate = { _ in false }
+      editor.handleNoteTap(at: point)
+      XCTAssertTrue(editor.isFirstResponder)
+      editor.insertText("First line")
+      XCTAssertEqual(editor.text, "First line")
+      editor.resignFirstResponder()
+      editor.activate = { _ in true }
+      editor.handleNoteTap(at: point)
+      XCTAssertFalse(editor.isFirstResponder)
+    }
+
     @MainActor func testDictationResult() throws {
       let editor = SourceEditor.makeSource()
       let window = try XCTUnwrap(
