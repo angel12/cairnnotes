@@ -12,7 +12,6 @@ enum VaultAction: String, Identifiable {
   case quick = "Quick switcher"
   case capture = "Daily notes and templates"
   case note = "New note"
-  case ink = "New handwritten note"
   case folder = "New folder"
   case move = "Rename or move"
   case trash = "Trash"
@@ -70,6 +69,7 @@ enum VaultAction: String, Identifiable {
   @Published private(set) var selection: String? {
     didSet {
       if oldValue != selection {
+        newDrawing = nil
         inkJump = nil
         incomingNote = nil
         renamedNote = nil
@@ -295,7 +295,7 @@ enum VaultAction: String, Identifiable {
 
   func open(
     _ url: URL, select preferred: String? = nil, report: Bool = false, liveSync: Bool = false,
-    onFailure: ((Error) -> Void)? = nil, onOpened: (() async -> Void)? = nil
+    editNewDrawing: Bool = false, onFailure: ((Error) -> Void)? = nil, onOpened: (() async -> Void)? = nil
   ) {
     guard !locked, autosave() else { return }
     loading = true
@@ -380,6 +380,7 @@ enum VaultAction: String, Identifiable {
         anchor = nil
         inkJump = nil
         selection = chosen
+        newDrawing = editNewDrawing && selection == preferred ? preferred : nil
         revision = UUID()
         await onOpened?()
         if report { action = .report }
@@ -521,7 +522,8 @@ enum VaultAction: String, Identifiable {
   }
 
   func perform(
-    moving plan: MovePlan? = nil, _ work: @escaping @Sendable (VaultDisk) throws -> String?
+    moving plan: MovePlan? = nil, editNewDrawing: Bool = false,
+    _ work: @escaping @Sendable (VaultDisk) throws -> String?
   ) {
     guard let root, !locked, autosave() else { return }
     busy = true
@@ -538,7 +540,7 @@ enum VaultAction: String, Identifiable {
           WorkspaceSettings.moved(plan, root: root)
         }
         syncGeneration = UUID()
-        open(root, select: next)
+        open(root, select: next, editNewDrawing: editNewDrawing)
       } catch {
         busy = false
         self.error = error.localizedDescription
@@ -592,11 +594,6 @@ struct Workspace: View {
                   Image(systemName: "folder").foregroundStyle(.tint)
                 }
                 .contextMenu {
-                  Button("New handwritten note here") {
-                    library.search = ""
-                    prefix = node.id + "/"
-                    library.action = .ink
-                  }
                   Button("New note here") {
                     library.search = ""
                     prefix = node.id + "/"
@@ -806,7 +803,6 @@ struct Workspace: View {
       // No ProgressView here: menus draw it as a blank row. The sync poll puts the
       // percentage in syncMessage instead (Library.progressMessage).
       if let message = library.syncMessage { Text(message) }
-      Button("New handwritten note", systemImage: "pencil.and.scribble") { library.action = .ink }
       Button("New folder", systemImage: "folder.badge.plus") { library.action = .folder }
       Button("Refresh", systemImage: "arrow.clockwise") {
         library.open(root, select: library.selection)
@@ -948,7 +944,10 @@ struct VaultSheet: View {
   @ObservedObject var library: Library
   let action: VaultAction
   @State var name: String
+  @State private var handwritten = false
   @State private var template = ""
+  @State private var paper = InkDocument.Paper.blank
+  @State private var infiniteCanvas = false
   @State private var plan: MovePlan?
   @State private var previews: [String: [String]] = [:]
   @State private var reviewing = false
@@ -1014,14 +1013,35 @@ struct VaultSheet: View {
             }
           }
         default:
+          if action == .note {
+            Picker("Note type", selection: $handwritten) {
+              Text("Markdown").tag(false)
+              Text("Handwritten").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .onChange(of: handwritten) { _, _ in library.error = nil }
+          }
           TextField("Folder/Name", text: $name).onSubmit { submit() }
           Text("Use / for nested folders. Missing folders will be created.").foregroundStyle(
             .secondary)
           if action == .note {
-            Picker("Template", selection: $template) {
-              Text("Blank note").tag("")
-              ForEach(library.templates, id: \.self) {
-                Text($0).tag($0)
+            if handwritten {
+              Picker("Canvas size", selection: $infiniteCanvas) {
+                Text("Pages").tag(false)
+                Text("Infinite canvas").tag(true)
+              }.pickerStyle(.menu)
+              Picker("Paper template", selection: $paper) {
+                ForEach(InkDocument.Paper.allCases, id: \.self) { option in
+                  Text(option.title).tag(option)
+                }
+              }
+            } else {
+              Picker("Template", selection: $template) {
+                Text("Blank note").tag("")
+                ForEach(library.templates, id: \.self) {
+                  Text($0).tag($0)
+                }
               }
             }
           }
@@ -1103,14 +1123,13 @@ struct VaultSheet: View {
       }
       return
     }
-    if action == .ink {
+    if action == .note && handwritten {
       do {
         let path = try VaultDisk.inkPath(name)
         guard let root = library.root else { return }
         try SavedPair.requireInkAccess(root, path: path)
-        library.newDrawing = path
-        library.perform { disk in
-          try disk.createInk(path)
+        library.perform(editNewDrawing: true) { [paper, infiniteCanvas] disk in
+          try disk.createInk(path, paper: paper, infiniteCanvas: infiniteCanvas)
           return path
         }
       } catch { library.error = error.localizedDescription }
