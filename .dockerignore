@@ -7,3 +7,7 @@
 !server/Cargo.toml
 !server/src/
 !server/src/**
+!agent/
+!agent/Cargo.toml
+!agent/src/
+!agent/src/**

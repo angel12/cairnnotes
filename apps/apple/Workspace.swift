@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 enum VaultAction: String, Identifiable {
   case manageVaults = "Manage vaults"
+  case agents = "AI Agents"
   case graph = "Graph"
   case collections = "Canvas and Bases"
   case layouts = "Workspaces"
@@ -20,6 +21,34 @@ enum VaultAction: String, Identifiable {
 }
 
 @MainActor final class Library: ObservableObject {
+  #if os(macOS)
+    private static let windows = NSHashTable<Library>.weakObjects()
+    init() { Self.windows.add(self) }
+    static func agentReviewBlocked(_ root: URL, target: String) -> Bool {
+      let path = root.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+      let destination = linkKey(path: root.appending(path: target).resolvingSymlinksInPath().standardizedFileURL.path)
+      return windows.allObjects.contains { window in
+        guard let base = window.root else { return false }
+        let other = base.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        if window.locked || window.dirty {
+          return path.starts(with: other) || other.starts(with: path)
+        }
+        return window.index.drafts.contains { draft in
+          linkKey(path: base.appending(path: draft.path).resolvingSymlinksInPath().standardizedFileURL.path) == destination
+        }
+      }
+    }
+
+    func reloadAgentChange(_ root: URL, path: String) {
+      let changed = root.appending(path: path).resolvingSymlinksInPath().standardizedFileURL.pathComponents
+      for window in Self.windows.allObjects {
+        guard let base = window.root,
+          changed.starts(with: base.resolvingSymlinksInPath().standardizedFileURL.pathComponents)
+        else { continue }
+        window.open(base, select: window === self ? path : window.selection, liveSync: window !== self)
+      }
+    }
+  #endif
   @Published var capture = CaptureSettings() {
     didSet { templates = capture.templates(in: index.paths) }
   }
@@ -406,6 +435,10 @@ struct Workspace: View {
         ManageVaults(history: history, current: library.currentPath) { entry in
           library.reopen(entry, history: history)
         }
+      } else if action == .agents, let root = library.root {
+        #if os(macOS)
+          AgentSettings(library: library, root: root)
+        #endif
       } else if action == .graph {
         GraphView(library: library)
       } else if action == .collections, let root = library.root {
@@ -495,6 +528,9 @@ struct Workspace: View {
         library.action = .capture
       }
       Divider()
+      #if os(macOS)
+        Button("AI Agents…", systemImage: "person.badge.key") { library.action = .agents }
+      #endif
       Button("Private sync…", systemImage: "arrow.triangle.2.circlepath") { library.action = .sync }
         .disabled(library.dirty)
       if let message = library.syncMessage { Text(message) }

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import select
 import sqlite3
 import subprocess
 import tempfile
@@ -31,6 +32,13 @@ def host(database, admin):
             p.kill()
 
 
+# A standalone test host is assigned a random loopback port on each start.
+def code_for(url, code):
+    data = json.loads(base64.b64decode(code))
+    data["server"] = url
+    return base64.b64encode(json.dumps(data).encode()).decode() + "\n"
+
+
 def run(root, code, mode="sync"):
     return subprocess.check_output(["target/vault-sync-probe", root, mode],
                                    input=code, text=True, timeout=90)
@@ -51,12 +59,6 @@ with tempfile.TemporaryDirectory() as tmp:
     shutil.copytree("tests/fixtures/Vault", source/"Vault")
     (fresh/"Vault").mkdir(parents=True)
     (source/"Vault"/"Media.bin").write_bytes(os.urandom(5 * 1024 * 1024))
-    # A standalone test host is assigned a random loopback port on each start.
-    def code_for(url, code):
-        data = json.loads(base64.b64decode(code))
-        data["server"] = url
-        return base64.b64encode(json.dumps(data).encode()).decode() + "\n"
-
     missing = subprocess.run(["python3", "deploy/pair.py", "issue", "mac", "--directory", admin],
                              capture_output=True, text=True)
     assert missing.returncode == 2 and "Run init" in missing.stderr and "Traceback" not in missing.stderr
@@ -214,3 +216,126 @@ with tempfile.TemporaryDirectory() as tmp:
         manage("revoke", "owner")
         member(owner, first, "revoked")
     print("Shared folder passed: scope, viewer, promotion, mid-preview downgrade and revocation")
+
+# A headless device receives private snapshots from the actual Apple publisher.
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    admin, source, replica = root/"admin", root/"apple", root/"replica"
+    database = root/"headless.sqlite"
+    shutil.copytree("tests/fixtures/Vault", source/"Vault")
+    (source/"Vault"/"Media.bin").write_bytes(os.urandom(900_000))
+    (source/"Vault"/"Empty.md").touch()
+    first = pair(admin, "init", "apple", "http://127.0.0.1:47392")
+    with host(database, admin) as url:
+        writer = code_for(url, first)
+        viewer = subprocess.check_output(["python3", "deploy/pair.py", "issue", "agent",
+            "--viewer", "--directory", admin, "--server", url], text=True)
+        command = ["target/debug/cairn", "--replica", replica, "--json"]
+
+        def pull(code=viewer, failure=None):
+            result = subprocess.run([*command, "sync"], input=code, text=True,
+                                    capture_output=True, timeout=30)
+            assert code.strip() not in result.stdout + result.stderr
+            if failure:
+                assert result.returncode and failure in result.stderr, result.stderr
+                return result.stderr
+            assert result.returncode == 0, result.stderr
+            return json.loads(result.stdout)
+
+        pull(writer, "requires a private --viewer")
+        assert pull()["snapshot"] is None
+        run(source, writer)
+        initial = pull()
+        assert initial["status"] == "installed"
+        assert files(replica/"Vault") == files(source/"Vault")
+        assert pull()["status"] == "up to date"
+        assert not (replica/"Vault"/".obsidian").exists()
+        assert all(b"Trail journal" not in f.read_bytes() for f in (replica/".cairn").iterdir())
+        assert json.loads(subprocess.check_output([*command, "search", "sunrise"]))["paths"] == ["Welcome.md"]
+        with subprocess.Popen([*command, "mcp"], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True) as client:
+            def rpc(method, params, number=None):
+                data = dict(jsonrpc="2.0", method=method, params=params)
+                if number is not None:
+                    data["id"] = number
+                client.stdin.write(json.dumps(data) + "\n")
+                client.stdin.flush()
+                if number is not None:
+                    return json.loads(client.stdout.readline())["result"]
+
+            def read(number):
+                return rpc("tools/call", dict(name="note_read", arguments=dict(path="Welcome.md")),
+                           number)["structuredContent"]["body"]
+            try:
+                rpc("initialize", dict(protocolVersion="2025-11-25", capabilities={},
+                    clientInfo=dict(name="test", version="1")), 1)
+                rpc("notifications/initialized", {})
+                def ranked(number, query):
+                    return rpc("tools/call", dict(name="note_retrieve", arguments=dict(query=query, limit=1)),
+                               number)["structuredContent"]["hits"][0]
+
+                assert "sunrise" in read(2)
+                prior = ranked(20, "sunrise")
+                assert prior["path"] == "Welcome.md" and "sunrise" in prior["excerpt"]
+                (source/"Vault"/"Welcome.md").write_text("Updated in Cairn")
+                run(source, writer)
+                old = (replica/"Vault"/"Welcome.md").read_bytes()
+                (replica/"Vault"/"Welcome.md").write_text("local change")
+                pull(failure="changed locally")
+                assert read(3) == "local change"
+                (replica/"Vault"/"Welcome.md").write_bytes(old)
+                assert pull()["sequence"] > initial["sequence"]
+                assert read(4) == "Updated in Cairn"
+                latest = ranked(21, "Updated in Cairn")
+                assert latest["excerpt"] == "Updated in Cairn"
+                assert latest["revision"] != prior["revision"]
+                assert files(replica/"Vault") == files(source/"Vault")
+            finally:
+                client.stdin.close()
+                client.wait(timeout=5)
+        # A second sync must not race a polling process. Kill between polls to
+        # exercise startup from the persisted cursor without re-fetching history.
+        with subprocess.Popen([*command, "sync", "--watch", "1"], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True) as watcher:
+            try:
+                watcher.stdin.write(viewer)
+                watcher.stdin.close()
+                assert select.select([watcher.stdout], [], [], 10)[0]
+                assert json.loads(watcher.stdout.readline())["status"] == "up to date"
+                pull(failure="another sync")
+                (source/"Vault"/"New.md").write_text("published while watching")
+                run(source, writer)
+                for _ in range(10):
+                    assert select.select([watcher.stdout], [], [], 10)[0]
+                    if json.loads(watcher.stdout.readline())["status"] == "installed":
+                        break
+                assert files(replica/"Vault") == files(source/"Vault")
+            finally:
+                watcher.kill()
+        assert pull()["status"] == "up to date"
+        # A broken trailing record must not strand the preceding valid commit.
+        nested = source/"Vault"/"North"/"Trips"/"July.md"
+        nested.parent.mkdir()
+        nested.write_text("authenticated before a damaged record")
+        run(source, writer)
+        with sqlite3.connect(database) as con:
+            con.execute("INSERT INTO ops SELECT share, ?, max(seq)+1, ? FROM ops",
+                        (os.urandom(16).hex(), os.urandom(64)))
+        assert "Replica installed" in pull(failure="authentication")
+        assert files(replica/"Vault") == files(source/"Vault"), "good snapshot stranded"
+        assert "Replica up to date" in pull(failure="authentication")
+        with sqlite3.connect(database) as con:
+            con.execute("DELETE FROM ops WHERE seq=(SELECT max(seq) FROM ops)")
+        assert pull()["status"] == "up to date"
+        damaged = sorted((replica/".cairn").glob("0*"))[0]
+        original = damaged.read_bytes()
+        damaged.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        pull(failure="authentication")
+        damaged.write_bytes(original)
+        with sqlite3.connect(database) as con:
+            con.execute("DELETE FROM ops WHERE seq=(SELECT max(seq) FROM ops)")
+        pull(failure="lost the saved cursor")
+        subprocess.check_call(["python3", "deploy/pair.py", "revoke", "agent", "--directory", admin])
+        pull(failure="revoked")
+        assert files(replica/"Vault") == files(source/"Vault")
+    print("Headless replica passed: encrypted Apple snapshots, live MCP refresh, local edits, tampering, rollback and revocation")
