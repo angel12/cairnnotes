@@ -2,6 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum VaultAction: String, Identifiable {
+  case manageVaults = "Manage vaults"
   case graph = "Graph"
   case collections = "Canvas and Bases"
   case layouts = "Workspaces"
@@ -148,7 +149,8 @@ enum VaultAction: String, Identifiable {
   deinit { scope?.stopAccessingSecurityScopedResource() }
 
   func open(
-    _ url: URL, select preferred: String? = nil, report: Bool = false, liveSync: Bool = false
+    _ url: URL, select preferred: String? = nil, report: Bool = false, liveSync: Bool = false,
+    onOpened: (() -> Void)? = nil
   ) {
     guard !locked, autosave() else { return }
     loading = true
@@ -156,7 +158,10 @@ enum VaultAction: String, Identifiable {
     let isDemo = url == demo
     let install = (try? SyncIdentity.account(url)).flatMap { Self.installs[$0] }
     Task {
-      defer { loading = false }
+      defer {
+        loading = false
+        if root == nil && !isDemo { open(demo) }
+      }
       do {
         let result = try await Task.detached(priority: .userInitiated) {
           if isDemo && !FileManager.default.fileExists(atPath: url.path) {
@@ -212,6 +217,7 @@ enum VaultAction: String, Identifiable {
         { $0 }
         selection = choices.first(where: index.paths.contains)
         revision = UUID()
+        onOpened?()
         if report { action = .report }
       } catch {
         if scoped { url.stopAccessingSecurityScopedResource() }
@@ -257,6 +263,7 @@ struct Workspace: View {
   @AppStorage("cairn.graphKey") private var graphKey = "g"
   @AppStorage("cairn.layoutKey") private var layoutKey = "l"
   @AppStorage("cairn.boardKey") private var boardKey = "b"
+  @ObservedObject private var history = RecentVaults.shared
   @State private var picking = false
   @Environment(\.scenePhase) private var scenePhase
   var body: some View {
@@ -374,16 +381,25 @@ struct Workspace: View {
     }
     .preferredColorScheme(theme == "Light" ? .light : theme == "Dark" ? .dark : nil)
     .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
-      do { library.open(try result.get(), report: true) } catch {
+      do { openFolder(try result.get()) } catch {
         library.error = error.localizedDescription
       }
     }
     .task(id: scenePhase == .active ? library.root : nil) {
       if scenePhase == .active, let vault = library.root { await library.watchShares(vault) }
     }
-    .task { if library.root == nil { library.open(library.demo) } }
+    .task {
+      guard library.root == nil else { return }
+      if let entry = history.launchVault {
+        reopen(entry)
+      } else {
+        library.open(library.demo)
+      }
+    }
     .sheet(item: $library.action, onDismiss: { prefix = "" }) { action in
-      if action == .graph {
+      if action == .manageVaults {
+        ManageVaults(history: history, current: currentPath, open: reopen)
+      } else if action == .graph {
         GraphView(library: library)
       } else if action == .collections, let root = library.root {
         CollectionsView(library: library, root: root)
@@ -447,9 +463,38 @@ struct Workspace: View {
     }
   }
 
+  private var currentPath: String? { library.root?.standardizedFileURL.path }
+
+  private func openFolder(_ url: URL, replacing entry: RecentVault? = nil) {
+    library.open(url, report: entry == nil) {
+      do { try history.remember(url, replacing: entry) } catch {
+        library.error = "Opened the vault, but could not remember it. " + error.localizedDescription
+      }
+    }
+  }
+
+  private func reopen(_ entry: RecentVault) {
+    do { openFolder(try entry.resolve(), replacing: entry) } catch {
+      if library.root == nil { library.open(library.demo) }
+      library.error = "Could not reopen “" + entry.name + "”. Choose Open vault… to locate the folder again."
+    }
+  }
+
   @ViewBuilder private var vaultMenuItems: some View {
+    if !history.entries.isEmpty {
+      ForEach(history.entries) { entry in
+        Button(history.title(for: entry), systemImage: currentPath == entry.id ? "checkmark" : "folder") {
+          reopen(entry)
+        }
+        .disabled(currentPath == entry.id)
+      }
+      Divider()
+    }
+    Button("Manage vaults…", systemImage: "list.bullet") { library.action = .manageVaults }
     Button("Open vault…", systemImage: "folder") { picking = true }
-    Button("Sample vault", systemImage: "mountain.2") { library.open(library.demo) }
+    Button("Sample vault", systemImage: "mountain.2") {
+      library.open(library.demo) { history.useSampleOnLaunch() }
+    }
     if let root = library.root {
       Divider()
       ExploreButtons(library: library)
