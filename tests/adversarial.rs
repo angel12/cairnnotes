@@ -327,6 +327,48 @@ fn live_cursors_report_yrs_panics_as_invalid() {
     }
 }
 
+/// pulldown-cmark pads every row of a table to its header width before any
+/// event reaches the cell limit, including tables inside blockquotes and
+/// list items. A 1 MB note of wide quoted tables took seconds and gigabytes.
+#[test]
+fn nested_table_floods_finish() {
+    let containers = [
+        ("> ", "> "),
+        (">", ">"),
+        ("> > ", "> > "),
+        ("- ", "  "),
+        ("1. ", "   "),
+        ("> - ", ">   "),
+        ("- > ", "  > "),
+    ];
+    for (first, rest) in containers {
+        let mut source = String::new();
+        while source.len() < 1_000_000 {
+            source.push_str(&format!("{first}{}|\n", "|h".repeat(500)));
+            source.push_str(&format!("{rest}{}|\n", "|-".repeat(500)));
+            for _ in 0..520 {
+                source.push_str(&format!("{rest}x\n"));
+            }
+            source.push('\n');
+        }
+        let started = std::time::Instant::now();
+        let result = markdown_tables(&source);
+        assert!(result.tables.len() <= 1, "{first:?}");
+        assert!(
+            result
+                .notices
+                .iter()
+                .any(|n| n.starts_with("Stopped reading")),
+            "{first:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{first:?} took {:?}",
+            started.elapsed()
+        );
+    }
+}
+
 /// The classic alias bomb, as a base definition and as note frontmatter.
 #[test]
 fn yaml_alias_bombs_are_refused() {
