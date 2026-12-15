@@ -232,8 +232,10 @@ fn guarded<T>(operation: impl FnOnce() -> Result<T, Failure>) -> Result<T, Failu
 /// turns the same edit into the same operations. A character diff that does
 /// not fit, such as hundreds of scattered changes in a long note, is redone
 /// on words, which is far cheaper and still leaves unchanged words where a
-/// peer's concurrent edit expects them. Only what the word diff cannot resolve
-/// either is applied as one replacement. A complete rewrite of a 500 KB note
+/// peer's concurrent edit expects them. If that does not fit either and the
+/// word count is unchanged, as after replacing a word throughout, words are
+/// paired by position. Only what none of these resolves is applied as one
+/// replacement. A complete rewrite of a 500 KB note
 /// takes a couple of seconds in a debug build and tens of milliseconds in
 /// release.
 const EDIT_DIFF_BUDGET: u64 = 5_000_000;
@@ -262,7 +264,16 @@ fn apply_edit(doc: &Doc, body: &str, name: &str) -> Result<(), Failure> {
     if !complete {
         old = diff::words(&previous.body);
         new = diff::words(body);
-        ops = diff::diff_tokens(&old, &new, EDIT_DIFF_BUDGET);
+        let complete;
+        (ops, complete) = diff::diff_tokens_within(&old, &new, EDIT_DIFF_BUDGET);
+        // Replacing a word throughout a note changes too much for that as
+        // well, but moves nothing, so pairing words by position keeps the rest.
+        if !complete && old.len() == new.len() {
+            let paired = diff::diff_in_place(&old, &new);
+            if diff::unchanged(&paired) > diff::unchanged(&ops) {
+                ops = paired;
+            }
+        }
     }
     let span = |tokens: &[&str]| -> Result<u32, Failure> {
         let len: usize = tokens.iter().map(|t| t.len()).sum();

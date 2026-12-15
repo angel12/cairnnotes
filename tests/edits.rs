@@ -146,6 +146,24 @@ fn scattered_edits_in_a_long_note_keep_concurrent_inserts_in_place() {
         assert!(ab.body.contains("w10000 QQ "), "every {every}");
         assert_eq!(ab.body.len(), body.len() + 3, "every {every}");
     }
+    // Replacing a word throughout changes thousands of words and moves none.
+    let lines: Vec<String> = (0..2_000)
+        .map(|i| format!("line {i} the lake is calm and the lake is wide {i}"))
+        .collect();
+    let note = lines.join("\n");
+    let origin = edit(&[], &note, "Note.md").unwrap();
+    let peer = edit(
+        &origin.bytes,
+        &note.replace("line 1000 the", "line 1000 QQ the"),
+        "Note.md",
+    )
+    .unwrap();
+    let body = note.replace("lake", "LAKE");
+    let local = edit(&origin.bytes, &body, "Note.md").unwrap();
+    assert_eq!(local.body, body);
+    let ab = merge(&local.bytes, &peer.bytes).unwrap();
+    assert_eq!(ab.body, merge(&peer.bytes, &local.bytes).unwrap().body);
+    assert_eq!(ab.body, body.replace("line 1000 the", "line 1000 QQ the"));
 }
 
 /// Issue #81: every `edit` call writes with a fresh yrs client ID, so each

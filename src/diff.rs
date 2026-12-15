@@ -42,6 +42,47 @@ pub(crate) fn diff_tokens_within(old: &[&str], new: &[&str], budget: u64) -> (Ve
     (ops, !work.exhausted())
 }
 
+/// Pair tokens by position, for two sequences of the same length: a
+/// find-and-replace changes many words and moves none. Linear, and exact like
+/// any other alignment.
+pub(crate) fn diff_in_place(old: &[&str], new: &[&str]) -> Vec<DiffOp> {
+    debug_assert_eq!(old.len(), new.len());
+    let mut ops = Vec::new();
+    let mut start = 0;
+    while start < old.len() {
+        let same = old[start] == new[start];
+        let len = old[start..]
+            .iter()
+            .zip(&new[start..])
+            .take_while(|(a, b)| (a == b) == same)
+            .count();
+        ops.push(if same {
+            DiffOp::Equal {
+                old_index: start,
+                new_index: start,
+                len,
+            }
+        } else {
+            DiffOp::Replace {
+                old_index: start,
+                old_len: len,
+                new_index: start,
+                new_len: len,
+            }
+        });
+        start += len;
+    }
+    ops
+}
+
+/// Tokens the operations leave untouched.
+pub(crate) fn unchanged(ops: &[DiffOp]) -> usize {
+    ops.iter()
+        .filter(|op| op.tag() == similar::DiffTag::Equal)
+        .map(|op| op.old_range().len())
+        .sum()
+}
+
 /// Word tokens as `similar::TextDiff::from_words` splits them.
 pub(crate) fn words(text: &str) -> Vec<&str> {
     text.tokenize_words()
