@@ -1,6 +1,7 @@
-//! Large edits through the CRDT replica: pastes, rewrites and concurrent
-//! changes must stay fast and converge.
-use cairn::{edit, merge};
+//! Large edits through the CRDT replica and the three-way Markdown merge:
+//! pastes, rewrites and concurrent changes must stay fast, converge, and
+//! reach the same outcome on every device.
+use cairn::{edit, merge, merge_markdown};
 use std::time::{Duration, Instant};
 
 /// Deterministic pseudo-random prose with lines, multibyte characters and
@@ -116,4 +117,44 @@ fn over_budget_rewrites_stay_exact_and_converge() {
     let ba = merge(&right.bytes, &left.bytes).unwrap();
     assert_eq!(ab.body, ba.body);
     assert!(ab.body.contains("appended"));
+}
+
+/// Issue #85: the word diffs in `merge_markdown` used a 200 ms deadline, so a
+/// large note merged on a fast device and became a conflict copy on a slow
+/// one. With a work budget the outcome depends only on the three versions:
+/// scattered edits on a large note always merge, and a pair of rewrites
+/// always keeps a conflict copy, however long either takes.
+#[test]
+fn large_markdown_merges_do_not_depend_on_speed() {
+    let base = prose(8, 300_000);
+    let lines: Vec<&str> = base.split('\n').collect();
+    let mark = |every: usize, at: usize, tag: &str| {
+        lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                if i % every == at {
+                    format!("{l}{tag}")
+                } else {
+                    (*l).to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let local = mark(10, 0, " local");
+    let remote = mark(10, 5, " remote");
+    let merged = merge_markdown(&base, &local, &remote).expect("scattered edits merge");
+    assert_eq!(
+        merged.matches(" local").count(),
+        local.matches(" local").count()
+    );
+    assert_eq!(
+        merged.matches(" remote").count(),
+        remote.matches(" remote").count()
+    );
+    assert_eq!(merged.replace(" local", "").replace(" remote", ""), base);
+    let first = prose(9, 300_000);
+    let second = prose(10, 300_000);
+    assert_eq!(merge_markdown(&base, &first, &second), None);
 }
