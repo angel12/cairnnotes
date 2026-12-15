@@ -49,6 +49,13 @@ enum VaultAction: String, Identifiable {
         window.open(base, select: window === self ? path : window.selection, liveSync: window !== self)
       }
     }
+
+    /// Before the app exits, save every window's latest edit, or keep it as a draft.
+    static func autosaveAllWindows() {
+      for window in windows.allObjects { window.autosave() }
+    }
+
+    func windowAppeared() { Self.windows.add(self) }
   #endif
   @Published var capture = CaptureSettings() {
     didSet { templates = capture.templates(in: index.paths) }
@@ -90,6 +97,8 @@ enum VaultAction: String, Identifiable {
   var renamedNote: (from: String, to: String)?
   private var rebaseRetry: Task<Void, Never>?
   private var activeDraft: PendingEdit?
+  /// The window's editor, so leaving a note commits an open input-method composition first.
+  weak var composer: EditorSession?
   private(set) var resumeLiveSyncAt = ContinuousClock.now
 
   var draftText: String? {
@@ -109,13 +118,16 @@ enum VaultAction: String, Identifiable {
       canRebase: canRebase, completion: completion)
     dirty = true
     pipeline.schedule(disk: disk, path: path, original: original, text: text) { [weak self] in
-      self?.autosave()
+      self?.autosave(commit: false)
     }
   }
 
   // Navigation and scene changes must finish the latest edit before replacing the editor.
+  // They also commit text an input method is still composing, which is not staged until then.
+  // A typing pause (`commit: false`) leaves the composition alone and saves the text before it.
   @discardableResult
-  func autosave() -> Bool {
+  func autosave(commit: Bool = true) -> Bool {
+    if commit { composer?.commitComposition() }
     guard let edit = activeDraft else { return true }
     var data = Data(edit.text.utf8)
     var text = edit.text
@@ -149,7 +161,7 @@ enum VaultAction: String, Identifiable {
               }
               guard !Task.isCancelled else { return }
               self?.rebaseRetry = nil
-              self?.autosave()
+              self?.autosave(commit: false)
             }
           }
           return false
@@ -165,7 +177,8 @@ enum VaultAction: String, Identifiable {
       let links = noteLinks(source: edit.text)
       do {
         try edit.pipeline.flush()
-        let draft = VaultDisk.draft(edit.text, path: edit.path, original: edit.original)
+        let draft = VaultDisk.draft(
+          edit.text, path: edit.path, original: edit.original, session: edit.pipeline.session)
         if case NoteError.changed = error, !index.drafts.contains(where: { $0.path == draft.path })
         {
           self.error =
@@ -206,6 +219,21 @@ enum VaultAction: String, Identifiable {
     dirty = false
     selection = path
     return true
+  }
+
+  /// The window is closing. Save or keep the latest edit, then drop it: its
+  /// completion refers back to this library and the editor, and would keep both
+  /// alive (and agent reviews blocked) after the window has gone.
+  func windowClosed() {
+    if autosave() {
+      activeDraft = nil
+      rebaseRetry?.cancel()
+      rebaseRetry = nil
+    }
+    composer = nil
+    #if os(macOS)
+      Self.windows.remove(self)
+    #endif
   }
 
   @Published var loading = false
@@ -414,9 +442,12 @@ enum VaultAction: String, Identifiable {
     }
   }
 
+  /// `drawing` is a handwritten note being created: it opens in edit mode only if `work` succeeds.
   func perform(
-    moving plan: MovePlan? = nil, _ work: @escaping @Sendable (VaultDisk) throws -> String?
+    moving plan: MovePlan? = nil, newDrawing drawing: String? = nil,
+    _ work: @escaping @Sendable (VaultDisk) throws -> String?
   ) {
+    newDrawing = nil
     guard let root, !locked, autosave() else { return }
     busy = true
     Task {
@@ -432,6 +463,7 @@ enum VaultAction: String, Identifiable {
           WorkspaceSettings.moved(plan, root: root)
         }
         syncGeneration = UUID()
+        newDrawing = drawing
         open(root, select: next)
       } catch {
         busy = false
@@ -590,6 +622,10 @@ struct Workspace: View {
       }
     }
     .task { library.restoreVault(from: history) }
+    .onDisappear { library.windowClosed() }
+    #if os(macOS)
+      .onAppear { library.windowAppeared() }
+    #endif
     .sheet(item: $library.action, onDismiss: { prefix = "" }) { action in
       if action == .manageVaults {
         ManageVaults(history: history, current: library.currentPath) { entry in
@@ -997,8 +1033,7 @@ struct VaultSheet: View {
         let path = try VaultDisk.inkPath(name)
         guard let root = library.root else { return }
         try SavedPair.requireInkAccess(root, path: path)
-        library.newDrawing = path
-        library.perform { disk in
+        library.perform(newDrawing: path) { disk in
           try disk.createInk(path)
           return path
         }

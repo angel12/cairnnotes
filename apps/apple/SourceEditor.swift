@@ -78,6 +78,8 @@ import SwiftUI
       }
       func textDidChange(_ notification: Notification) {
         guard let view = notification.object as? NSTextView else { return }
+        // Uncommitted input-method text is not the user's text yet; it is staged on commit.
+        guard !view.hasMarkedText() else { return session.refresh() }
         text.wrappedValue = view.string
         session.refresh()
       }
@@ -147,6 +149,8 @@ import SwiftUI
         self.session = session
       }
       func textViewDidChange(_ view: UITextView) {
+        // Uncommitted input-method text is not the user's text yet; it is staged on commit.
+        guard view.markedTextRange == nil else { return session.refresh() }
         text.wrappedValue = view.text
         session.refresh()
       }
@@ -225,6 +229,20 @@ extension EditorSession {
       view.hasMarkedText()
     #else
       view.markedTextRange != nil
+    #endif
+  }
+
+  /// Keep text an input method is still composing, as if the user had confirmed it, and
+  /// report the buffer to the text delegate so it is staged. Used before leaving a note.
+  func commitComposition() {
+    guard liveComposing else { return }
+    #if os(macOS)
+      view.unmarkText()
+      view.inputContext?.discardMarkedText()
+      view.didChangeText()
+    #else
+      view.unmarkText()
+      view.delegate?.textViewDidChange?(view)
     #endif
   }
 

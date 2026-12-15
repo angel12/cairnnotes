@@ -64,20 +64,25 @@ struct VaultIndex {
       if !recoverDrafts {
         // A checkpoint can outlive the save it protected. Only outstanding
         // bytes require review. Leave the recovery files to their owner.
-        if (try? disk.file(draft.path).read()) != Data(draft.body.utf8) {
+        if (try? disk.file(draft.path).read()) != Data(draft.body.utf8),
+          !drafts.contains(where: { $0.path == draft.path })
+        {
           drafts.append(draft)
         }
         continue
       }
       do {
-        let path = try disk.recover(draft)
+        // Several windows can keep drafts for one note. Reopen the newest in
+        // place and recover the others as separate copies.
+        let separate = drafts.contains { $0.path == draft.path }
+        let path = try disk.recover(draft, separate: separate)
         restored.append(path)
         if path == draft.path {
           let current = try? disk.file(path).read(limit: Self.isInk(path) ? 16 * 1024 * 1024 : nil)
           if current != Data(draft.body.utf8) {
             drafts.append(draft)
           } else if Self.isInk(path) {
-            try disk.clear(path)
+            try disk.clear(path, session: draft.session)
           }
         }
       } catch {
