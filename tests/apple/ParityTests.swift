@@ -18,6 +18,10 @@ final class ParityTests: XCTestCase {
 
   func testGraphAndSearch() throws {
     var index = try VaultIndex(vault())
+    XCTAssertEqual(index.search("OR file:B"), ["B.md"])
+    XCTAssertEqual(index.search("file:B OR"), ["B.md"])
+    XCTAssertEqual(index.search("OR"), index.search("\"OR\""))
+    XCTAssertTrue(index.search("OR OR").isEmpty)
     XCTAssertEqual(index.search("links:B"), ["A.md", "C.md"])
     XCTAssertEqual(index.search("is:orphan OR tag:trips"), ["B.md", "D.md"])
     XCTAssertEqual(index.search("linkedby:A -file:C"), ["B.md"])
@@ -123,6 +127,13 @@ final class ParityTests: XCTestCase {
       source: String(decoding: bytes, as: UTF8.self), inputs: VaultIndex(disk).baseInputs(),
       selected: 0)
     XCTAssertEqual(definition.titles.first, "Notes")
+    XCTAssertEqual(definition.rows.count, 4)
+    let mixed = "views: [{type: cards}, {type: table, order: [file.name]}]"
+    XCTAssertEqual(try baseViews(source: mixed).map(\.supported), [false, true])
+    let index = try VaultIndex(disk)
+    let filtered = try baseTable(
+      source: "filters: 'file.hasTag(\"TRIPS\")'", inputs: index.baseInputs(), selected: 0)
+    XCTAssertEqual(filtered.rows.map(\.path), index.search("tag:trips"))
     XCTAssertEqual(try disk.file(base).read(), bytes)
     print("CAIRN_BOARD " + saved.base64EncodedString())
     print("CAIRN_BASE " + bytes.base64EncodedString())

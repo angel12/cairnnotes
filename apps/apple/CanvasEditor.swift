@@ -266,7 +266,7 @@ struct BoardView: View {
             to: CGPoint(x: end.x - 14 * cos(angle + delta), y: end.y - 14 * sin(angle + delta)))
         }
       }
-      context.stroke(line, with: .color(.secondary), lineWidth: 2)
+      context.stroke(line, with: .color(.secondary), lineWidth: max(2, 1 / zoom))
       context.draw(
         Text(wire.label).font(.caption),
         at: CGPoint(x: (start.x + end.x) / 2, y: (start.y + end.y) / 2 - 10))

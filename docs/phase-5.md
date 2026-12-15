@@ -16,7 +16,7 @@ Open **Canvas and Bases** (⌃⌘B). Select a file, or choose a format and enter
 
 Cairn accepts text, file, link and group cards with integer coordinates. It displays file paths and URLs as text. It draws straight connections with labels and destination arrows. File previews, group backgrounds, source arrowheads, edge colors and custom shapes are outside this subset. Saving can change JSON formatting and key order. Unknown fields and numeric values survive edits. Duplicate identifiers, unsupported node types, missing endpoints and out-of-range dimensions prevent editing. Limits include 16 MiB, 2,000 cards and 5,000 connections. Renaming a note does not rewrite Canvas references.
 
-**Bases.** Select a table, tap a column header to sort and use the column picker to restrict the text filter. Tap a row to open the note. New files start with a table of names and folders. Existing definitions are read-only. Sorting and filtering in the UI last until you close or switch the table. Edit YAML in Obsidian to persist a custom view.
+**Bases.** Cairn opens the first supported table. Choose another view, tap a column header to sort and use the column picker to restrict the text filter. Tap a row to open the note. New files start with a table of names and folders. Existing definitions are read-only. Sorting and filtering in the UI last until you close or switch the table. Edit YAML in Obsidian to persist a custom view. Use **Close and refresh vault** to pick up external changes, then reopen the table.
 
 ```yaml
 filters:
@@ -34,7 +34,7 @@ views:
         direction: DESC
 ```
 
-Rows come from readable Markdown notes. Supported fields include flat YAML properties, `file.name`, `file.path`, `file.ext`, `file.folder`, `file.tags` and `formula.name`. Views support order, multi-column sort, limits and filters. Expressions support comparisons, boolean operators, arithmetic, string concatenation, `if`, `file.inFolder`, `file.hasTag`, `.contains`, `.lower()` and `.upper()`. No plugin execution, grouped views, cards, maps, date arithmetic or inline property editing. Unknown settings produce notices. An unsupported filter or expression can prevent a table from loading. Limits include 256 KiB definitions, 64 KiB property blocks, 64 columns, 20,000 matching rows and bounded evaluation depth and work.
+Rows come from readable Markdown notes. Supported fields include flat YAML properties, `file.name`, `file.path`, `file.ext`, `file.folder`, `file.tags` and `formula.name`. Folder filters ignore case, accept a trailing slash and include subfolders. An empty folder means the vault root. Tag filters match nested tags and ignore case. The tags column displays the # prefix. Views support order, multi-column sort, limits and filters. Missing sort directions default to ascending. A zero limit leaves the result uncapped within the safety limits. Expressions support comparisons, boolean operators, arithmetic, string concatenation, `if`, `file.inFolder`, `file.hasTag`, `.contains`, `.lower()` and `.upper()`. No plugin execution, grouped views, cards, maps, date arithmetic or inline property editing. Unknown settings produce notices. An unsupported filter or expression can prevent a table from loading. Limits include 256 KiB definitions, 64 KiB property blocks, 64 columns, 20,000 matching rows, 500,000 cells and 16 MiB of row data. Cairn compiles each expression once per query and limits work across the whole table, including intermediate results.
 
 ## Reading view
 
@@ -46,7 +46,7 @@ Inline dollar math and double-dollar blocks use native text for numeric scripts,
 
 **Bookmarks and workspaces** (⌃⌘L) saves note paths, searches, and named sets of tabs, reference note, selection and search text. Missing notes are skipped when loading a layout. Bookmarks do not follow renames. These preferences stay on this device, separate from Obsidian settings. Choose System, Light or Dark and assign different Control-Command letters to the three new workspace shortcuts. Theme and shortcuts apply across vaults.
 
-Search supports uppercase `OR` between groups of terms, `links:Camp` for outgoing targets, `linkedby:Welcome` for incoming sources and `is:orphan` for notes with no indexed incoming or outgoing links. Quoted "OR" searches for the word. Link filters match parts of resolved paths. No nested boolean expressions or regular expressions.
+Search supports uppercase `OR` between groups of terms, `links:Camp` for outgoing targets, `linkedby:Welcome` for incoming sources and `is:orphan` for notes with no indexed incoming or outgoing links. Quoted "OR" or a standalone OR searches for the word. Empty groups beside OR are ignored. Link filters match parts of resolved paths. No nested boolean expressions or regular expressions.
 
 ## Comparison and checks
 

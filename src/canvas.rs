@@ -247,13 +247,21 @@ pub fn edit_canvas(source: &str, change: CanvasChange) -> Result<String, Failure
             height,
         } => {
             let i = index(&id)?;
+            let card = &scene.cards[i];
+            if card.caption == content && card.width == width && card.height == height {
+                return Ok(source.into());
+            }
             let n = &mut doc.nodes[i];
             n.set(caption(&scene.cards[i].kind)?, content)?;
             n.set("width", width)?;
             n.set("height", height)?;
         }
         CanvasChange::Move { id, x, y } => {
-            let n = &mut doc.nodes[index(&id)?];
+            let i = index(&id)?;
+            if scene.cards[i].x == x && scene.cards[i].y == y {
+                return Ok(source.into());
+            }
+            let n = &mut doc.nodes[i];
             n.set("x", x)?;
             n.set("y", y)?;
         }
@@ -275,6 +283,8 @@ pub fn edit_canvas(source: &str, change: CanvasChange) -> Result<String, Failure
         CanvasChange::Remove { id } => {
             if let Ok(i) = index(&id) {
                 doc.nodes.remove(i);
+            } else if !scene.wires.iter().any(|w| w.id == id) {
+                return Err(invalid("Connection unavailable"));
             }
             let mut wires = scene.wires.iter();
             doc.edges.retain(|_| {
@@ -300,6 +310,27 @@ mod tests {
     #[test]
     fn preserves_unknown_and_removes_incident_edges() {
         let original = r#"{"nodes":[{"id":"a","type":"text","text":"x","x":4,"y":7,"width":50,"height":50,"meta":{"key":987654321987654321987654321}}],"custom":[1.0000]}"#;
+        assert_eq!(
+            edit_canvas(
+                original,
+                CanvasChange::Move {
+                    id: "a".into(),
+                    x: 4,
+                    y: 7
+                }
+            )
+            .unwrap(),
+            original
+        );
+        assert!(
+            edit_canvas(
+                original,
+                CanvasChange::Remove {
+                    id: "unknown".into()
+                }
+            )
+            .is_err()
+        );
         let changed = edit_canvas(
             original,
             CanvasChange::Move {

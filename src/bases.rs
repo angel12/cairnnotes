@@ -49,6 +49,7 @@ struct View {
 #[derive(Deserialize)]
 struct Sort {
     property: String,
+    #[serde(default)]
     direction: String,
 }
 type Query<T> = Result<T, String>;
@@ -56,6 +57,7 @@ type Query<T> = Result<T, String>;
 fn display(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
+        Value::Number(n) if n.is_f64() => n.as_f64().unwrap_or_default().to_string(),
         Value::Number(n) => n.to_string(),
         Value::Bool(b) => b.to_string(),
         Value::Sequence(s) => s.iter().map(display).collect::<Vec<_>>().join(", "),
@@ -106,7 +108,12 @@ fn split<'a>(s: &'a str, ops: &[&'static str]) -> Query<Option<(&'a str, &'stati
             }
             _ if depth == 0 => {
                 if let Some(&op) = ops.iter().find(|&&op| s[i..].starts_with(op)) {
-                    if op == "-" && (i == 0 || s[..i].trim_end().ends_with(['+', '-', '*', '/'])) {
+                    if op == "-"
+                        && (i == 0
+                            || s[..i]
+                                .trim_end()
+                                .ends_with(['+', '-', '*', '/', '<', '>', '=', '!']))
+                    {
                         continue;
                     }
                     found = Some((&s[..i], op, &s[i + op.len()..]));
@@ -121,14 +128,109 @@ fn split<'a>(s: &'a str, ops: &[&'static str]) -> Query<Option<(&'a str, &'stati
     Ok(found)
 }
 
+// Compile once per distinct expression per query. Parsing depth and argument
+// count bound the number of passes over any single byte, even on invalid input.
+enum Expr {
+    Literal(Value),
+    Property(String),
+    Unary(char, Box<Self>),
+    Binary(&'static str, Box<Self>, Box<Self>),
+    Call(String, Vec<Self>),
+}
+impl Expr {
+    fn parse(source: &str, depth: usize) -> Query<Self> {
+        let s = source.trim();
+        if s.is_empty() || depth > 24 || s.len() > 4096 {
+            return Err("Invalid or overly complex expression".into());
+        }
+        let child = |part: &str| Self::parse(part, depth + 1).map(Box::new);
+        for ops in [
+            &["||"][..],
+            &["&&"],
+            &["==", "!=", ">=", "<=", ">", "<"],
+            &["+", "-"],
+            &["*", "/"],
+        ] {
+            if let Some((a, op, b)) = split(s, ops)? {
+                return Ok(Self::Binary(op, child(a)?, child(b)?));
+            }
+        }
+        if let Some(op @ ('!' | '-')) = s.chars().next() {
+            return Ok(Self::Unary(op, child(&s[1..])?));
+        }
+        if s.starts_with(['"', '\'']) {
+            return serde_yaml_ng::from_str::<String>(s)
+                .map(|v| Self::Literal(v.into()))
+                .map_err(|_| "Invalid quoted string".into());
+        }
+        if let Some((name, tail)) = s.strip_suffix(')').and_then(|v| v.split_once('(')) {
+            if name.is_empty() {
+                return Self::parse(tail, depth + 1);
+            }
+            let mut rest = tail;
+            let mut args = Vec::new();
+            while let Some((a, _, b)) = split(rest, &[","])? {
+                if args.len() >= 2 {
+                    return Err("Too many arguments".into());
+                }
+                args.push(Self::parse(b, depth + 1)?);
+                rest = a;
+            }
+            if !rest.trim().is_empty() {
+                args.push(Self::parse(rest, depth + 1)?);
+            }
+            if let Some((base, method)) = name.rsplit_once('.')
+                && matches!(method, "lower" | "upper" | "contains")
+            {
+                args.push(Self::parse(base, depth + 1)?);
+                args.reverse();
+                return Ok(Self::Call(method.into(), args));
+            }
+            args.reverse();
+            return Ok(Self::Call(name.into(), args));
+        }
+        match s {
+            "true" | "false" | "null" => serde_yaml_ng::from_str(s)
+                .map(Self::Literal)
+                .map_err(|_| "Invalid literal".into()),
+            _ if s.parse::<f64>().is_ok() => serde_yaml_ng::from_str(s)
+                .map(Self::Literal)
+                .map_err(|_| "Invalid number".into()),
+            _ if s.chars().all(|c| c.is_alphanumeric() || "._".contains(c)) => {
+                Ok(Self::Property(s.into()))
+            }
+            _ => Err(format!("Unsupported expression {s}")),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Work {
+    parsed: BTreeMap<String, std::rc::Rc<Expr>>,
+    nodes: usize,
+    bytes: usize,
+}
+impl Work {
+    fn charge(&mut self, bytes: usize) -> Query<()> {
+        self.nodes += 1;
+        self.bytes += bytes;
+        if self.nodes > 2_000_000 || self.bytes > 128 * 1024 * 1024 {
+            return Err("Table work limit exceeded. Narrow the query.".into());
+        }
+        Ok(())
+    }
+}
+
 struct Row<'a> {
     input: &'a BaseInput,
     props: Value,
     defs: &'a Definition,
     steps: usize,
+    work: &'a mut Work,
 }
 impl Row<'_> {
     fn property(&mut self, key: &str, depth: usize) -> Query<Value> {
+        self.work.charge(key.len())?;
         if let Some(name) = key.strip_prefix("formula.") {
             let body = self
                 .defs
@@ -155,9 +257,13 @@ impl Row<'_> {
                 .and_then(|x| x.to_str())
                 .unwrap_or_default()
                 .into(),
-            "file.tags" => {
-                Value::Sequence(self.input.tags.iter().cloned().map(Value::from).collect())
-            }
+            "file.tags" => Value::Sequence(
+                self.input
+                    .tags
+                    .iter()
+                    .map(|t| Value::from(format!("#{t}")))
+                    .collect(),
+            ),
             k if k.starts_with("file.") => return Err(format!("Unsupported field {k}")),
             _ => self
                 .props
@@ -165,14 +271,25 @@ impl Row<'_> {
                 .cloned()
                 .unwrap_or(Value::Null),
         };
+        self.work.charge(display(&value).len())?;
         Ok(value)
     }
     fn value(&mut self, v: &Value, depth: usize) -> Query<Value> {
+        self.work.charge(0)?;
         if depth > 24 {
             return Err("Filter nesting limit".into());
         }
         match v {
-            Value::String(s) => self.expr(s, depth + 1),
+            Value::String(s) => {
+                let expr = if let Some(parsed) = self.work.parsed.get(s) {
+                    parsed.clone()
+                } else {
+                    let parsed = std::rc::Rc::new(Expr::parse(s, 0)?);
+                    self.work.parsed.insert(s.clone(), parsed.clone());
+                    parsed
+                };
+                self.expr(&expr, depth + 1)
+            }
             Value::Bool(_) | Value::Number(_) => Ok(v.clone()),
             Value::Mapping(m) if m.len() == 1 => {
                 let (k, items) = m.iter().next().ok_or("Empty filter")?;
@@ -191,23 +308,28 @@ impl Row<'_> {
             _ => Err("Unsupported filter or formula".into()),
         }
     }
-    fn expr(&mut self, source: &str, depth: usize) -> Query<Value> {
+    fn expr(&mut self, expr: &Expr, depth: usize) -> Query<Value> {
         self.steps += 1;
-        let s = source.trim();
-        if depth > 24 || self.steps > 1024 || s.len() > 4096 {
+        self.work.charge(0)?;
+        if depth > 32 || self.steps > 1024 {
             return Err("Formula cycle or complexity limit".into());
         }
-        for ops in [
-            &["||"][..],
-            &["&&"],
-            &["==", "!=", ">=", "<=", ">", "<"],
-            &["+", "-"],
-            &["*", "/"],
-        ] {
-            if let Some((a, op, b)) = split(s, ops)? {
+        let result = match expr {
+            Expr::Literal(v) => v.clone(),
+            Expr::Property(name) => return self.property(name, depth),
+            Expr::Unary(op, x) => {
+                let value = self.expr(x, depth + 1)?;
+                if *op == '!' {
+                    (!boolean(&value)?).into()
+                } else {
+                    value.as_f64().map(|v| Value::from(-v)).unwrap_or_default()
+                }
+            }
+            Expr::Binary(op, a, b) => {
+                let op = *op;
                 let a = self.expr(a, depth + 1)?;
                 let b = self.expr(b, depth + 1)?;
-                return Ok(match op {
+                match op {
                     "||" => (boolean(&a)? || boolean(&b)?).into(),
                     "&&" => (boolean(&a)? && boolean(&b)?).into(),
                     "==" => (a == b).into(),
@@ -235,105 +357,104 @@ impl Row<'_> {
                         };
                         if n.is_finite() { n.into() } else { Value::Null }
                     }
-                });
-            }
-        }
-        if let Some(rest) = s.strip_prefix('!') {
-            return Ok((!boolean(&self.expr(rest, depth + 1)?)?).into());
-        }
-        if s.starts_with(['"', '\'']) {
-            return serde_yaml_ng::from_str::<String>(s)
-                .map(Value::String)
-                .map_err(|_| "Invalid quoted string".into());
-        }
-        if let Some((function, tail)) = s.strip_suffix(')').and_then(|v| v.split_once('(')) {
-            if function.is_empty() {
-                return self.expr(tail, depth + 1);
-            }
-            let mut args = Vec::new();
-            let mut rest = tail;
-            while let Some((a, _, b)) = split(rest, &[","])? {
-                args.push(self.expr(b, depth + 1)?);
-                rest = a;
-            }
-            if !rest.trim().is_empty() {
-                args.push(self.expr(rest, depth + 1)?);
-            }
-            args.reverse();
-            return Ok(match (function, args.as_slice()) {
-                ("if", [c, a, b]) => {
-                    if boolean(c)? {
-                        a.clone()
-                    } else {
-                        b.clone()
-                    }
                 }
-                ("file.inFolder", [Value::String(folder)]) => self
-                    .input
-                    .path
-                    .starts_with(&format!("{}/", folder.trim_end_matches('/')))
-                    .into(),
-                ("file.hasTag", [Value::String(tag)]) => self
-                    .input
-                    .tags
+            }
+            Expr::Call(function, params) => {
+                let args = params
                     .iter()
-                    .any(|t| t == tag.trim_start_matches('#'))
-                    .into(),
-                (f, [v]) if f.ends_with(".contains") => {
-                    let left = self.expr(&f[..f.len() - 9], depth + 1)?;
-                    match left {
+                    .map(|p| self.expr(p, depth + 1))
+                    .collect::<Query<Vec<_>>>()?;
+                match (function.as_str(), args.as_slice()) {
+                    ("if", [c, a, b]) => {
+                        if boolean(c)? {
+                            a.clone()
+                        } else {
+                            b.clone()
+                        }
+                    }
+                    ("file.inFolder", [Value::String(folder)]) => {
+                        let folder = crate::link_key(folder.trim_matches('/'));
+                        (folder.is_empty()
+                            || crate::link_key(&self.input.path).starts_with(&format!("{folder}/")))
+                        .into()
+                    }
+                    ("file.hasTag", [Value::String(tag)]) => {
+                        let tag = crate::link_key(tag.trim_start_matches('#'));
+                        let prefix = format!("{tag}/");
+                        self.input
+                            .tags
+                            .iter()
+                            .any(|t| {
+                                let key = crate::link_key(t);
+                                key == tag || key.starts_with(&prefix)
+                            })
+                            .into()
+                    }
+                    ("contains", [left, v]) => match left {
                         Value::Sequence(items) => items.contains(v),
-                        _ => display(&left).contains(&display(v)),
+                        _ => display(left).contains(&display(v)),
                     }
-                    .into()
+                    .into(),
+                    ("upper", [v]) => display(v).to_uppercase().into(),
+                    ("lower", [v]) => display(v).to_lowercase().into(),
+                    _ => return Err(format!("Unsupported function {function}")),
                 }
-                (f, []) if f.ends_with(".lower") || f.ends_with(".upper") => {
-                    let text = display(&self.expr(&f[..f.len() - 6], depth + 1)?);
-                    if f.ends_with(".lower") {
-                        text.to_lowercase()
-                    } else {
-                        text.to_uppercase()
-                    }
-                    .into()
-                }
-                _ => return Err(format!("Unsupported function {function}")),
-            });
-        }
-        match s {
-            "true" => Ok(true.into()),
-            "false" => Ok(false.into()),
-            "null" => Ok(Value::Null),
-            _ if s.parse::<f64>().is_ok() => {
-                serde_yaml_ng::from_str(s).map_err(|_| "Invalid number".into())
             }
-            _ if !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || "._".contains(c)) => {
-                self.property(s, depth)
-            }
-            _ => Err(format!("Unsupported expression {s}")),
-        }
+        };
+        self.work.charge(display(&result).len())?;
+        Ok(result)
     }
 }
 
+#[derive(uniffi::Record, Debug)]
+pub struct BaseViewInfo {
+    pub title: String,
+    pub supported: bool,
+}
+impl Definition {
+    fn parse(source: &str) -> Query<Self> {
+        if source.len() > 262144 {
+            return Err("Base exceeds 256 KiB".into());
+        }
+        let mut def: Definition = serde_yaml_ng::from_str(source).map_err(|e| e.to_string())?;
+        if def.views.is_empty() {
+            def.views.push(View::default());
+        }
+        Ok(def)
+    }
+    fn choices(&self) -> Vec<BaseViewInfo> {
+        self.views
+            .iter()
+            .enumerate()
+            .map(|(i, v)| BaseViewInfo {
+                title: if v.name.is_empty() {
+                    format!("View {}", i + 1)
+                } else {
+                    v.name.clone()
+                },
+                supported: v.kind.is_empty() || v.kind == "table",
+            })
+            .collect()
+    }
+}
+#[uniffi::export]
+pub fn base_views(source: &str) -> Result<Vec<BaseViewInfo>, Failure> {
+    Definition::parse(source)
+        .map(|d| d.choices())
+        .map_err(|reason| Failure::Invalid { reason })
+}
+
 fn query(source: &str, inputs: Vec<BaseInput>, selected: u32) -> Query<TableResult> {
-    if source.len() > 262144 {
-        return Err("Base exceeds 256 KiB".into());
-    }
-    let mut def: Definition = serde_yaml_ng::from_str(source).map_err(|e| e.to_string())?;
-    if def.views.is_empty() {
-        def.views.push(View::default());
-    }
-    let titles = def
-        .views
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            if v.name.is_empty() {
-                format!("View {}", i + 1)
-            } else {
-                v.name.clone()
+    let mut def = Definition::parse(source)?;
+    for view in &mut def.views {
+        for sort in &mut view.sort {
+            sort.direction.make_ascii_uppercase();
+            if sort.direction.is_empty() {
+                sort.direction = "ASC".into();
             }
-        })
-        .collect();
+        }
+    }
+    let titles = def.choices().into_iter().map(|v| v.title).collect();
     let view = def.views.get(selected as usize).ok_or("View unavailable")?;
     let mut notices: Vec<_> = def
         .extra
@@ -367,7 +488,9 @@ fn query(source: &str, inputs: Vec<BaseInput>, selected: u32) -> Query<TableResu
     let mut data = Vec::new();
     let mut bytes = 0;
     let mut skipped = 0;
+    let mut work = Work::default();
     for input in inputs {
+        work.charge(input.path.len() + input.header.len())?;
         let props = if input.header.is_empty() {
             Value::Null
         } else {
@@ -388,6 +511,7 @@ fn query(source: &str, inputs: Vec<BaseInput>, selected: u32) -> Query<TableResu
             props,
             defs: &def,
             steps: 0,
+            work: &mut work,
         };
         let mut keep = true;
         for filter in [&def.filters, &view.filters] {
@@ -398,6 +522,9 @@ fn query(source: &str, inputs: Vec<BaseInput>, selected: u32) -> Query<TableResu
         if !keep {
             continue;
         }
+        if data.len() >= 20000 || (data.len() + 1) * columns.len() > 500_000 {
+            return Err("Table too large. Narrow the filter.".into());
+        }
         let keys = view
             .sort
             .iter()
@@ -407,9 +534,11 @@ fn query(source: &str, inputs: Vec<BaseInput>, selected: u32) -> Query<TableResu
             .iter()
             .map(|k| row.property(k, 0).map(|v| display(&v)))
             .collect::<Query<Vec<_>>>()?;
-        bytes += cells.iter().map(String::len).sum::<usize>()
+        bytes += input.path.len()
+            + columns.len() * 4
+            + cells.iter().map(String::len).sum::<usize>()
             + keys.iter().map(|k| display(k).len()).sum::<usize>();
-        if bytes > 16 * 1024 * 1024 || data.len() >= 20000 {
+        if bytes > 16 * 1024 * 1024 {
             return Err("Table too large. Narrow the filter.".into());
         }
         data.push((
@@ -440,7 +569,7 @@ fn query(source: &str, inputs: Vec<BaseInput>, selected: u32) -> Query<TableResu
     });
     let rows = data
         .into_iter()
-        .take(view.limit.unwrap_or(usize::MAX))
+        .take(view.limit.filter(|n| *n > 0).unwrap_or(usize::MAX))
         .map(|(_, r)| r)
         .collect();
     Ok(TableResult {
@@ -497,8 +626,8 @@ views:
 "##;
         let table = query(def, notes(), 0).unwrap();
         assert_eq!(table.rows.len(), 2);
-        assert_eq!(table.rows[0].cells, ["B", "30.0", "bulk"]);
-        assert_eq!(table.rows[1].cells, ["A", "6.0", "ready"]);
+        assert_eq!(table.rows[0].cells, ["B", "30", "bulk"]);
+        assert_eq!(table.rows[1].cells, ["A", "6", "ready"]);
         assert!(!query(def, notes(), 1).unwrap().notices.is_empty());
     }
 
@@ -515,5 +644,44 @@ views:
         let def =
             "views: [{filters: 'file.name.contains(\"A\") || count == 10', order: [file.name]}]";
         assert_eq!(query(def, notes(), 0).unwrap().rows.len(), 2);
+    }
+
+    #[test]
+    fn mixed_views_nested_tags_and_unary_subtraction() {
+        let def = r##"
+filters:
+  and:
+    - file.inFolder("")
+    - file.inFolder("plans/")
+    - file.hasTag("#Trail")
+formulas:
+  delta: count - -price
+  negative: (-count)
+views:
+  - type: cards
+  - type: table
+    order: [file.name, formula.delta, formula.negative, file.tags]
+    limit: 0
+    sort: [{property: count, direction: desc}, {property: file.name}]
+"##;
+        let views = base_views(def).unwrap();
+        assert_eq!(views.iter().position(|v| v.supported), Some(1));
+        let mut inputs = notes();
+        inputs[1].tags = vec!["trail/day".into()];
+        let table = query(def, inputs, 1).unwrap();
+        assert_eq!(table.rows.len(), 2);
+        assert_eq!(table.rows[0].cells, ["B", "13", "-10", "#trail/day"]);
+    }
+    #[test]
+    fn rejects_excessive_work() {
+        let long = format!("filters: '{}1'", "1+".repeat(2047));
+        assert!(query(&long, notes(), 0).is_err());
+        let mut work = Work {
+            nodes: 2_000_000,
+            ..Work::default()
+        };
+        assert!(work.charge(1).is_err());
+        let mut work = Work::default();
+        assert!(work.charge(129 * 1024 * 1024).is_err());
     }
 }

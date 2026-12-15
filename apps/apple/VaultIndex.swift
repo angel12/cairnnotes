@@ -110,7 +110,7 @@ struct VaultIndex {
 
   func search(_ query: String) -> [String] {
     let tokens = query.matches(of: #/(?:[^\s"]+|"[^"]*")+/#).map { String($0.output) }
-    let groups = tokens.split(separator: "OR").map { group in
+    let groups = tokens.split(whereSeparator: { tokens.count > 1 && $0 == "OR" }).map { group in
       group.map { raw in
         var token = raw.replacingOccurrences(of: "\"", with: "")
         let excluded = token.hasPrefix("-") && token.count > 1
@@ -125,7 +125,7 @@ struct VaultIndex {
         return (excluded, "", token)
       }
     }
-    guard !groups.isEmpty else { return paths }
+    guard !groups.isEmpty else { return tokens.isEmpty ? paths : [] }
     return paths.filter { path in
       groups.contains { terms in
         terms.allSatisfy { excluded, key, value in

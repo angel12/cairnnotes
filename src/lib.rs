@@ -1,6 +1,6 @@
 //! Shared vault, Markdown and sync experiments.
 mod bases;
-pub use bases::{BaseInput, TableResult, TableRow, base_table};
+pub use bases::{BaseInput, BaseViewInfo, TableResult, TableRow, base_table, base_views};
 mod canvas;
 pub use canvas::{CanvasCard, CanvasChange, CanvasScene, CanvasWire, edit_canvas, inspect_canvas};
 mod graph;

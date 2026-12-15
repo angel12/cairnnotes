@@ -25,7 +25,8 @@ struct BasesView: View {
   let root: URL
   let path: String
   @State private var table: TableResult?
-  @State private var titles = [String]()
+  @State private var choices = [BaseViewInfo]()
+  @State private var snapshot: (source: String, inputs: [BaseInput])?
   @State private var selected = 0
   @State private var error: String?
   @State private var search = ""
@@ -40,7 +41,9 @@ struct BasesView: View {
       }
       return row.cells.contains { $0.localizedCaseInsensitiveContains(search) }
     }
-    guard let sort, table.columns.indices.contains(sort) else { return matches }
+    guard let sort, table.columns.indices.contains(sort),
+      matches.allSatisfy({ $0.cells.indices.contains(sort) })
+    else { return matches }
     return matches.sorted { a, b in
       let order = a.cells[sort].localizedStandardCompare(b.cells[sort])
       return ascending ? order == .orderedAscending : order == .orderedDescending
@@ -48,9 +51,11 @@ struct BasesView: View {
   }
   var body: some View {
     VStack(spacing: 10) {
-      if titles.count > 1 {
+      if choices.count > 1 {
         Picker("View", selection: $selected) {
-          ForEach(titles.indices, id: \.self) { Text(titles[$0]).tag($0) }
+          ForEach(choices.indices, id: \.self) { i in
+            Text(choices[i].title + (choices[i].supported ? "" : " (unsupported)")).tag(i)
+          }
         }
       }
       if let error {
@@ -60,31 +65,57 @@ struct BasesView: View {
         ForEach(table.notices.indices, id: \.self) { i in
           Label(table.notices[i], systemImage: "info.circle").font(.caption)
         }
-        if !table.columns.isEmpty { grid(table) } else { Spacer() }
+        if !table.columns.isEmpty {
+          grid(table)
+        } else {
+          ContentUnavailableView(
+            "This view is unsupported", systemImage: "tablecells",
+            description: Text("Cairn displays table views only."))
+        }
       } else {
         ProgressView().frame(maxHeight: .infinity)
       }
     }.padding().navigationTitle((path as NSString).lastPathComponent)
-      .task(id: selected) {
+      .toolbar {
+        Button("Close and refresh vault", systemImage: "arrow.clockwise") {
+          library.action = nil
+          library.open(root, select: library.selection)
+        }.help("Close and refresh vault")
+      }
+      .task {
+        do {
+          let loaded = try await Task.detached(priority: .userInitiated) {
+            [index = library.index, root, path] in
+            let bytes = try VaultDisk(root: root).file(path).read()
+            guard let source = String(data: bytes, encoding: .utf8) else {
+              throw VaultIssue("Expected UTF-8 YAML.")
+            }
+            return (try baseViews(source: source), source, index.baseInputs())
+          }.value
+          guard !Task.isCancelled else { return }
+          snapshot = (loaded.1, loaded.2)
+          selected = loaded.0.firstIndex(where: { $0.supported }) ?? 0
+          choices = loaded.0
+        } catch { if !Task.isCancelled { self.error = collectionError(error) } }
+      }
+      .task(id: choices.isEmpty ? -1 : selected) { [selected] in
+        guard let snapshot else { return }
         table = nil
         sort = nil
+        ascending = true
         search = ""
         filterColumn = nil
         error = nil
         do {
           let result = try await Task.detached(priority: .userInitiated) {
-            [index = library.index, root, path, selected] in
-            let bytes = try VaultDisk(root: root).file(path).read()
-            guard let source = String(data: bytes, encoding: .utf8) else {
-              throw VaultIssue("Expected UTF-8 YAML.")
-            }
-            return try baseTable(
-              source: source, inputs: index.baseInputs(), selected: UInt32(selected))
+            try baseTable(
+              source: snapshot.source, inputs: snapshot.inputs, selected: UInt32(selected))
           }.value
-          guard !Task.isCancelled else { return }
-          titles = result.titles
+          guard !Task.isCancelled, self.selected == selected else { return }
           table = result
-        } catch { if !Task.isCancelled { self.error = collectionError(error) } }
+        } catch {
+          if !Task.isCancelled, self.selected == selected { self.error = collectionError(error) }
+        }
       }
   }
   private func grid(_ result: TableResult) -> some View {
@@ -138,7 +169,7 @@ struct BasesView: View {
                       Text(result.columns[i]).bold()
                       if sort == i { Image(systemName: ascending ? "arrow.up" : "arrow.down") }
                     }.frame(width: 166, alignment: .leading).padding(8)
-                  }.buttonStyle(.plain)
+                  }.buttonStyle(.plain).accessibilityHint("Sort by " + result.columns[i])
                 }
               }.background(.regularMaterial)
             }
