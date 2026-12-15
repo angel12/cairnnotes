@@ -190,6 +190,9 @@ impl Console {
         Ok(json!({"keys":keys,"original":original}))
     }
 
+    /// Transfers wait for their recipient. Demoting or blocking the recipient
+    /// parks them: only a current administrator can complete one, and deleting
+    /// the parked recipient passes its folders on to the deleting administrator.
     pub(super) fn recover_owner(&mut self, v: &Value, actor: &str) -> Reply {
         let share = required(v, "share")?;
         let original = root(&self.grants, share)?;
@@ -201,6 +204,7 @@ impl Console {
             .query_row(
                 "SELECT o.hash,o.previous,o.salt,o.pending FROM console_owners o
              JOIN console_devices d ON d.share=o.share AND d.hash=o.hash
+             JOIN console_users u ON u.id=o.recipient AND u.admin=1 AND u.blocked=0
              WHERE o.share=? AND o.original=? AND o.recipient=? AND d.user=o.recipient",
                 params![share, original, actor],
                 |r| {

@@ -720,6 +720,11 @@ async fn serve(
     let bind = std::env::var("CAIRN_BIND").unwrap_or_else(|_| "127.0.0.1".into());
     let listener = tokio::net::TcpListener::bind((bind.as_str(), port)).await?;
     println!("http://{}", listener.local_addr()?);
-    axum::serve(listener, app).await?;
+    // The peer address keys the console's sign-in limits.
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }

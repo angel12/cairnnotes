@@ -1063,13 +1063,27 @@ async function act(action, id, f, submit) {
           id === data.me.id ? "Change password" : "Reset password",
           form(
             action,
-            `<p>Sign ${esc(u.name)} out of all web sessions.</p>` + pass(),
+            `<p>Sign ${esc(u.name)} out of all web sessions.</p>` +
+              (id === data.me.id
+                ? field(
+                    "current",
+                    "Current password",
+                    "password",
+                    "",
+                    "autocomplete=current-password",
+                  )
+                : "") +
+              pass(),
             "Save password",
             "primary",
             id,
           ),
         );
-      await api(action, { id, password: f.password });
+      await api(action, {
+        id,
+        password: f.password,
+        ...(id === data.me.id ? { current: f.current } : {}),
+      });
       break;
     case "delete":
       return deleteAccount(id, submit);
