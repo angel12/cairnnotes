@@ -291,9 +291,16 @@ def main():
             plan = admin_json("retention", "plan", "--db", db, "--grants", grants)
             unused = digest(secrets.token_hex(32))
             assert call(url, f"/v1/shares/{private}/private-devices/{unused}", writer, method="PUT")[0] == 204
+            # An unused pairing code blocks like an unclaimed invitation, until it expires.
             blocked = admin_json("retention", "plan", "--db", db, "--grants", grants)
-            assert not blocked["items"] and any("retention contract" in b["reason"] for b in blocked["blocked"])
-            sql(db, "DELETE FROM private_pairings WHERE device=?", unused)
+            assert not blocked["items"] and any("unused pairing codes" in b["reason"]
+                                                for b in blocked["blocked"]), blocked["blocked"]
+            [code] = [c for c in admin_json("access", "list", "--db", db, "--grants", grants,
+                                            "--share", private) if c["hash"] == unused]
+            assert code["source"] == "paired" and code["expires"], code
+            sql(db, "UPDATE private_pairings SET expires=expires-2*?1 WHERE device=?", DAY, unused)
+            assert unused not in {c["hash"] for c in admin_json(
+                "access", "list", "--db", db, "--grants", grants, "--share", private)}
             plan = admin_json("retention", "plan", "--db", db, "--grants", grants)
             [item] = plan["items"]
             assert item["kind"] == "snapshot-history" and item["target"] == base
@@ -339,6 +346,40 @@ def main():
         with server(db, grants) as url:
             assert call(url, f"/v1/shares/{private}/next/start", reader)[0] == 403
             assert call(url, f"/v1/shares/{private}/next/start", writer)[0] == 200
+
+            # Paired devices: audited, claimed on first use, revoked one by one or with
+            # their issuing grant.
+            phone, tablet = secrets.token_hex(32), secrets.token_hex(32)
+            for device in (phone, tablet):
+                assert call(url, f"/v1/shares/{private}/private-devices/{digest(device)}", writer,
+                            method="PUT")[0] == 204
+                assert call(url, f"/v1/shares/{private}/next/start", device)[0] == 200
+            assert sql(db, "SELECT COUNT(*) FROM private_pairings WHERE expires IS NULL") == [(2,)]
+            assert [a for (a,) in sql(db, "SELECT action FROM audit_v1 WHERE action LIKE 'pairing.%'"
+                                          " ORDER BY rowid")][-4:] == \
+                ["pairing.create", "pairing.claim", "pairing.create", "pairing.claim"]
+            admin("access", "revoke", "--grants", grants, "--share", private,
+                  "--token-hash", digest(phone)[:12], "--apply", ok=False)  # needs --db
+            out = admin("access", "revoke", "--grants", grants, "--db", db, "--share", private,
+                        "--token-hash", digest(phone)[:12]).stdout
+            assert "paired device" in out and "Dry run" in out, out
+            assert call(url, f"/v1/shares/{private}/next/start", phone)[0] == 200
+            [(removed,)] = sql(db, "SELECT COUNT(*) FROM audit_v1 WHERE action='pairing.remove'")
+            admin("access", "revoke", "--grants", grants, "--db", db, "--share", private,
+                  "--token-hash", digest(phone)[:12], "--apply")
+            assert call(url, f"/v1/shares/{private}/next/start", phone)[0] == 403
+            assert call(url, f"/v1/shares/{private}/next/start", tablet)[0] == 200
+            assert sql(db, "SELECT COUNT(*) FROM audit_v1 WHERE action='pairing.remove'") == [(removed + 1,)]
+            before = grants.read_text()
+            out = admin("access", "revoke", "--grants", grants, "--db", db, "--share", private,
+                        "--token-hash", digest(writer)[:10], "--apply").stdout
+            assert "the 1 devices it paired" in out, out
+            assert sql(db, "SELECT COUNT(*) FROM private_pairings") == [(0,)]
+            assert call(url, f"/v1/shares/{private}/next/start", tablet)[0] == 403
+            # Restoring the grant, as a stale `pair.py export` would, revives nothing.
+            grants.write_text(before)
+            assert call(url, f"/v1/shares/{private}/next/start", writer)[0] == 200
+            assert call(url, f"/v1/shares/{private}/next/start", tablet)[0] == 403
 
         admin("compact", "--db", db)
         assert "No grant" not in admin("stats", "--db", db, "--grants", grants).stdout

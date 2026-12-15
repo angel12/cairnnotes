@@ -5,6 +5,7 @@ mod backup;
 mod live;
 mod membership;
 mod operations;
+mod pairing;
 mod retention;
 mod retire;
 mod socket;
@@ -115,6 +116,8 @@ struct Server {
     config: std::path::PathBuf,
     grants: Mutex<Option<(Stamp, Arc<Vec<Grant>>)>>,
     db: Mutex<Connection>,
+    /// Set when the grants file was re-read, so pairings of removed grants are pruned.
+    prune_pairings: std::sync::atomic::AtomicBool,
     presence: live::Presence,
     events: socket::Events,
 }
@@ -175,6 +178,7 @@ impl Server {
             config,
             grants: Mutex::new(None),
             db: Mutex::new(db),
+            prune_pairings: std::sync::atomic::AtomicBool::new(true),
             presence: live::Presence::default(),
             events: socket::Events::new(),
         }
@@ -205,6 +209,8 @@ impl Server {
             // raced the read may have returned the file before a revocation.
             if Stamp::of(&self.config).map_err(unavailable)? == stamp {
                 *cache = Some((stamp, grants.clone()));
+                self.prune_pairings
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
                 return Ok(grants);
             }
         }
@@ -218,7 +224,18 @@ impl Server {
     fn lock(&self) -> Result<(std::sync::MutexGuard<'_, Connection>, Arc<Vec<Grant>>), Status> {
         self.grants()?;
         let db = self.db.lock().map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
-        Ok((db, self.grants()?))
+        let grants = self.grants()?;
+        // Pairings of a revoked grant are deleted, so restoring the grant cannot revive them.
+        if self
+            .prune_pairings
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+            && let Err(err) = pairing::prune(&db, &grants, admin::now())
+        {
+            self.prune_pairings
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            eprintln!("Pruning private pairings failed: {err}");
+        }
+        Ok((db, grants))
     }
 
     fn authorize(
@@ -254,19 +271,15 @@ impl Server {
         let grant = if let Some(grant) = find(&digest) {
             grant
         } else {
-            let parent: String = db
-                .query_row(
-                    "SELECT parent FROM private_pairings WHERE share=? AND device=?",
-                    params![share, digest],
-                    |row| row.get(0),
-                )
-                .optional()
+            let parent = pairing::authenticate(db, share, &digest, admin::now())
                 .map_err(|_| Status::INTERNAL_SERVER_ERROR)?
                 .ok_or(Status::FORBIDDEN)?;
             web::check_device(db, share, &parent)?;
-            find(&parent)
-                .filter(|g| g.write && !g.folder_only)
-                .ok_or(Status::FORBIDDEN)?
+            let grant = find(&parent)
+                .filter(|g| pairing::can_pair(g))
+                .ok_or(Status::FORBIDDEN)?;
+            pairing::claim(db, share, &digest).map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
+            grant
         };
         if writing && !grant.write {
             return Err(Status::FORBIDDEN.into());
@@ -574,26 +587,23 @@ async fn pair_private_device(
         let (db, grants) = server.lock()?;
         let parent = credential(&headers)?;
         web::check_device(&db, &share, &parent)?;
-        if !grants.iter().any(|g| g.share == share && g.write && !g.folder_only && bool::from(g.token_hash.as_bytes().ct_eq(parent.as_bytes()))) {
+        if !grants.iter().any(|g| {
+            g.share == share
+                && pairing::can_pair(g)
+                && bool::from(g.token_hash.as_bytes().ct_eq(parent.as_bytes()))
+        }) {
             return Err(Status::FORBIDDEN.into());
         }
         if grants.iter().any(|g| g.token_hash == device) {
             return Err(Status::CONFLICT.into());
         }
-        // Count other codes so retrying the same registration still succeeds at the limit.
-        let others: i64 = db.query_row(
-            "SELECT count(*) FROM private_pairings WHERE share=? AND parent=? AND device<>?",
-            params![share, parent, device], |row| row.get(0),
-        ).map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
-        if others >= 128 { return Err(Status::CONFLICT.into()); }
-        let changed = db.execute(
-            "INSERT INTO private_pairings(share,device,parent) VALUES(?,?,?)
-             ON CONFLICT(share,device) DO UPDATE SET parent=excluded.parent WHERE parent=excluded.parent",
-            params![share, device, parent],
-        ).map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
-        if changed == 0 { return Err(Status::CONFLICT.into()); }
+        pairing::register(&db, &share, &device, &parent, admin::now())
+            .map_err(|_| Status::INTERNAL_SERVER_ERROR)?
+            .map_err(|_| Status::CONFLICT)?;
         Ok(Status::NO_CONTENT)
-    }).await.map_err(|_| Status::INTERNAL_SERVER_ERROR)?
+    })
+    .await
+    .map_err(|_| Status::INTERNAL_SERVER_ERROR)?
 }
 
 fn limited_router(server: Arc<Server>, slots: Arc<tokio::sync::Semaphore>) -> Router {
@@ -669,8 +679,7 @@ fn initialize(db: &Connection) -> rusqlite::Result<()> {
     live::initialize(db)?;
     storage::initialize(db)?;
     operations::initialize(db)?;
-    db.execute_batch("CREATE TABLE IF NOT EXISTS private_pairings(share TEXT NOT NULL, device TEXT NOT NULL, parent TEXT NOT NULL, PRIMARY KEY(share,device)) STRICT;
-        CREATE INDEX IF NOT EXISTS private_pairings_parent ON private_pairings(share,parent);")?;
+    pairing::initialize(db)?;
     web::initialize(db)
 }
 

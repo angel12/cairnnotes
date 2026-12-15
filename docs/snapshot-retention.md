@@ -4,7 +4,7 @@ A snapshot may use chunks uploaded in any earlier revision. Deleting old operati
 
 1. Upgrade all devices and the server. Use one credential per device. Publish pending changes and wait for all writers to finish. Keep an independent vault backup. **Creating a checkpoint blocks older writers on this share.**
 2. As the folder owner or private vault editor, preview a clean sync in **Private sync → Revision history** and choose **Create retention checkpoint**. Record the three IDs the app displays after verifying the uploaded snapshot. Only use IDs from your own verified checkpoint. The encrypted server cannot inspect the manifest for you.
-3. Have every active device sync through the checkpoint. Resolve pending invitations. Keep a checkpoint for at least the configured window before pruning. The default is 90 days. Devices must have reported support within the last 30 days. An offline credential blocks cleanup until it reconnects or is revoked.
+3. Have every active device sync through the checkpoint. Resolve pending invitations and unused pairing codes. An unused code expires after 24 hours, or revoke it. Keep a checkpoint for at least the configured window before pruning. The default is 90 days. Devices must have reported support within the last 30 days. An offline credential blocks cleanup until it reconnects or is revoked.
 4. Run a dry run on the host. The [administration guide](server-admin.md) describes optional policy files. Check the share ID and checkpoint base against the verified app output, and review every other proposed deletion.
 
 ```sh

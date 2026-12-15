@@ -770,4 +770,13 @@ async fn private_pairing_tracks_issuing_grant() {
     assert!(send(&app, read()).await.status.is_success());
     fixture.write(&json!([]));
     assert_eq!(send(&app, read()).await.status, Status::FORBIDDEN);
+    // Restoring the issuing grant, as a stale `pair.py export` would, does not
+    // revive the devices it paired; they must be paired again.
+    fixture.write(&standard());
+    assert_eq!(send(&app, read()).await.status, Status::FORBIDDEN);
+    assert_eq!(
+        send(&app, issue(SHARE, "writer", "phone")).await.status,
+        Status::NO_CONTENT
+    );
+    assert!(send(&app, read()).await.status.is_success());
 }

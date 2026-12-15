@@ -89,10 +89,14 @@ enum AccessCommand {
         /// grants.json to rewrite atomically.
         #[arg(long)]
         grants: PathBuf,
+        /// SQLite database path. Needed to revoke a paired device, and deletes the
+        /// devices a revoked grant paired.
+        #[arg(long)]
+        db: Option<PathBuf>,
         /// Share ID of the grant.
         #[arg(long)]
         share: String,
-        /// At least 8 leading hex digits of the grant's token hash.
+        /// At least 8 leading hex digits of the grant's token hash or paired device hash.
         #[arg(long)]
         token_hash: String,
         /// Allow revoking a shared folder's owner, which locks out every member.
@@ -211,12 +215,14 @@ pub fn main(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<()> {
         }
         Command::Access(AccessCommand::Revoke {
             grants,
+            db,
             share,
             token_hash,
             allow_owner_lockout,
             apply,
         }) => access::revoke(
             &grants,
+            db.as_deref().map(open).transpose()?.as_ref(),
             &share,
             &token_hash,
             if allow_owner_lockout {

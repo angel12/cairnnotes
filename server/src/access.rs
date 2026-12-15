@@ -80,7 +80,9 @@ pub fn list(db: &Connection, grants: &Path, only: Option<&str>, format: Format) 
             (Source::Invitation, Some(expires)) if expires <= at => {
                 format!("expired {}", format_time(Some(expires)))
             }
-            (Source::Invitation, expires) => format!("until {}", format_time(expires)),
+            (Source::Invitation, expires) | (Source::Paired, expires @ Some(_)) => {
+                format!("until {}", format_time(expires))
+            }
             _ if c.last_seen.is_none() => "never recorded".to_owned(),
             _ => format_time(c.last_seen),
         };
@@ -116,17 +118,21 @@ pub enum OwnerLockout {
     Allow,
 }
 
-/// Removes the one grant of `share` whose token hash starts with `prefix`.
+/// Removes the one grant or paired device of `share` whose hash starts with `prefix`.
 ///
 /// The file is replaced atomically with the same owner and mode, a timestamped copy
 /// of the previous file is kept beside it, and the result is validated exactly as the
 /// server validates it, so a mistake cannot leave the server failing open.
+///
+/// With `db`, paired devices can be selected too, and revoking a grant also deletes
+/// the devices it paired. Without it, the server deletes those on its next request.
 ///
 /// # Errors
 /// Refuses ambiguous or missing matches, owner grants without [`OwnerLockout::Allow`],
 /// and any filesystem failure before the rename.
 pub fn revoke(
     grants_path: &Path,
+    db: Option<&Connection>,
     share: &str,
     prefix: &str,
     lockout: OwnerLockout,
@@ -152,10 +158,44 @@ pub fn revoke(
         .filter(|(_, g)| g.share == share && g.token_hash.starts_with(prefix))
         .map(|(i, _)| i)
         .collect();
-    let index = match matches.as_slice() {
-        [index] => *index,
-        [] => bail!("no grant of share {share} has a token hash starting with {prefix}"),
-        _ => bail!("{} grants match {prefix}; give more digits", matches.len()),
+    let paired: Vec<(String, String)> = match db {
+        Some(db) => db
+            .prepare(
+                "SELECT device,parent FROM private_pairings
+                 WHERE share=?1 AND substr(device,1,length(?2))=?2",
+            )?
+            .query_map(params![share, prefix], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?,
+        None => Vec::new(),
+    };
+    let index = match (matches.as_slice(), paired.as_slice()) {
+        ([index], []) => *index,
+        ([], [(device, parent)]) => {
+            let db = db.context("a pairing matched without a database")?;
+            println!(
+                "Revoke paired device {} of share {share} (paired by grant {})",
+                &device[..16],
+                &parent[..16.min(parent.len())]
+            );
+            if mode == Mode::DryRun {
+                println!("Dry run: database unchanged. Add --apply to revoke.");
+                return Ok(());
+            }
+            crate::pairing::remove(db, share, device)?;
+            println!("Revoked. The device loses access on its next request.");
+            return Ok(());
+        }
+        ([], []) if db.is_none() => bail!(
+            "no grant of share {share} has a token hash starting with {prefix} \
+             (pass --db to also search paired devices)"
+        ),
+        ([], []) => {
+            bail!("no grant or paired device of share {share} has a hash starting with {prefix}")
+        }
+        (grants, paired) => bail!(
+            "{} credentials match {prefix}; give more digits",
+            grants.len() + paired.len()
+        ),
     };
     let target = &grants[index];
     if target.owner && lockout == OwnerLockout::Refuse {
@@ -164,14 +204,25 @@ pub fn revoke(
              Pass --allow-owner-lockout if that is intended"
         );
     }
+    let children = match db {
+        Some(db) if crate::pairing::can_pair(target) => {
+            crate::pairing::children(db, share, &target.token_hash, now())?.len()
+        }
+        _ => 0,
+    };
     println!(
-        "Revoke {} grant {} of share {share}{}",
+        "Revoke {} grant {} of share {share}{}{}",
         if target.write { "editor" } else { "viewer" },
         &target.token_hash[..16],
         if target.owner {
             " (folder owner: every member loses access)"
         } else {
             ""
+        },
+        if children > 0 {
+            format!(" and the {children} devices it paired")
+        } else {
+            String::new()
         }
     );
     if mode == Mode::DryRun {
@@ -179,8 +230,12 @@ pub fn revoke(
         return Ok(());
     }
     let mut remaining = grants;
-    remaining.remove(index);
+    let target = remaining.remove(index);
     let backup = replace_grants(grants_path, &original, &remaining)?;
+    if let Some(db) = db {
+        // After the rename, so a failed rewrite leaves the pairings in place.
+        crate::pairing::remove_children(db, share, &target.token_hash)?;
+    }
     println!(
         "Revoked. The server applies it on the next request. Previous file kept as {backup}.\n\
          Also run `python3 deploy/pair.py revoke <device>` on the administrator machine, or a later \
@@ -244,16 +299,21 @@ pub fn collect(db: &Connection, grants: &Path, only: Option<&str>) -> Result<Vec
             retention_capable_at: None,
             cursor: None,
         };
-        if grant.write && !grant.folder_only {
-            let mut paired = db
-                .prepare_cached("SELECT device FROM private_pairings WHERE share=? AND parent=?")?;
-            for device in paired.query_map(params![grant.share, grant.token_hash], |row| {
-                row.get::<_, String>(0)
-            })? {
+        if crate::pairing::can_pair(grant) {
+            for child in crate::pairing::children(db, &grant.share, &grant.token_hash, now())? {
                 credentials.push(Credential {
                     source: Source::Paired,
-                    hash: Some(device?),
-                    label: Some(format!("Paired by {}", &grant.token_hash[..12])),
+                    hash: Some(child.device),
+                    label: Some(format!(
+                        "{} by {}",
+                        if child.expires.is_some() {
+                            "Unused code"
+                        } else {
+                            "Paired"
+                        },
+                        &grant.token_hash[..12]
+                    )),
+                    expires: child.expires,
                     ..credential.clone()
                 });
             }
