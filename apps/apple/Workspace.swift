@@ -2,6 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum VaultAction: String, Identifiable {
+  case manageVaults = "Manage vaults"
   case graph = "Graph"
   case collections = "Canvas and Bases"
   case layouts = "Workspaces"
@@ -24,7 +25,10 @@ enum VaultAction: String, Identifiable {
   }
   private(set) var templates: [String] = []
   @Published var index = VaultIndex()
-  @Published var root: URL?
+  private(set) var currentPath: String?
+  @Published var root: URL? {
+    didSet { if root != oldValue { currentPath = root.map(RecentVault.path) } }
+  }
   @Published var tabs: [String] = []
   @Published var reference: String?
   @Published private(set) var selection: String? {
@@ -148,7 +152,8 @@ enum VaultAction: String, Identifiable {
   deinit { scope?.stopAccessingSecurityScopedResource() }
 
   func open(
-    _ url: URL, select preferred: String? = nil, report: Bool = false, liveSync: Bool = false
+    _ url: URL, select preferred: String? = nil, report: Bool = false, liveSync: Bool = false,
+    onFailure: ((Error) -> Void)? = nil, onOpened: (() async -> Void)? = nil
   ) {
     guard !locked, autosave() else { return }
     loading = true
@@ -156,7 +161,10 @@ enum VaultAction: String, Identifiable {
     let isDemo = url == demo
     let install = (try? SyncIdentity.account(url)).flatMap { Self.installs[$0] }
     Task {
-      defer { loading = false }
+      defer {
+        loading = false
+        if root == nil && !isDemo { open(demo) }
+      }
       do {
         let result = try await Task.detached(priority: .userInitiated) {
           if isDemo && !FileManager.default.fileExists(atPath: url.path) {
@@ -212,10 +220,15 @@ enum VaultAction: String, Identifiable {
         { $0 }
         selection = choices.first(where: index.paths.contains)
         revision = UUID()
+        await onOpened?()
         if report { action = .report }
       } catch {
         if scoped { url.stopAccessingSecurityScopedResource() }
-        self.error = error.localizedDescription
+        if let onFailure {
+          onFailure(error)
+        } else {
+          self.error = error.localizedDescription
+        }
       }
     }
   }
@@ -253,10 +266,12 @@ enum VaultAction: String, Identifiable {
 
 struct Workspace: View {
   @StateObject private var library = Library()
+  @StateObject private var sidebarInset = SidebarInset()
   @AppStorage("cairn.theme") private var theme = "System"
   @AppStorage("cairn.graphKey") private var graphKey = "g"
   @AppStorage("cairn.layoutKey") private var layoutKey = "l"
   @AppStorage("cairn.boardKey") private var boardKey = "b"
+  @ObservedObject private var history = RecentVaults.shared
   @State private var picking = false
   @Environment(\.scenePhase) private var scenePhase
   var body: some View {
@@ -332,7 +347,7 @@ struct Workspace: View {
       #endif
     } detail: {
       if let root = library.root, let path = library.selection, library.index.paths.contains(path) {
-        NotePanes(library: library, root: root, path: path)
+        NotePanes(library: library, root: root, path: path).environmentObject(sidebarInset)
       } else {
         ContentUnavailableView {
           Label("No note selected", systemImage: "mountain.2")
@@ -374,16 +389,20 @@ struct Workspace: View {
     }
     .preferredColorScheme(theme == "Light" ? .light : theme == "Dark" ? .dark : nil)
     .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
-      do { library.open(try result.get(), report: true) } catch {
+      do { library.openFolder(try result.get(), history: history) } catch {
         library.error = error.localizedDescription
       }
     }
     .task(id: scenePhase == .active ? library.root : nil) {
       if scenePhase == .active, let vault = library.root { await library.watchShares(vault) }
     }
-    .task { if library.root == nil { library.open(library.demo) } }
+    .task { library.restoreVault(from: history) }
     .sheet(item: $library.action, onDismiss: { prefix = "" }) { action in
-      if action == .graph {
+      if action == .manageVaults {
+        ManageVaults(history: history, current: library.currentPath) { entry in
+          library.reopen(entry, history: history)
+        }
+      } else if action == .graph {
         GraphView(library: library)
       } else if action == .collections, let root = library.root {
         CollectionsView(library: library, root: root)
@@ -448,8 +467,21 @@ struct Workspace: View {
   }
 
   @ViewBuilder private var vaultMenuItems: some View {
+    if !history.entries.isEmpty {
+      ForEach(history.entries.prefix(10)) { entry in
+        Button(history.title(for: entry), systemImage: library.currentPath == entry.id ? "checkmark" : "folder") {
+          library.reopen(entry, history: history)
+        }
+        .disabled(library.currentPath == entry.id)
+      }
+      Divider()
+    }
+    Button("Manage vaults…", systemImage: "list.bullet") { library.action = .manageVaults }
     Button("Open vault…", systemImage: "folder") { picking = true }
-    Button("Sample vault", systemImage: "mountain.2") { library.open(library.demo) }
+    Button("Sample vault", systemImage: "mountain.2") {
+      let requested = ContinuousClock.now
+      library.open(library.demo, onOpened: { history.useSampleOnLaunch(requested: requested) })
+    }
     if let root = library.root {
       Divider()
       ExploreButtons(library: library)
@@ -486,7 +518,9 @@ struct Workspace: View {
   /// sidebar width instead of collapsing into the toolbar overflow.
   private var sidebarBar: some View {
     VStack(spacing: 0) {
-      Divider()
+      // On macOS 26 the sidebar is a rounded floating panel, so an edge-to-edge
+      // divider and the bar material run into its curved corners.
+      Divider().padding(.horizontal, BottomBar.floatingSidebar ? 12 : 0)
       HStack(spacing: 4) {
         Menu {
           vaultMenuItems
@@ -508,12 +542,94 @@ struct Workspace: View {
           .layoutPriority(1)
       }
       .padding(.horizontal, 12)
-      .padding(.vertical, 8)
+      .frame(minHeight: BottomBar.height)
     }
-    .background(.bar)
+    .background(BottomBar.floatingSidebar ? AnyShapeStyle(.clear) : AnyShapeStyle(.bar))
+    #if os(macOS)
+      .background(WindowBottomGap { sidebarInset.bottom = $0 })
+    #endif
     .disabled(library.locked)
   }
 }
+
+/// Shared metrics so the sidebar's vault bar and the editor's status bar line up
+/// across the whole window.
+enum BottomBar {
+  static let height: CGFloat = 30
+  /// macOS 26 draws the sidebar as a rounded panel floating inside the window.
+  static let floatingSidebar: Bool = {
+    #if os(macOS)
+      if #available(macOS 26, *) { return true }
+    #endif
+    return false
+  }()
+}
+
+/// How far the sidebar's vault bar sits above the window's bottom edge. The editor's
+/// status bar pads by the same amount so both rows share a centre line.
+final class SidebarInset: ObservableObject {
+  @Published var bottom: CGFloat = 0
+}
+
+#if os(macOS)
+  /// Reports the distance from this view's bottom edge to its window's bottom edge,
+  /// read from AppKit because SwiftUI's coordinate spaces stop at each split column.
+  struct WindowBottomGap: NSViewRepresentable {
+    let report: (CGFloat) -> Void
+
+    func makeNSView(context: Context) -> Probe { Probe() }
+    func updateNSView(_ view: Probe, context: Context) { view.report = report }
+
+    final class Probe: NSView {
+      var report: ((CGFloat) -> Void)?
+      private var last: CGFloat?
+
+      override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        measure()
+      }
+      override func layout() {
+        super.layout()
+        measure()
+      }
+      override func setFrameOrigin(_ origin: NSPoint) {
+        super.setFrameOrigin(origin)
+        measure()
+      }
+      // A collapsed sidebar stays in the window but hidden; report no gap then.
+      override func viewDidHide() {
+        super.viewDidHide()
+        measure()
+      }
+      override func viewDidUnhide() {
+        super.viewDidUnhide()
+        measure()
+      }
+
+      private func measure() {
+        publish(gap())
+        // Sidebar show/hide animates an ancestor, which never moves this view's own
+        // frame, so read again once the animation has settled.
+        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(settle), object: nil)
+        perform(#selector(settle), with: nil, afterDelay: 0.5)
+      }
+
+      @objc private func settle() { publish(gap()) }
+
+      private func gap() -> CGFloat {
+        let visible = window != nil && !isHiddenOrHasHiddenAncestor
+        return visible ? max(0, convert(bounds, to: nil).minY.rounded()) : 0
+      }
+
+      private func publish(_ gap: CGFloat) {
+        guard gap != last else { return }
+        last = gap
+        // Publishing during a layout pass would modify state mid-update.
+        DispatchQueue.main.async { [report] in report?(gap) }
+      }
+    }
+  }
+#endif
 
 struct VaultSheet: View {
   @ObservedObject var library: Library

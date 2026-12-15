@@ -1,0 +1,41 @@
+# RustSec audit for the app crate and server, plus a CycloneDX SBOM.
+# Runs on dependency changes and weekly, so new advisories surface without a push.
+name: Supply chain
+
+on:
+  push:
+    branches: [main]
+    paths: ["**/Cargo.toml", "Cargo.lock", "deploy/**", ".github/workflows/supply-chain.yml"]
+  pull_request:
+    paths: ["**/Cargo.toml", "Cargo.lock", "deploy/**", ".github/workflows/supply-chain.yml"]
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      # Fails on any vulnerability; unmaintained-crate warnings are reported only.
+      - name: Audit Cargo.lock
+        run: cargo audit
+
+  sbom:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cargo-cyclonedx
+        run: cargo install cargo-cyclonedx --locked
+      - name: Generate SBOM
+        run: cargo cyclonedx --format json --all
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: "**/*.cdx.json"
+          if-no-files-found: error

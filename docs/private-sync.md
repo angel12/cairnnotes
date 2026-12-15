@@ -34,7 +34,7 @@ python3 deploy/pair.py issue phone --server https://notes.example.org
 python3 deploy/pair.py issue ipad --server https://notes.example.org
 ```
 
-Only copy `grants.json` to the server, using a private channel. It contains SHA-256 hashes of random device tokens, share IDs and permissions. Earlier PR builds used plaintext tokens. Run `python3 deploy/pair.py export` on the trusted administrator machine to regenerate the grants from existing recovery material without rotating credentials. Replace the old file before starting the new server. If you tested an earlier path-based Apple build, disconnect it before upgrading, then pair again and review the initial preview. **Never deploy recovery.json.** It contains the encryption key and device tokens. Protect it separately from the server and refresh its offline backup after changes. The pairing code is base64-encoded JSON, reusable until revoked. It is not a single-use invitation.
+Only copy `grants.json` to the server, using a private channel. It contains SHA-256 hashes of random device tokens, share IDs and permissions. Earlier PR builds used plaintext tokens. Run `python3 deploy/pair.py export` on the trusted administrator machine to regenerate the grants from existing recovery material without rotating credentials. Export writes `grants.json` (mode 0600) in the administrator directory and prints nothing to stdout. Never `cat` or paste grants into terminals, chat or CI logs; copy the file itself. Replace the old file before starting the new server. If you tested an earlier path-based Apple build, disconnect it before upgrading, then pair again and review the initial preview. **Never deploy recovery.json.** It contains the encryption key and device tokens. Protect it separately from the server and refresh its offline backup after changes. The pairing code is base64-encoded JSON, reusable until revoked. It is not a single-use invitation.
 
 For local testing use `--server http://127.0.0.1:47392` when creating codes. Loopback works on the Mac and its simulators. A physical device needs HTTPS and a reachable hostname.
 
@@ -44,7 +44,7 @@ mkdir -p "$HOME/.cairn-server"
 cargo run --locked -p cairn-server -- "$HOME/.cairn-server/log.sqlite" "$HOME/.cairn-admin/grants.json"
 ```
 
-The process listens on loopback by default. Keep the raw HTTP port private. The current server reads grants on each request. Replace the file atomically. Use `python3 deploy/pair.py revoke phone` to remove a device and distribute the updated grants file. Issue a replacement with `issue` and the original server URL. An empty JSON array denies all devices. If the file is missing or malformed, requests fail until it is repaired. Revocation cannot retract existing keys or copies. To replace a compromised share key, provision a new share and database from verified local files.
+The process listens on loopback by default. Keep the raw HTTP port private. The server refuses to start if grants.json is readable or writable by group or others; keep it mode 0600. It checks the file for changes on each request. Replace the file atomically. Use `python3 deploy/pair.py revoke phone` to remove a device and distribute the updated grants file. Issue a replacement with `issue` and the original server URL. An empty JSON array denies all devices. If the file is missing or malformed, requests fail until it is repaired. Revocation cannot retract existing keys or copies. To replace a compromised share key, provision a new share and database from verified local files.
 
 ### Docker Compose and HTTPS
 
@@ -58,7 +58,18 @@ docker compose -f deploy/compose.yaml up -d --build
 docker compose -f deploy/compose.yaml logs https cairn
 ```
 
-To update grants, install a temporary file in deploy/config with the same ownership and permissions, then rename it over grants.json. The running service picks up the change on the next request. The Compose setup publishes only Caddy’s ports. The server uses plaintext HTTP on the internal network. Use a dedicated host or trusted Docker network and apply host-level capacity and access controls.
+`CAIRN_HOST` must be a single DNS name such as `notes.example.org`. Caddy obtains a certificate for exactly that name, so the Compose file refuses to start Caddy for wildcards (`*`, `*.example.org`), lists, IP addresses or other values. Never point it at a name you do not control.
+
+grants.json must be mode 0600 and owned by UID 10001, as in the `install` command above. The server refuses to start otherwise. To update grants, install a temporary file in deploy/config with the same ownership and permissions, then rename it over grants.json. The running service picks up the change on the next request. The Compose setup publishes only Caddy’s ports. The server uses plaintext HTTP on the internal network. Use a dedicated host or trusted Docker network.
+
+The edge applies these limits:
+
+- Caddy sets HSTS, `nosniff`, `DENY` framing, `no-referrer` and a deny-all CSP; caps request bodies at 2 MB; times out slow headers (10 s), bodies (30 s), writes (60 s) and idle connections (2 min); and answers `/healthz` with 404 publicly.
+- The server admits at most 64 concurrent API requests and answers others with 503 at once instead of queueing them. Clients retry.
+- Both containers drop all Linux capabilities (Caddy keeps only `NET_BIND_SERVICE`), forbid privilege escalation and have memory and process limits. The server's root filesystem is read-only.
+- Stock Caddy has no per-client rate limiting. For exposure beyond a few known devices, add it at the host firewall (for example nftables `limit rate`), a fronting CDN, or a Caddy build with the `caddy-ratelimit` plugin.
+
+Base images are pinned by digest in `deploy/Dockerfile` and `deploy/compose.yaml`. Dependabot proposes digest and crate updates weekly, and the Supply chain workflow runs `cargo audit` and builds a CycloneDX SBOM on dependency changes and every Monday. Review digest bumps like code changes.
 
 ### Backup and recovery
 
@@ -71,6 +82,10 @@ To test restore, use a **new** data directory and a copy of the stopped database
 The versioned endpoints require a share-specific bearer token. The server enforces viewer and writer access. The Apple client allows HTTPS and explicit IPv4 loopback HTTP, rejects redirects, and encrypts revisions with CryptoKit AES-256-GCM. The server sees share and operation identifiers, access grants, order, sizes and timing. Filenames, note bytes, attachment contents and manifest references are inside encrypted envelopes. The vault, local drafts, recovery files and local scope registry remain readable on the device.
 
 - `PUT /v1/shares/{share}/ops/{id}` accepts up to 1 MiB. A SQLite transaction allocates the next sequence per share. The server acknowledges after commit. Identical retries return the original sequence. Reusing an ID with different data returns 409. A missing prior cursor also returns 409. Conditional snapshot publication uses `X-Cairn-Expected` and returns 412 on a race.
+- Share IDs are 32 lowercase hex characters; any other value returns 400. Every response carries `Cache-Control: no-store`. Storage failures return 500 and are safe to retry; 409 always means a genuine conflict.
+- `GET /healthz` returns 200 when the grants file parses and the database answers, and 503 otherwise. It needs no credentials and returns no data. `cairn-server --healthcheck` probes it on the loopback port for container health checks. In Compose, Caddy starts only after the server reports healthy, so a malformed grants file at boot leaves the whole stack down until it is repaired.
+- The server caches grants and re-reads the file only when its device, inode, size, modification time or change time differs. Every request re-checks the file after it acquires the database lock, so a request queued during a revocation is refused. A missing or malformed replacement, or one that keeps changing while it is read, fails closed with 503 rather than reusing the cached grants.
+- One SQLite connection behind a process-wide lock serializes every request. This keeps sequence allocation and membership changes simple and safe, and it is the throughput ceiling: expect one request at a time per server. That suits a handful of devices; larger groups need a connection pool or a read/write split first.
 - `GET /v1/shares/{share}/next/{cursor}` returns the next envelope with `X-Cairn-Id` and `X-Cairn-Sequence`, or 204 at the end. The initial cursor is `start`. Subsequent cursors identify the last authenticated envelope captured on disk. Captured and installed revisions have separate checkpoints.
 - Each envelope authenticates `cairn/v1/{share}/{id}`. A snapshot references an ordered, hash-verified manifest containing stable UUIDs, paths and file chunk hashes. Clients split files and manifests into 384 KiB parts. Only a committed snapshot makes parts visible. Removal from a successor manifest represents deletion. Readers verify the parent chain and hashes before installation.
 - The client scans in memory, keeps local encrypted history and rebuilds its chunk index on connection. Use small vaults for this alpha. Large histories require more memory, storage and round trips. The log has no quota or compaction. The protocol detects missing anchors and some restores but cannot establish completeness against a malicious server. Key rotation, continuous foreground updates, presence, automatic background scheduling and retention policies remain future work.

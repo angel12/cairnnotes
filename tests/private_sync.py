@@ -60,6 +60,7 @@ with tempfile.TemporaryDirectory() as tmp:
     grants.write_text(json.dumps([grant(share=share, token=writer, write=True),
                                   grant(share=share, token=reader, write=False),
                                   grant(share=other, token=second, write=True)]))
+    grants.chmod(0o600)
     a, b = root / "A", root / "B"
     with server(db, grants) as url:
         assert request(url, "next/start", hashlib.sha256(writer.encode()).hexdigest())[0] == 403

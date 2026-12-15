@@ -25,6 +25,7 @@ mac_owner=$(openssl rand -hex 32)
 mobile_owner=$(openssl rand -hex 32)
 printf '[{"share":"%s","token_hash":"%s","write":true},{"share":"%s","token_hash":"%s","write":true},{"share":"%s","token_hash":"%s","write":true},{"share":"%s","token_hash":"%s","write":true,"folder_only":true,"owner":true},{"share":"%s","token_hash":"%s","write":true,"folder_only":true,"owner":true}]' \
   "$share" "$(token_hash "$token")" "$mac_share" "$(token_hash "$mac_token")" "$mobile_share" "$(token_hash "$mobile_token")" "$mac_group" "$(token_hash "$mac_owner")" "$mobile_group" "$(token_hash "$mobile_owner")" > "$work/grants.json"
+chmod 600 "$work/grants.json"
 CAIRN_PORT=0 target/debug/cairn-server "$work/test.sqlite" "$work/grants.json" > "$work/private-url" &
 private=$!
 trap 'kill "$relay" "$private" 2>/dev/null || true' EXIT

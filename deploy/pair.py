@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import sys
 import tempfile
 from urllib.parse import urlsplit
 
@@ -76,6 +77,10 @@ def main():
         if shared:
             pair.update(folderOnly=True, owner=True)
         print(base64.b64encode(json.dumps(pair).encode()).decode())
+    if args.action == "export":
+        # Grants never go to stdout, where they could land in logs or history.
+        print(f"Wrote {grants} (mode 0600). Copy only this file to the server over a private "
+              "channel and install it with mode 0600.", file=sys.stderr)
 
 
 if __name__ == "__main__":
