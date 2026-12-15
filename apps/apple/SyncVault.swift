@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 struct SyncPair: Codable, Sendable {
@@ -125,6 +126,12 @@ struct SyncFolder: Sendable {
       }
       var parent = (file.path as NSString).deletingLastPathComponent
       while !parent.isEmpty {
+        let ancestor = disk.root.appending(path: parent)
+        if FileManager.default.fileExists(atPath: ancestor.path),
+          try ancestor.resourceValues(forKeys: [.isHiddenKey]).isHidden == true
+        {
+          throw VaultIssue("Destination folder is hidden · " + parent)
+        }
         if targets.contains(linkKey(path: parent)) {
           throw VaultIssue("A file and a folder have the same name · " + parent)
         }
@@ -164,7 +171,17 @@ actor VaultSync {
   private let state: URL
   private let key: SymmetricKey
   private var archive: SyncArchive
-  private var running = false
+  // Each window owns a separate engine. Serialize the whole read/modify/write
+  // operation across windows, including network suspension points.
+  private func acquire() throws -> Int32 {
+    let fd = Darwin.open(state.appending(path: "sync.lock").path, O_RDWR | O_CREAT, 0o600)
+    guard fd >= 0 else { throw NoteError.unavailable }
+    guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+      Darwin.close(fd)
+      throw SyncFault.busy
+    }
+    return fd
+  }
 
   init(root: URL, scope: String, pair: SyncPair, storage: URL? = nil) throws {
     folder = try SyncFolder(root: root, folder: scope)
@@ -204,9 +221,9 @@ actor VaultSync {
   }
 
   func preview(deleteMissing: Bool = false) async throws -> SyncPreview {
-    guard !running else { throw SyncFault.busy }
-    running = true
-    defer { running = false }
+    let lock = try acquire()
+    defer { Darwin.close(lock) }
+    try await archive.transport.checkOwnership()
     let local = try folder.scan()
     try await refresh()
     let applied =
@@ -264,9 +281,9 @@ actor VaultSync {
   }
 
   func apply(_ plan: SyncPlan) async throws {
-    guard !running else { throw SyncFault.busy }
-    running = true
-    defer { running = false }
+    let lock = try acquire()
+    defer { Darwin.close(lock) }
+    try await archive.transport.checkOwnership()
     guard try folder.scan() == plan.local else { throw NoteError.changed }
     try await refresh()
     if archive.history.last?.id != plan.parent {
@@ -279,6 +296,8 @@ actor VaultSync {
       var updated = archive
       try await updated.publish(plan.result, id: plan.target, parent: plan.parent)
       archive = updated
+    } else {
+      try await archive.transport.stagePart(nil)
     }
     try folder.install(plan)
     try JSONEncoder().encode(plan.target).write(to: baseline, options: .atomic)
@@ -286,9 +305,9 @@ actor VaultSync {
   }
 
   func restore(_ id: UUID) async throws -> SyncPlan {
-    guard !running else { throw SyncFault.busy }
-    running = true
-    defer { running = false }
+    let lock = try acquire()
+    defer { Darwin.close(lock) }
+    try await archive.transport.checkOwnership()
     let local = try folder.scan()
     try await refresh()
     guard let current = archive.history.last?.id else { throw SyncFault.historyChanged }

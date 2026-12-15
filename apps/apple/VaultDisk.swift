@@ -57,6 +57,7 @@ struct VaultDisk: Sendable {
   {
     let pieces = path.components(separatedBy: "/")
     guard
+      !path.utf8.contains(0),
       pieces.allSatisfy({
         !$0.isEmpty && !$0.hasPrefix(".")
           && !$0.contains(where: { $0.isNewline || "\\:<>|?*".contains($0) })

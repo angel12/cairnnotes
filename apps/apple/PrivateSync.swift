@@ -30,7 +30,7 @@ actor PrivateSync {
     let data: Data
   }
 
-  private struct Cursor: Codable {
+  private struct Cursor: Codable, Equatable {
     var id = "start"
     var sequence = 0
   }
@@ -74,6 +74,20 @@ actor PrivateSync {
       ? try JSONDecoder().decode(Cursor.self, from: Data(contentsOf: position)) : Cursor()
   }
 
+  /// A different window may have advanced the share since this actor loaded.
+  /// Reject a stale actor before it can replace a newer cursor or queue.
+  func checkOwnership() throws {
+    let outbox = directory.appending(path: "outbox.json")
+    let position = directory.appending(path: "cursor.json")
+    let storedQueue =
+      FileManager.default.fileExists(atPath: outbox.path)
+      ? try JSONDecoder().decode([Envelope].self, from: Data(contentsOf: outbox)) : []
+    let storedCursor =
+      FileManager.default.fileExists(atPath: position.path)
+      ? try JSONDecoder().decode(Cursor.self, from: Data(contentsOf: position)) : Cursor()
+    guard queue == storedQueue, cursor == storedCursor else { throw SyncFault.historyChanged }
+  }
+
   private func context(_ id: String) -> Data { Data("cairn/v1/\(share)/\(id)".utf8) }
 
   private func open(_ envelope: Envelope) throws -> SyncRevision {
@@ -106,6 +120,22 @@ actor PrivateSync {
 
   func enqueue(_ revision: SyncRevision) throws {
     try persist(queue + [seal(revision)])
+  }
+
+  /// Snapshot uploads stage one part at a time. Never flush an abandoned
+  /// preview's bytes when the user approves a different set of files.
+  func stagePart(_ bytes: Data?) throws {
+    guard !running, queue.count <= 1 else { throw SyncFault.busy }
+    if let item = queue.first {
+      let prior = try open(item)
+      guard prior.path == ":part" else { throw SyncFault.invalidResponse }
+      if prior.bytes == bytes { return }  // Retry with the original operation ID.
+    }
+    if let bytes {
+      try persist([seal(SyncRevision(fileID: UUID(), path: ":part", bytes: bytes))])
+    } else if !queue.isEmpty {
+      try persist([])
+    }
   }
 
   /// Only the final manifest pointer publishes the previously uploaded chunks.

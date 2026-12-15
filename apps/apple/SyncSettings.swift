@@ -55,6 +55,9 @@ struct SavedPair: Codable {
   }
 
   func save(_ root: URL) throws {
+    guard try Self.read(root) == nil else {
+      throw VaultIssue("This vault is already paired. Reopen Private sync.")
+    }
     try Self.updateScopes(root, folder)
     var attributes = Self.query(root)
     attributes[kSecValueData as String] = try JSONEncoder().encode(self)

@@ -83,7 +83,7 @@ struct SyncArchive: Sendable {
       let hash = Data(SHA256.hash(data: part))
       hashes.append(hash)
       if parts[hash] == nil {
-        try await transport.enqueue(SyncRevision(fileID: UUID(), path: ":part", bytes: part))
+        try await transport.stagePart(part)
         try await transport.push()
         try await refresh()
         guard parts[hash] != nil else { throw SyncFault.historyChanged }
@@ -93,8 +93,7 @@ struct SyncArchive: Sendable {
   }
 
   mutating func publish(_ files: [SyncRevision], id: UUID, parent: UUID?) async throws {
-    // Only parts enter the persistent transport queue. Replaying them is harmless.
-    try await transport.push()
+    // Pull first in case an acknowledged part survived a lost response.
     try await refresh()
     guard history.last?.id == parent else { throw SyncFault.historyChanged }
     var entries: [Entry] = []
@@ -106,6 +105,7 @@ struct SyncArchive: Sendable {
     encoder.outputFormatting = [.sortedKeys]
     let hashes = try await upload(encoder.encode(entries))
     guard history.last?.id == parent else { throw SyncFault.historyChanged }
+    try await transport.stagePart(nil)
     let version = SyncVersion(id: id, date: Date(), parent: parent, manifest: hashes)
     try await transport.publish(
       SyncRevision(fileID: id, path: ":snapshot", bytes: encoder.encode(version)))

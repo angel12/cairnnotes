@@ -46,10 +46,16 @@ final class SyncTests: XCTestCase {
       XCTAssertEqual(try Data(contentsOf: b.appending(path: "Trail.md")), Data("private edit".utf8))
       return
     }
+    let otherWindow = try VaultSync(
+      root: a, scope: "Share", pair: pair, storage: root.appending(path: "sa"))
     let plan = try await one.preview()
     XCTAssertEqual(plan.plan.result.count, 2)
     XCTAssertFalse(plan.notices.isEmpty)
     try await one.apply(plan.plan)
+    do {
+      _ = try await otherWindow.preview()
+      XCTFail("Stale window reused its cached cursor")
+    } catch SyncFault.historyChanged {}
     let first = plan.plan.target
     let other = b.appending(path: "Trail.md")
     let join = try await two.preview()
@@ -124,11 +130,33 @@ final class SyncTests: XCTestCase {
     try saved.save(root)
     defer { try? SavedPair.remove(root) }
     XCTAssertEqual(try SavedPair.read(root)?.pair.key, pair.key)
+    XCTAssertThrowsError(try SavedPair(pair: pair, folder: "Elsewhere").save(root))
     let child = root.appending(path: "Notes/Child")
     defer { try? SavedPair.remove(child) }
     XCTAssertThrowsError(try saved.save(child))
     try SavedPair.remove(root)
     XCTAssertNil(try SavedPair.read(root))
+  }
+
+  func testAbandonedUploadIsNotReplayed() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let share = String(repeating: "a", count: 32)
+    let client = try PrivateSync(
+      root: root, port: 47392, share: share,
+      token: String(repeating: "b", count: 64), key: SymmetricKey(size: .bits256))
+    let queue = root.appending(path: share).appending(path: "outbox.json")
+    try await client.stagePart(Data("abandoned".utf8))
+    let first = try Data(contentsOf: queue)
+    try await client.stagePart(Data("abandoned".utf8))
+    XCTAssertEqual(try Data(contentsOf: queue), first)
+    try await client.stagePart(Data("approved".utf8))
+    let pending = await client.pending
+    XCTAssertEqual(pending, 1)
+    XCTAssertNotEqual(try Data(contentsOf: queue), first)
+    try await client.stagePart(nil)
+    let empty = await client.pending
+    XCTAssertEqual(empty, 0)
   }
 
   func testInvalidDestinations() throws {
@@ -140,6 +168,7 @@ final class SyncTests: XCTestCase {
       SyncRevision(fileID: UUID(), path: path, bytes: Data())
     }
     XCTAssertThrowsError(try folder.checkDestinations([file("../escape")]))
+    XCTAssertThrowsError(try folder.checkDestinations([file("note\0suffix")]))
     XCTAssertThrowsError(try folder.checkDestinations([file(".obsidian/config")]))
     XCTAssertThrowsError(try folder.checkDestinations([file("a"), file("A/b")]))
     XCTAssertThrowsError(try folder.checkDestinations([file("a.md"), file("A.md")]))
