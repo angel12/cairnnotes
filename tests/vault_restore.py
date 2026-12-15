@@ -150,6 +150,7 @@ with tempfile.TemporaryDirectory() as tmp:
             con.execute("UPDATE members_v1 SET expires=0")
         control(expired, "used")
         ticket = control(first, "invite", "guest", "viewer")
+        assert [m["label"] for m in json.loads(api(first)[1])["members"]] == ["guest"]
         second = control(ticket, "claim")
         control(ticket, "used")
         remaining = control(control(first, "invite", "keeper", "editor"), "claim")
@@ -187,6 +188,7 @@ with tempfile.TemporaryDirectory() as tmp:
         member(owner, first, "sync")
         assert files(shared) == {"Plan.md": b"offline"}
         (received/"Plan.md").write_text("local after last sync")
+        outstanding = control(first, "invite", "later", "viewer")
         control(first, "revoke", "guest")
         assert api(second, path="next/start", epoch=1)[0] == 403
         assert api(remaining, path="next/start", epoch=0)[0] == 412
@@ -200,6 +202,11 @@ with tempfile.TemporaryDirectory() as tmp:
         member(owner, first, "sync")
         member(keeper, remaining, "sync")
         assert files(keeper/"Vault"/"Incoming") == {"Plan.md": b"new epoch"}
+        # A ticket issued before rotation must also open the new bundle.
+        later = root/"later"
+        (later/"Vault"/"Incoming").mkdir(parents=True)
+        member(later, control(outstanding, "claim"), "sync")
+        assert files(later/"Vault"/"Incoming") == {"Plan.md": b"new epoch"}
         with sqlite3.connect(root/"group.sqlite") as con:
             assert con.execute("SELECT epoch FROM groups_v1").fetchone() == (1,)
             assert con.execute("SELECT substr(envelope,1,4) FROM ops ORDER BY seq DESC LIMIT 1").fetchone()[0] == bytes([0,0,0,1])

@@ -161,6 +161,12 @@ fn handle(
             };
             match c.action.as_str() {
                 "invite" => {
+                    // Unclaimed, expired tickets never received the folder keys.
+                    tx.execute(
+                        "DELETE FROM members_v1 WHERE share=?1 AND device IS NULL AND expires<=unixepoch()",
+                        [share],
+                    )
+                    .map_err(internal)?;
                     // Reserve space to rotate once per device, including pending invites.
                     // The owner sends one base64 key bundle per survivor in a 1 MiB request.
                     let count: i64 = tx

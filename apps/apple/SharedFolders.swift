@@ -126,6 +126,13 @@ extension Library {
       do { try await Task.sleep(for: interval) } catch { return }
       guard canSync(vault) else { continue }
       do {
+        let account = try SyncIdentity.account(vault)
+        if needsSyncReload(account) {
+          open(vault, select: selection)
+          continue
+        }
+        guard Self.pollingVaults.insert(account).inserted else { continue }
+        defer { Self.pollingVaults.remove(account) }
         if snapshot != SavedPair.generation || ContinuousClock.now >= retryAt {
           entries = try SavedPair.read(vault).filter {
             $0.live == true && $0.pair.folderOnly == true
@@ -175,10 +182,14 @@ extension Library {
             syncMessage =
               pending.isEmpty ? "Live sync · " + entry.folder : "Some folders need review"
             if preview.plan.local != preview.plan.output {
+              didInstallSync(vault)
               busy = false
               open(vault, select: selection)
               break
             }
+          } catch SyncFault.busy {
+            observed[id] = nil
+            continue
           } catch {
             observed[id] = nil
             pending.insert(id)

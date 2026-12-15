@@ -192,7 +192,7 @@ final class SyncTests: XCTestCase {
     let owner = try SyncPair(
       code: JSONSerialization.data(withJSONObject: raw).base64EncodedString())
     let invitation = try await owner.invite(owner.membership(), label: "Reader", role: "viewer")
-    let guest = try await SyncPair(code: invitation).claim()
+    let ticket = try SyncPair(code: invitation)
     let fm = FileManager.default
     let root = fm.temporaryDirectory.appending(path: UUID().uuidString)
     let source = root.appending(path: "Source")
@@ -207,15 +207,27 @@ final class SyncTests: XCTestCase {
     let writer = try await VaultSync.connect(
       root: source, scope: "Share", pair: owner, storage: root.appending(path: "server-state"))
     try await writer.apply(writer.preview().plan)
+    let pending = SavedPair(pair: ticket, folder: "Share", pendingToken: SyncPair.randomToken())
+    try SavedPair.store(dest, replacing: [], with: [pending])
+    // Simulate a lost response and reopen using only the saved credentials.
+    _ = try await ticket.claim(device: XCTUnwrap(pending.pendingToken))
+    let resumed = try XCTUnwrap(SavedPair.read(dest).first)
+    let guest = try await resumed.pair.claim(device: XCTUnwrap(resumed.pendingToken))
     let reader = try await VaultSync.connect(root: dest, scope: "Share", pair: guest)
     try await reader.apply(reader.preview().plan)
     let saved = SavedPair(
       pair: guest, folder: "Share", live: true,
       folderIdentity: try SyncIdentity.account(dest.appending(path: "Share")))
-    try SavedPair.store(dest, replacing: [], with: [saved])
+    try SavedPair.store(dest, replacing: [pending], with: [saved])
     defer { try? SavedPair.store(dest, replacing: [saved], with: []) }
     let library = Library()
     library.root = dest
+    let other = Library()
+    other.root = dest
+    other.index = try VaultIndex(VaultDisk(root: dest))
+    other.dirty = true
+    let second = Task { await other.watchShares(dest, interval: .milliseconds(100)) }
+    defer { second.cancel() }
     try Data("two".utf8).write(to: file)
     let change = try await writer.preview()
     XCTAssertTrue(change.liveSafe)
@@ -232,6 +244,13 @@ final class SyncTests: XCTestCase {
     }
     XCTAssertEqual(try Data(contentsOf: target), Data("two".utf8))
     XCTAssertEqual(library.index.text["Share/Plan.md"], "two")
+    XCTAssertEqual(other.index.text["Share/Plan.md"], "one")
+    other.dirty = false
+    for _ in 0..<100 {
+      if other.index.text["Share/Plan.md"] == "two" { break }
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    XCTAssertEqual(other.index.text["Share/Plan.md"], "two")
   }
 
   func testAbandonedUploadIsNotReplayed() async throws {

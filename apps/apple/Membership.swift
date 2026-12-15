@@ -31,7 +31,7 @@ private struct MemberChange: Encodable {
 }
 
 extension SyncPair {
-  private static func randomToken() -> String {
+  static func randomToken() -> String {
     SymmetricKey(size: .bits256).withUnsafeBytes { $0.map { String(format: "%02x", $0) }.joined() }
   }
 
@@ -114,14 +114,22 @@ extension SyncPair {
     return try JSONEncoder().encode(code).base64EncodedString()
   }
 
-  func claim() async throws -> SyncPair {
+  func claim(device: String = SyncPair.randomToken()) async throws -> SyncPair {
     guard invitation == true, let memberID, owner != true else {
       throw SyncFault.invalidConfiguration
     }
-    let device = Self.randomToken()
-    _ = try await request(MemberChange(action: "claim", id: memberID, device: Self.digest(device)))
-    return SyncPair(
+    let claimed = SyncPair(
       server: server, share: share, token: device, key: key, folderOnly: true, memberID: memberID)
+    try claimed.validate()
+    do {
+      _ = try await request(
+        MemberChange(action: "claim", id: memberID, device: Self.digest(device)))
+    } catch SyncFault.http(403) {
+      // A previous attempt may have committed before its response was lost.
+      // Only the device with the saved secret can authenticate this membership.
+      _ = try claimed.keys(await claimed.membership())
+    }
+    return claimed
   }
 
   func changeRole(_ report: Membership, id: String, role: String) async throws {

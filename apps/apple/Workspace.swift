@@ -44,6 +44,16 @@ enum VaultAction: String, Identifiable {
   @Published var revision = UUID()
   @Published var anchor: String?
   var syncGeneration = UUID()
+  static var pollingVaults = Set<String>()
+  private static var installs: [String: UUID] = [:]
+  private var indexedInstall: UUID?
+
+  func didInstallSync(_ url: URL) {
+    if let id = try? SyncIdentity.account(url) { Self.installs[id] = UUID() }
+  }
+
+  func needsSyncReload(_ id: String) -> Bool { indexedInstall != Self.installs[id] }
+
   @Published var syncMessage: String?
   @Published var busy = false
   var locked: Bool { dirty || busy || loading }
@@ -56,6 +66,7 @@ enum VaultAction: String, Identifiable {
     loading = true
     let scoped = url.startAccessingSecurityScopedResource()
     let isDemo = url == demo
+    let install = (try? SyncIdentity.account(url)).flatMap { Self.installs[$0] }
     Task {
       defer { loading = false }
       do {
@@ -91,6 +102,7 @@ enum VaultAction: String, Identifiable {
           if let reference, !result.paths.contains(reference) { self.reference = nil }
         }
         root = url
+        indexedInstall = install
         index = result
         capture = CaptureSettings.load(url)
         search = ""

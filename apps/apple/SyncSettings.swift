@@ -7,6 +7,7 @@ struct SavedPair: Codable, Equatable, Sendable {
   let folder: String
   var live: Bool?
   var folderIdentity: String?
+  var pendingToken: String?
 
   static func decode(_ data: Data) throws -> [SavedPair] {
     let decoder = JSONDecoder()
@@ -179,7 +180,9 @@ struct SyncSettings: View {
             .font(.caption)
           } else {
             LabeledContent("Folder", value: scope.isEmpty ? "Entire vault" : scope)
-            if let saved, saved.pair.folderOnly == true {
+            if saved?.pendingToken != nil {
+              Text("Invitation pending. Choose Preview changes to finish connecting.")
+            } else if let saved, saved.pair.folderOnly == true {
               if saved.pair.owner == true {
                 NavigationLink("Members and invitations") { MembersView(pair: saved.pair) }
               }
@@ -365,7 +368,7 @@ struct SyncSettings: View {
 
   private func perform(_ progress: String, action: @escaping @MainActor () async throws -> Void) {
     guard !library.locked else { return }
-    let claiming = saved == nil && configuration?.invitation == true
+    let claiming = configuration?.invitation == true
     error = nil
     message = progress
     library.busy = true
@@ -373,7 +376,9 @@ struct SyncSettings: View {
       defer { library.busy = false }
       do { try await action() } catch {
         canReset = await engine?.hasPendingWork ?? false
-        if claiming && saved != nil {
+        if saved?.pendingToken != nil {
+          message = "Invitation pending. Retry Preview changes on this connection."
+        } else if claiming && saved != nil {
           message = "Invitation claimed and saved. Retry Preview changes to finish connecting."
         } else if canReset {
           message =
@@ -408,16 +413,29 @@ struct SyncSettings: View {
           guard try folder.scan().isEmpty else {
             throw VaultIssue("Choose an empty folder to join this share.")
           }
-          let claimed: SyncPair
-          do { claimed = try await configuration.claim() } catch SyncFault.http(403) {
-            throw VaultIssue("Invitation used, expired or revoked. Ask the owner for a new code.")
-          }
-          code = try JSONEncoder().encode(claimed).base64EncodedString()
-          device = SavedPair(pair: claimed, folder: scope, folderIdentity: device.folderIdentity)
+          device.pendingToken = SyncPair.randomToken()
           try remember(device)
         }
       }
       try device.checkFolder(root)
+      if let token = device.pendingToken {
+        let claimed: SyncPair
+        do { claimed = try await configuration.claim(device: token) } catch SyncFault.http(403) {
+          throw VaultIssue(
+            "Invitation used, expired or revoked. Disconnect and ask the owner for a new code.")
+        }
+        let prior = try SavedPair.read(root)
+        guard let i = prior.firstIndex(of: device) else {
+          throw VaultIssue("Connection changed. Reopen sync.")
+        }
+        device = SavedPair(pair: claimed, folder: scope, folderIdentity: device.folderIdentity)
+        var updated = prior
+        updated[i] = device
+        try SavedPair.store(root, replacing: prior, with: updated)
+        connections = updated
+        saved = device
+        try device.checkFolder(root)
+      }
       let client = try await VaultSync.connect(
         root: root, scope: scope, pair: device.pair, expectedIdentity: device.folderIdentity)
       engine = client
@@ -454,6 +472,7 @@ struct SyncSettings: View {
       }
       try saved.checkFolder(root)
       try await engine.apply(selected)
+      library.didInstallSync(root)
       library.busy = false
       library.action = nil
       library.syncMessage = "Sync completed · " + Date().formatted(date: .omitted, time: .shortened)
