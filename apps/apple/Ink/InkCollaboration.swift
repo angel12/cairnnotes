@@ -1,10 +1,23 @@
 import Foundation
 
+extension InkDocument.Page {
+  // Infinite canvases grow independently at each edge. Coordinates stay absolute.
+  mutating func includeCanvas(_ rect: CGRect) {
+    guard isInfinite else { return }
+    let expanded = bounds.union(rect)
+    if expanded.minX < bounds.minX { canvasLeft = expanded.minX }
+    if expanded.minY < bounds.minY { canvasTop = expanded.minY }
+    width = expanded.width
+    height = expanded.height
+  }
+}
+
 /// Only additions made in this editor lifetime can be undone. A remote
 /// snapshot supplies the layer order of every already committed stroke.
 struct InkContributions: Sendable {
   struct Group: Sendable {
     let page: String
+    let bounds: CGRect
     let strokes: [InkDocument.Stroke]
   }
 
@@ -23,10 +36,13 @@ struct InkContributions: Sendable {
       after.starts(with: before)
     else { throw InkError.unsupported }
     stripped.pages[index].strokes = before
-    guard stripped == old else { throw InkError.unsupported }
+    var expected = old
+    expected.pages[index].includeCanvas(new.pages[index].bounds)
+    guard stripped == expected else { throw InkError.unsupported }
     let strokes = Array(after.dropFirst(before.count))
     guard strokes.allSatisfy({ removed[$0.id] == nil }) else { throw InkError.invalid }
-    groups.append(Group(page: old.pages[index].id, strokes: strokes))
+    groups.append(
+      Group(page: old.pages[index].id, bounds: new.pages[index].bounds, strokes: strokes))
     undone.removeAll()
   }
 
@@ -63,6 +79,7 @@ struct InkContributions: Sendable {
       guard let i = result.pages.firstIndex(where: { $0.id == group.page }) else {
         throw InkError.unsupported
       }
+      result.pages[i].includeCanvas(group.bounds)
       for stroke in group.strokes {
         if let (page, prior) = existing[stroke.id] {
           guard page == group.page, prior == stroke else { throw InkError.invalid }

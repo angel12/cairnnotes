@@ -17,7 +17,9 @@ struct InkChange: Codable {
     var pages = [Splice]()
     for (a, b) in zip(old.pages, new.pages) {
       guard a.id == b.id, a.width == b.width, a.height == b.height,
-        a.boxes == b.boxes, a.pins == b.pins
+        a.boxes == b.boxes, a.pins == b.pins, a.paperTemplate == b.paperTemplate,
+        a.infiniteCanvas == b.infiniteCanvas, a.canvasLeft == b.canvasLeft,
+        a.canvasTop == b.canvasTop
       else { return nil }
       let left = a.strokes
       let right = b.strokes

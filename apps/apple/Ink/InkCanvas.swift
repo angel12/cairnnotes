@@ -34,9 +34,17 @@ enum InkMode: String, CaseIterable {
       }
     }
 
-    static func reconcile(_ drawing: PKDrawing, previous: PKDrawing, records: [Self]) throws
+    static func reconcile(
+      _ drawing: PKDrawing, previous: PKDrawing, records: [Self], origin: CGPoint = .zero
+    ) throws
       -> [Self]
     {
+      func captured(_ stroke: PKStroke, id: String) throws -> Self {
+        var record = try Self(stroke, id: id)
+        record.transform[4] += origin.x
+        record.transform[5] += origin.y
+        return record
+      }
       let old = previous.strokes
       guard old.count == records.count else { throw InkError.invalid }
       let next = drawing.strokes
@@ -60,7 +68,7 @@ enum InkMode: String, CaseIterable {
                 return false
               }
               if identical { return true }
-              return (try? Self(stroke, id: records[i].id)) == records[i]
+              return (try? captured(stroke, id: records[i].id)) == records[i]
             })
           else { continue }
           matches[j] = available[key]?.remove(at: position)
@@ -68,7 +76,7 @@ enum InkMode: String, CaseIterable {
       }
       return try next.enumerated().map { j, stroke in
         guard let i = matches[j] else {
-          return try Self(stroke, id: UUID().uuidString)
+          return try captured(stroke, id: UUID().uuidString)
         }
         let prior = old[i]
         if (stroke.path as AnyObject) === (prior.path as AnyObject),
@@ -77,7 +85,7 @@ enum InkMode: String, CaseIterable {
         {
           return records[i]
         }
-        let fresh = try Self(stroke, id: records[i].id)
+        let fresh = try captured(stroke, id: records[i].id)
         return fresh == records[i] ? records[i] : fresh
       }
     }
@@ -98,6 +106,8 @@ enum InkMode: String, CaseIterable {
     final class Surface: UIView, PKCanvasViewDelegate, UIGestureRecognizerDelegate {
       let canvas = PKCanvasView()
       private let overlay = UIView()
+      private let paper = UIView()
+      private let guides = CAShapeLayer()
       private var cursors: (UIView & UIContentView)?
       private var cursorPage: String?
       private var cursorScale: CGFloat = 0
@@ -113,7 +123,7 @@ enum InkMode: String, CaseIterable {
       private var previous = PKDrawing()
       private var installed: UUID?
       private var pageID: String?
-      private var pageHeight: CGFloat?
+      private var workspace = CGRect.zero
       private var moving: String?
       private var origin = CGPoint.zero
       private lazy var move = UIPanGestureRecognizer(target: self, action: #selector(dragged))
@@ -125,8 +135,15 @@ enum InkMode: String, CaseIterable {
         super.init(frame: frame)
         overrideUserInterfaceStyle = .light
         canvas.maximumSupportedContentVersion = .version1
-        canvas.backgroundColor = .white
-        canvas.isOpaque = true
+        paper.backgroundColor = .white
+        paper.isUserInteractionEnabled = false
+        paper.clipsToBounds = true
+        guides.strokeColor = InkDocument.Paper.guideColor
+        guides.fillColor = nil
+        paper.layer.addSublayer(guides)
+        addSubview(paper)
+        canvas.backgroundColor = .clear
+        canvas.isOpaque = false
         canvas.bounces = false
         canvas.bouncesZoom = false
         canvas.contentInsetAdjustmentBehavior = .never
@@ -153,34 +170,44 @@ enum InkMode: String, CaseIterable {
         super.layoutSubviews()
         guard let page = configuration?.session.current.page, bounds.width > 0, bounds.height > 0
         else { return }
-        let fit = min(bounds.width / page.width, bounds.height / min(page.height, 1024))
-        let size = CGSize(width: page.width * fit, height: min(bounds.height, page.height * fit))
+        let fit = min(bounds.width / page.fitSize.width, bounds.height / page.fitSize.height)
+        let size = CGSize(
+          width: min(bounds.width, page.editorSize.width * fit),
+          height: min(bounds.height, page.editorSize.height * fit))
         let rect = CGRect(
           x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2, width: size.width,
           height: size.height)
-        if pageID != page.id || canvas.frame != rect || pageHeight != page.height {
+        if pageID != page.id || canvas.frame != rect || workspace != page.editorBounds {
           let samePage = pageID == page.id
           let oldZoom = canvas.zoomScale
           let center = CGPoint(
-            x: (canvas.contentOffset.x + canvas.bounds.width / 2) / oldZoom,
-            y: (canvas.contentOffset.y + canvas.bounds.height / 2) / oldZoom)
+            x: (canvas.contentOffset.x + canvas.bounds.width / 2) / oldZoom + workspace.minX,
+            y: (canvas.contentOffset.y + canvas.bounds.height / 2) / oldZoom + workspace.minY)
           pageID = page.id
-          pageHeight = page.height
+          workspace = page.editorBounds
+          paper.frame = rect
           canvas.frame = rect
           overlay.frame = rect
           canvas.maximumZoomScale = max(6, fit * 4)
           canvas.minimumZoomScale = min(1, fit)
           canvas.zoomScale = 1
-          canvas.contentSize = page.bounds.size
+          canvas.contentSize = page.editorSize
           canvas.minimumZoomScale = fit
           let zoom = samePage ? min(canvas.maximumZoomScale, max(fit, oldZoom)) : fit
           canvas.zoomScale = zoom
-          canvas.contentOffset =
-            samePage
-            ? CGPoint(
-              x: max(0, min(page.width * zoom - rect.width, center.x * zoom - rect.width / 2)),
-              y: max(0, min(page.height * zoom - rect.height, center.y * zoom - rect.height / 2)))
-            : .zero
+          let focus =
+            samePage ? center : CGPoint(x: page.fitSize.width / 2, y: page.fitSize.height / 2)
+          canvas.contentOffset = CGPoint(
+            x: max(
+              0,
+              min(
+                workspace.width * zoom - rect.width,
+                (focus.x - workspace.minX) * zoom - rect.width / 2)),
+            y: max(
+              0,
+              min(
+                workspace.height * zoom - rect.height,
+                (focus.y - workspace.minY) * zoom - rect.height / 2)))
         }
         positionLabels()
       }
@@ -202,7 +229,13 @@ enum InkMode: String, CaseIterable {
         let page = value.session.current.page
         if installed != value.revision {
           do {
-            let next = PKDrawing(strokes: try page.strokes.map { try $0.pencilStroke() })
+            let next = PKDrawing(
+              strokes: try page.strokes.map { record in
+                var translated = record
+                translated.transform[4] -= page.editorBounds.minX
+                translated.transform[5] -= page.editorBounds.minY
+                return try translated.pencilStroke()
+              })
             installed = value.revision
             install(next)
             setNeedsLayout()
@@ -259,7 +292,16 @@ enum InkMode: String, CaseIterable {
       private func positionLabels() {
         guard let page = configuration?.session.current.page else { return }
         let z = canvas.zoomScale
-        let offset = canvas.contentOffset
+        let offset = CGPoint(
+          x: canvas.contentOffset.x + workspace.minX * z,
+          y: canvas.contentOffset.y + workspace.minY * z)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        guides.frame = paper.bounds
+        guides.lineWidth = 0.75 * z
+        guides.path = page.paperTemplate?.guides(
+          in: CGRect(origin: offset, size: paper.bounds.size), scale: z)
+        CATransaction.commit()
         if let presence = configuration?.session.together?.presence {
           if cursorPage != page.id || cursorScale != z || cursorOffset != offset {
             cursorPage = page.id
@@ -357,7 +399,8 @@ enum InkMode: String, CaseIterable {
         else { return }
         let drawing = canvas.drawing
         let strokes = try InkDocument.Stroke.reconcile(
-          drawing, previous: previous, records: config.session.current.page.strokes)
+          drawing, previous: previous, records: config.session.current.page.strokes,
+          origin: config.session.current.page.editorBounds.origin)
         if strokes == config.session.current.page.strokes {
           previous = drawing
           return
@@ -373,8 +416,8 @@ enum InkMode: String, CaseIterable {
         let p = sender.location(in: overlay)
         guard overlay.bounds.contains(p) else { return nil }
         return CGPoint(
-          x: (p.x + canvas.contentOffset.x) / canvas.zoomScale,
-          y: (p.y + canvas.contentOffset.y) / canvas.zoomScale)
+          x: (p.x + canvas.contentOffset.x) / canvas.zoomScale + workspace.minX,
+          y: (p.y + canvas.contentOffset.y) / canvas.zoomScale + workspace.minY)
       }
       private func item(_ sender: UIGestureRecognizer) -> UIView? {
         let p = sender.location(in: overlay)
@@ -412,12 +455,16 @@ enum InkMode: String, CaseIterable {
             var page = state.page
             if let i = page.boxes.firstIndex(where: { $0.id == id }) {
               var box = page.boxes[i]
-              box.x = min(page.width - box.width, max(0, box.x + dx))
-              box.y = min(page.height - box.height, max(0, box.y + dy))
+              let p = page.clamped(
+                CGPoint(x: box.x + dx, y: box.y + dy),
+                size: CGSize(width: box.width, height: box.height))
+              box.x = p.x
+              box.y = p.y
               page.boxes[i] = box
             } else if let i = page.pins.firstIndex(where: { $0.id == id }) {
-              page.pins[i].x = min(page.width, max(0, page.pins[i].x + dx))
-              page.pins[i].y = min(page.height, max(0, page.pins[i].y + dy))
+              let p = page.clamped(CGPoint(x: page.pins[i].x + dx, y: page.pins[i].y + dy))
+              page.pins[i].x = p.x
+              page.pins[i].y = p.y
             }
             state.page = page
           }
@@ -430,3 +477,47 @@ enum InkMode: String, CaseIterable {
     }
   }
 #endif
+
+extension InkDocument.Paper {
+  var title: String {
+    if self == .blank { return "Blank" }
+    return "\(isGraph ? "Graph" : "Ruled") · \(Int(spacing)) pt"
+  }
+
+  static let guideColor = CGColor(srgbRed: 0.69, green: 0.79, blue: 0.88, alpha: 1)
+
+  // All renderers use the same page origin, including cropped preview patches.
+  func guides(in rect: CGRect, scale: CGFloat = 1) -> CGPath {
+    let path = CGMutablePath()
+    guard self != .blank, scale > 0 else { return path }
+    let step = spacing * scale
+    for y in stride(from: ceil(rect.minY / step) * step, through: rect.maxY, by: step) {
+      path.move(to: CGPoint(x: 0, y: y - rect.minY))
+      path.addLine(to: CGPoint(x: rect.width, y: y - rect.minY))
+    }
+    if isGraph {
+      for x in stride(from: ceil(rect.minX / step) * step, through: rect.maxX, by: step) {
+        path.move(to: CGPoint(x: x - rect.minX, y: 0))
+        path.addLine(to: CGPoint(x: x - rect.minX, y: rect.height))
+      }
+    }
+    return path
+  }
+}
+
+struct InkPaper: View {
+  let template: InkDocument.Paper?
+  var scale: CGFloat = 1
+  var origin: CGPoint = .zero
+
+  var body: some View {
+    Color.white.overlay {
+      if let template, template != .blank {
+        GeometryReader { geo in
+          Path(template.guides(in: CGRect(origin: origin, size: geo.size), scale: scale))
+            .stroke(Color(cgColor: InkDocument.Paper.guideColor), lineWidth: 0.75 * scale)
+        }.clipped()
+      }
+    }.allowsHitTesting(false)
+  }
+}

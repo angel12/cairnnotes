@@ -478,6 +478,10 @@ actor VaultSync {
       var previous = prior.document
       for i in shape.pages.indices { shape.pages[i].strokes = [] }
       for i in previous.pages.indices { previous.pages[i].strokes = [] }
+      guard shape.pages.count == previous.pages.count else { throw SyncFault.historyChanged }
+      for i in previous.pages.indices {
+        previous.pages[i].includeCanvas(shape.pages[i].bounds)
+      }
       guard shape == previous else { throw SyncFault.historyChanged }
     }
     var version = head

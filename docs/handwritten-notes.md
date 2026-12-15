@@ -4,7 +4,7 @@ Phase 7 · Drawing feedback, recovery and link navigation · December 2026
 
 ## Create a handwritten note
 
-1. On Mac, iPad or iPhone, choose **Vault options → New handwritten note**. Enter a name such as `Field notes/Creek`. Cairn creates a blank `.cairnink` file immediately. To change an existing drawing, open it and tap **Edit**.
+1. On Mac, iPad or iPhone, choose **New note** (⌘N) or **New note here** from a folder. Select **Handwritten**, enter a name such as `Field notes/Creek`, and choose a paper template. Under **Canvas size**, keep **Pages** (the default) or choose **Infinite canvas**. This choice is fixed when you create the note. Choose **Create** to open the new `.cairnink` file for editing. To change an existing drawing, open it and tap **Edit**.
 2. On iPad or iPhone, draw with Apple Pencil or enable **Finger drawing** using the hand icon. Choose **Pen** or **Marker** and tap the color swatch. Use **Erase** to remove part of a stroke or **Select** to move ink. Pinch to zoom. On Mac, draw with a mouse or trackpad. Click a stroke to erase it or drag one stroke with **Select**. The Mac eraser removes a whole stroke. Wait until you release the mouse or trackpad before pressing Command-S. Cairn blocks saves during a drag. On iPad, resizing or extending the current page preserves the visible center and zoom within the new page limits.
 3. Choose **Text** and tap the paper to type. Tap an existing label to edit or delete it. Drag a label in Text mode to move it. Undo and redo cover both text and strokes. Closing a new box without text leaves the paper unchanged. Each label can hold up to 65,536 UTF-8 bytes.
 4. Choose **Pin** and tap a location, then **Save and copy link to here**. Paste the wikilink into a Markdown note. Drag the pin in Pin mode to change its location while keeping the same link. **Copy fixed coordinates** works during editing if the page and point already exist in the saved drawing. Save new pages or extended areas first. If saving a pin fails, retry or copy a valid fixed location. A fixed link stays at the same coordinates when the pin moves. On iPad or iPhone with finger drawing off, you can also long-press with a finger in Pen or Marker mode.
@@ -12,7 +12,9 @@ Phase 7 · Drawing feedback, recovery and link navigation · December 2026
 
 ### Paper, labels and links
 
-- Open the page counter to add or switch pages, move a page earlier or later, or choose **Extend paper**. Each extension adds up to 1,024 points below the page, up to 16,384 points total. Existing pins and page coordinates stay put. Undo and redo include page changes.
+- While editing, open the page counter → **Paper template** or use the grid button on an infinite canvas. Choose blank paper, ruled lines spaced 20, 28 or 36 points apart, or graph squares measuring 12, 20 or 32 points. Guides appear in the editor, reader and PDF, and stay separate from erasable ink and handwriting recognition.
+- On an **Infinite canvas**, pan in any direction to keep working. The saved page grows in 256-point increments as you add or move ink, labels and pins. Each axis runs from −16,384 to +16,384 points. The original top-left corner stays at (0, 0), so fixed links keep their destinations. Update Cairn on other devices before opening drawings with negative coordinates. Panning alone leaves the saved area unchanged.
+- With **Pages**, each page starts at 768 × 1,024 points. New pages inherit the current template. Open the page counter to add or switch pages, move a page earlier or later, or choose **Extend paper**. Each extension adds up to 1,024 points below the page, up to 16,384 points total. Existing pins and page coordinates stay put. Undo and redo include page changes.
 - Enable **Markdown** in a text box to write inline formatting, tags and links such as `**Route** [[Trip log#Creek|Meeting notes]]`. The editor shows the source. Save to see formatting and follow internal links in the reader. Relative paths start at the drawing’s folder. Plain labels keep their literal text. Embeds participate in folder checks but do not render embedded files inside the box.
 - Open **Graph** to explore links in both directions. Drawings appear in indigo and the current selection in orange. Local scope follows links from the selected note or drawing.
 
@@ -52,7 +54,7 @@ Update both apps and the private sync server, then finish a normal sync of the d
 
 Anyone authorized for the private connection could see marks you later undo or discard. The relay holds encrypted previews in memory and sees activity timing and sizes. The setting defaults off. Managed shared folders and recovered drafts are excluded.
 
-Pen, marker, selection moves, erasing, undo and redo can appear before Save. Changes to text, pins or page structure stop the preview. Two writers pause viewing. If the preview pauses, **Save** and allow ordinary sync to finish. Leaving the foreground stops sharing for that editing session. **Discard** clears the preview. A lost connection may leave the last marks visible briefly. Export, search and editing on the receiving device use the saved drawing.
+Pen, marker, selection moves, erasing, undo and redo can appear before Save. Changes to text, pins, paper templates or page structure stop the preview. This includes growing the bounds of an infinite canvas. Two writers pause viewing. If the preview pauses, **Save** and allow ordinary sync to finish. Leaving the foreground stops sharing for that editing session. **Discard** clears the preview. A lost connection may leave the last marks visible briefly. Export, search and editing on the receiving device use the saved drawing.
 
 See [live ink](live-ink.md) for protocol limits and verification.
 
@@ -88,11 +90,11 @@ The [vault tests](../tests/apple/InkVaultTests.swift) cover interrupted moves an
 
 The [Rust inspector](../src/ink.rs) checks the experimental format before the [Apple reader](../apps/apple/Ink/InkReader.swift) sends geometry to PencilKit. Files can contain up to 16 MiB, 256 pages, and 10,000 strokes, 1,024 boxes and 4,096 pins per page. IDs use 1–128 ASCII letters, digits, hyphens or underscores and must be unique across the document. Supported strokes are pen and marker. Use the full extension in every link. A missing or ambiguous file leaves the source open. An invalid fragment opens the first page with a warning.
 
-Cairn never rewrites a drawing when opening it. Unsupported or damaged files remain on disk and appear in the vault report. Additional metadata stays in the original bytes. The current reader displays white paper and uses a bounded preview while panning, then renders the visible region at higher resolution. The rest of this document describes the longer-term design and the prototype measurements.
+Cairn never rewrites a drawing when opening it. Unsupported or damaged files remain on disk and appear in the vault report. Additional metadata stays in the original bytes. The current reader displays the page template on white paper and uses a bounded preview while panning, then renders the visible region at higher resolution. The rest of this document describes the longer-term design and the prototype measurements.
 
 ## What it should feel like
 
-Create **New handwritten note** beside a Markdown note. Write on the iPad, type a label above a diagram, then long-press the diagram and choose **Copy link to here**. Paste the link into a meeting summary. On a Mac, follow it to the highlighted diagram and use Back to return to the summary. The summary stays ordinary Markdown.
+Choose **New note → Handwritten** beside a Markdown note. Write on the iPad, type a label above a diagram, then long-press the diagram and choose **Copy link to here**. Paste the link into a meeting summary. On a Mac, follow it to the highlighted diagram and use Back to return to the summary. The summary stays ordinary Markdown.
 
 Give handwritten notes a pen icon in the file tree, quick switcher, tabs and search. Search saved text boxes and filenames. Keep text selectable and accessible. Offer **Draw**, **Text** and **Select** modes with a shared undo history. Pencil draws, fingers pan and pinch, and finger drawing is an explicit option. Lock the text layer against accidental edits while drawing.
 

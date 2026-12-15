@@ -33,6 +33,27 @@ final class InkTogetherTests: XCTestCase {
     XCTAssertThrowsError(try mine.record(from: local, to: edited, index: 1))
   }
 
+  func testConcurrentCanvasGrowthPreservesBothEdges() throws {
+    var page = InkDocument.Page.blank(paper: .graph)
+    page.infiniteCanvas = true
+    let saved = InkDocument(pages: [page])
+    var local = saved
+    local.pages[0].includeCanvas(CGRect(x: -256, y: -512, width: 512, height: 1024))
+    local.pages[0].strokes.append(
+      try InkExperiment.document(InkExperiment.drawing()).pages[0].strokes[0])
+    var edits = InkContributions()
+    try edits.record(from: saved, to: local, index: 0)
+    var remote = saved
+    remote.pages[0].includeCanvas(CGRect(x: 0, y: 0, width: 2048, height: 2048))
+    let combined = try edits.applying(to: remote)
+    XCTAssertEqual(combined.pages[0].bounds, local.pages[0].bounds.union(remote.pages[0].bounds))
+    XCTAssertEqual(combined.pages[0].paperTemplate, .graph)
+    XCTAssertEqual(try edits.applying(to: combined), combined)
+    var changed = saved
+    changed.pages[0].paperTemplate = .blank
+    XCTAssertNil(InkChange.diff(from: saved, to: changed))
+  }
+
   @MainActor func testTransientCursorIsolationAndExpiry() throws {
     let pair = SyncPair(
       server: URL(string: "http://127.0.0.1:1")!, share: String(repeating: "a", count: 32),

@@ -77,10 +77,7 @@ struct InkPeer: Codable, Identifiable, Equatable {
     if local.points.count == 96 {
       local.points = stride(from: 0, to: 96, by: 2).map { local.points[$0] }
     }
-    local.points.append(
-      CGPoint(
-        x: min(page.width, max(0, point.x)).rounded(),
-        y: min(page.height, max(0, point.y)).rounded()))
+    local.points.append(page.clamped(CGPoint(x: point.x.rounded(), y: point.y.rounded())))
     changed = true
   }
 
@@ -110,7 +107,7 @@ struct InkPeer: Codable, Identifiable, Equatable {
         let page = pages.first(where: { $0.id == peer.page }),
         peer.points.count <= (peer.drawing ? 96 : 1),
         peer.points.allSatisfy({
-          (0...page.width).contains($0.x) && (0...page.height).contains($0.y)
+          page.clamped($0) == $0
         })
       else { continue }
       if let i = next.firstIndex(where: { $0.id == peer.id }) {
