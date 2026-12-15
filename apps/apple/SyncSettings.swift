@@ -447,6 +447,7 @@ struct SyncSettings: View {
             guard let saved else { return }
             try SavedPair.store(
               root, replacing: connections, with: connections.filter { $0 != saved })
+            library.automaticSyncResults[saved.folder] = nil
             library.syncMessage = nil
             library.action = nil
           } catch { self.error = error.localizedDescription }
@@ -498,6 +499,7 @@ struct SyncSettings: View {
       saved = entry
       library.syncGeneration = UUID()
       library.syncNeedsAttention = false
+      library.automaticSyncResults[entry.folder] = on ? "Awaiting sync" : nil
       library.syncMessage = on ? "Live sync enabled" : "Live sync paused"
     } catch { self.error = error.localizedDescription }
   }
@@ -616,7 +618,9 @@ struct SyncSettings: View {
       library.busy = false
       library.action = nil
       library.syncNeedsAttention = false
-      library.syncMessage = "Sync completed · " + Date().formatted(date: .omitted, time: .shortened)
+      let message = "Sync completed · " + Date().formatted(date: .omitted, time: .shortened)
+      if saved.live == true { library.automaticSyncResults[saved.folder] = message }
+      library.syncMessage = message
       library.open(root, select: library.selection)
     }
   }

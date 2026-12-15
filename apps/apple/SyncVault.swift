@@ -255,24 +255,38 @@ struct SyncFolder: Sendable {
     }
   }
 
-  func install(_ plan: SyncPlan) throws {
+  @discardableResult
+  func install(_ plan: SyncPlan, automatic: Bool = false) throws -> Bool {
     let output = plan.output
-    guard try scan() == plan.local else { throw NoteError.changed }
+    guard try scan() == plan.local else {
+      if automatic { return false }
+      throw NoteError.changed
+    }
     try checkDestinations(plan.result)
-    // Retire old names before creating new ones, including case-only moves.
-    for (path, bytes) in plan.local where output[path] == nil {
-      try validate()
-      try vault.trash(folder.isEmpty ? path : folder + "/" + path, expecting: bytes)
-    }
-    for (path, bytes) in output where plan.local[path] != bytes {
-      try validate()
-      if let before = plan.local[path] {
-        try disk.file(path).replace(bytes, expecting: before)
-      } else {
-        try disk.installNew(path, data: bytes)
+    var wroteFiles = false
+    do {
+      // Retire old names before creating new ones, including case-only moves.
+      for (path, bytes) in plan.local where output[path] == nil {
+        try validate()
+        try vault.trash(folder.isEmpty ? path : folder + "/" + path, expecting: bytes)
+        wroteFiles = true
       }
+      for (path, bytes) in output where plan.local[path] != bytes {
+        try validate()
+        if let before = plan.local[path] {
+          try disk.file(path).replace(bytes, expecting: before)
+        } else {
+          try disk.installNew(path, data: bytes)
+        }
+        wroteFiles = true
+      }
+    } catch NoteError.changed where automatic && !wroteFiles {
+      return false
     }
-    guard try scan() == output else { throw NoteError.changed }
+    // Every replacement checked its own original bytes. A later autosave is
+    // the next local revision and must not invalidate a completed install.
+    if !automatic, try scan() != output { throw NoteError.changed }
+    return true
   }
 }
 
@@ -484,10 +498,16 @@ actor VaultSync {
       liveSafe: safe && notices.isEmpty, moves: moves)
   }
 
-  func apply(_ plan: SyncPlan) async throws {
+  enum ApplyResult { case installed, noLocalWrites, deferred }
+
+  @discardableResult
+  func apply(
+    _ plan: SyncPlan, canInstallAutomatically: (@MainActor @Sendable () -> Bool)? = nil
+  ) async throws -> ApplyResult {
     let lock = try acquire()
     defer { Darwin.close(lock) }
     try await archive.transport.checkOwnership()
+    if canInstallAutomatically != nil, hasPendingWork { return .deferred }
     guard try folder.scan() == plan.local else { throw NoteError.changed }
     try await refresh()
     guard archive.history.last?.id == plan.parent else { throw SyncFault.historyChanged }
@@ -502,9 +522,26 @@ actor VaultSync {
     } else {
       try await archive.transport.stagePart(nil)
     }
-    try folder.install(plan)
+    let writesFiles = plan.local != plan.output
+    if writesFiles, let canInstallAutomatically, !(await canInstallAutomatically()) {
+      // No local install has started. Reconcile from the existing baseline on
+      // the next pass, including any snapshot we just published.
+      try FileManager.default.removeItem(at: journal)
+      return .deferred
+    }
+    if writesFiles || canInstallAutomatically == nil {
+      guard try folder.install(plan, automatic: canInstallAutomatically != nil) else {
+        try FileManager.default.removeItem(at: journal)
+        return .deferred
+      }
+    } else {
+      // The published snapshot describes the bytes captured at preview. An edit
+      // saved during transfer is a new change relative to that snapshot.
+      try folder.validate()
+    }
     try JSONEncoder().encode(plan.target).write(to: baseline, options: VaultDisk.privateWrite)
     try FileManager.default.removeItem(at: journal)
+    return writesFiles ? .installed : .noLocalWrites
   }
 
   func operation(for version: UUID) -> String? { archive.snapshotOperations[version] }

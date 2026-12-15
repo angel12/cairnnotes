@@ -296,7 +296,7 @@ extension EditorSession {
   /// and the undo history outside that span survive. Neither the text binding nor the text
   /// delegate hears about it. Returns false, changing nothing, while an input method is composing.
   @discardableResult
-  func applyLiveText(_ text: String, selection: NSRange) -> Bool {
+  func applyLiveText(_ text: String, selection: NSRange? = nil) -> Bool {
     guard !liveComposing else { return false }
     #if os(macOS)
       guard let storage = view.textStorage else { return false }
@@ -317,6 +317,18 @@ extension EditorSession {
     if tail > 0 && UTF16.isTrailSurrogate(old[old.count - tail]) { tail -= 1 }
     let range = NSRange(location: head, length: old.count - head - tail)
     let inserted = new.count - head - tail
+    // Snapshot sync has no CRDT caret anchor. Map the existing selection
+    // through the replacement while it still refers to the old buffer.
+    let nextSelection = selection ?? {
+      let current = liveSelection
+      func mapped(_ offset: Int) -> Int {
+        if offset < head { return offset }
+        if offset >= NSMaxRange(range) { return offset + inserted - range.length }
+        return head + min(offset - head, inserted)
+      }
+      let start = mapped(current.location)
+      return NSRange(location: start, length: mapped(NSMaxRange(current)) - start)
+    }()
     var anchor: (offset: Int, top: CGFloat)?
     if range.length > 0 || inserted > 0 {
       if let offset = liveViewport?.lowerBound, let rect = liveRect(at: offset) {
@@ -349,7 +361,7 @@ extension EditorSession {
       #endif
       liveEdits.remote = false
     }
-    liveSelection = selection
+    liveSelection = nextSelection
     refresh()
     if let anchor {
       // Hold the first visible line still when a peer edits above it.

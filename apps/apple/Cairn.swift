@@ -146,6 +146,16 @@ struct NoteView: View {
       editor.view.pasteImage = paste
       editor.view.activate = activate
     }
+    .onChange(of: library.syncIndexRevision) {
+      guard library.selection == path, !dirty, let text = library.index.text[path],
+        let original, original != Data(text.utf8),
+        editor.applyLiveText(text)
+      else { return }
+      self.original = Data(text.utf8)
+      bodyText = text
+      links = library.index.links[path] ?? []
+      recount()
+    }
     .onChange(of: scenePhase) { _, phase in if phase != .active { flushAutosave() } }
     .onDisappear {
       library.noteSheetOpen = false
@@ -510,6 +520,18 @@ struct NoteView: View {
     return count
   }
 
+  private var footerStatus: String {
+    if library.syncProgress != nil { return library.syncMessage ?? status }
+    switch status {
+    case "Saved locally", "Local only", "Sample · saved locally":
+      if let folder = library.automaticSyncFolder(for: path),
+        let result = library.automaticSyncResults[folder] { return result }
+      return library.syncNeedsAttention ? library.syncMessage ?? status : status
+    default:
+      return status
+    }
+  }
+
   private var footer: some View {
     VStack(spacing: 0) {
       Divider()
@@ -544,7 +566,7 @@ struct NoteView: View {
         if !liveStatus.isEmpty {
           Text(liveStatus).foregroundStyle(.teal).lineLimit(1)
         }
-        Text(library.syncProgress == nil ? status : library.syncMessage ?? status).lineLimit(1)
+        Text(footerStatus).lineLimit(1)
           .truncationMode(.middle)
         Spacer(minLength: 12)
         Text("\(wordCount) words").monospacedDigit()
@@ -625,9 +647,19 @@ struct NoteView: View {
     status = "Saving…"
     // Stale offsets must never activate a link while typing.
     links = []
-    library.stageDraft(drafts, disk: disk, path: path, original: original, text: value) {
+    library.stageDraft(
+      drafts, disk: disk, path: path, original: original, text: value,
+      canRebase: { !editor.liveComposing }
+    ) {
       [base = $original, parsed = $links, message = $status] saved, links, status in
-      if let saved { base.wrappedValue = saved }
+      if let saved {
+        base.wrappedValue = saved
+        if !saved.elementsEqual(value.utf8), let merged = String(data: saved, encoding: .utf8),
+          editor.applyLiveText(merged) {
+          bodyText = merged
+          recount()
+        }
+      }
       parsed.wrappedValue = links
       message.wrappedValue = status
     }
