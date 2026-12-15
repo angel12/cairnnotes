@@ -214,6 +214,55 @@ mod tests {
     }
 
     #[test]
+    fn persistence_failure_leaves_part_and_snapshot_retryable() {
+        let mut archive = Archive::new("a".repeat(32), &[0; 32]).unwrap();
+        let id = Uuid::new_v4();
+        let manifest = b"[]";
+        let snapshot = serde_json::json!({
+            "id": id, "manifest": [BASE64_STANDARD.encode(Sha256::digest(manifest))]
+        })
+        .to_string();
+        for (sequence, (path, bytes)) in [
+            (":part", manifest.as_slice()),
+            (":snapshot", snapshot.as_bytes()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let operation = format!("{sequence:032x}");
+            let iv = [sequence as u8; 12];
+            let mut sealed = serde_json::to_vec(&serde_json::json!({
+                "fileID": id, "path": path, "bytes": BASE64_STANDARD.encode(bytes)
+            }))
+            .unwrap();
+            let aad = format!("cairn/v1/{}/{operation}", archive.share);
+            archive
+                .key
+                .seal_in_place_append_tag(
+                    Nonce::assume_unique_for_key(iv),
+                    Aad::from(aad.as_bytes()),
+                    &mut sealed,
+                )
+                .unwrap();
+            let envelope = [iv.as_slice(), &sealed].concat();
+            let size = archive.size;
+            let cursor = archive.cursor.clone();
+            let error = archive
+                .ingest(&operation, &envelope, || bail!("disk full"))
+                .unwrap_err();
+            assert_eq!(error.to_string(), "disk full");
+            assert_eq!(archive.sequence(), sequence);
+            assert_eq!(archive.parts.len(), sequence);
+            assert!(archive.snapshots.is_empty());
+            assert_eq!(archive.head, None);
+            assert_eq!(archive.size, size);
+            assert_eq!(archive.cursor, cursor);
+            archive.ingest(&operation, &envelope, || Ok(())).unwrap();
+        }
+        assert_eq!(archive.head, Some(id));
+    }
+
+    #[test]
     fn manifest_paths_are_relative_and_visible() {
         assert!(safe_path("Journal/Crête.md"));
         for path in [

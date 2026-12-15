@@ -12,6 +12,43 @@ final class VaultTests: XCTestCase {
   }
 
   #if os(macOS)
+    @MainActor func testAgentReloadUpdatesOnlyWindowsContainingChangedNote() async throws {
+      let disk = try fixture()
+      let parent = Library()
+      let nested = Library()
+      let unchanged = Library()
+      let outside = Library()
+      let path = "North/Camp.md"
+      let north = disk.root.appending(path: "North")
+      parent.root = disk.root
+      nested.root = north
+      nested.index = try VaultIndex(VaultDisk(root: north))
+      nested.navigate("Camp.md")
+      unchanged.root = disk.root
+      unchanged.index = try VaultIndex(disk)
+      unchanged.navigate("Welcome.md")
+      outside.root = disk.root.appending(path: "South")
+      let otherEditor = unchanged.editorRevision
+      let file = try disk.file(path)
+      for text in ["approved", "undone"] {
+        let editor = nested.editorRevision
+        try file.replace(Data(text.utf8), expecting: file.read())
+        parent.reloadAgentChange(disk.root, path: path)
+        XCTAssertFalse(outside.loading)
+        for window in [parent, nested, unchanged] {
+          for _ in 0..<100 where window.loading { try await Task.sleep(for: .milliseconds(25)) }
+          XCTAssertFalse(window.loading)
+          XCTAssertNil(window.error)
+        }
+        XCTAssertEqual(parent.selection, path)
+        XCTAssertEqual(parent.index.text[path], text)
+        XCTAssertEqual(nested.index.text["Camp.md"], text)
+        XCTAssertNotEqual(nested.editorRevision, editor)
+        XCTAssertEqual(unchanged.index.text[path], text)
+        XCTAssertEqual(unchanged.editorRevision, otherEditor)
+      }
+    }
+
     @MainActor func testAgentReviewWaitsForUnsavedEditsInOverlappingWindows() throws {
       let disk = try fixture()
       let editor = Library()

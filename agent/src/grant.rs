@@ -58,7 +58,18 @@ impl Grant {
     }
 
     fn load(folder: &Path) -> io::Result<Policy> {
-        let bytes = fs::read(folder.join("grant.json"))?;
+        // The proposal inbox is writable. Only read policy from its Mac-owned sibling.
+        let inbox = folder
+            .parent()
+            .filter(|p| p.ends_with("Agents"))
+            .ok_or_else(|| io::Error::other("expected a Cairn grant directory"))?;
+        let id = folder
+            .file_name()
+            .ok_or_else(|| io::Error::other("missing grant id"))?;
+        if !folder.symlink_metadata()?.is_dir() {
+            return Err(io::Error::other("invalid grant inbox"));
+        }
+        let bytes = fs::read(inbox.with_file_name("AgentGrants").join(id))?;
         Ok(serde_json::from_slice(&bytes)?)
     }
 

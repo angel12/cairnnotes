@@ -68,15 +68,28 @@ change against disk**. Cairn compares the file with the before and after hashes 
 updates the journal without replaying the edit. If neither matches, review the note
 manually. Existing files cannot be replaced by a create request.
 
-Connections identify a local configuration by its grant directory. Anyone able to
-use that configuration can submit proposals under the same name. macOS must permit
-the CLI to access both the selected folder and Cairn's local grant directory.
-Cairn accepts only pending proposals from the grant directory. On the first decision,
-the Mac app saves the request and its status in a separate AgentDecisions directory
-under Application Support, then removes the incoming copy. Older preview files with
-decision fields in the incoming directory are reported as unreadable. Request text,
-including rejected and undone changes, remains in plaintext on this Mac. Reads are
-not logged. Protect the entire recovery area from independent filesystem access.
+The copied MCP arguments identify a connection by its proposal inbox. Anyone who
+can use that configuration can submit proposals under the same name. Give the CLI
+read access to the selected folder and its policy file in `AgentGrants`, and write
+access to its own inbox in `Agents`. Cairn and the CLI both read the policy outside
+the inbox. Neither trusts a `grant.json` in the inbox. This separation does not
+isolate processes with unrestricted access to the same macOS account.
+
+On the first decision, Cairn flushes the request and status to `AgentDecisions`
+before removing the proposal. If both copies remain, the decision wins and the
+panel warns about the leftover copy. A missing inbox does not prevent undo.
+If decision history is inaccessible, readable proposals remain visible, but
+review requires restoring access to the journal. Protect the entire recovery
+area in Application Support. Request text, including rejected and undone changes,
+remains in plaintext on this Mac. Reads are not logged.
+
+**Upgrading from a preview with inbox policies** — Finish any pending reviews or
+undos and revoke old grants in the previous app before upgrading. Stop old MCP
+servers, upgrade both the CLI and app, then create fresh connections and replace
+the MCP arguments. Cairn leaves the previous files on disk. Older connections
+and their history are unavailable in the new panel because inbox files cannot
+establish trusted permissions or decision history. Archive obsolete inboxes
+outside `Agents` after verifying the new connections to clear their warnings.
 
 ## Phase 6E · Semantic retrieval
 

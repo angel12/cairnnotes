@@ -238,7 +238,7 @@ with tempfile.TemporaryDirectory() as tmp:
             assert code.strip() not in result.stdout + result.stderr
             if failure:
                 assert result.returncode and failure in result.stderr, result.stderr
-                return
+                return result.stderr
             assert result.returncode == 0, result.stderr
             return json.loads(result.stdout)
 
@@ -321,9 +321,9 @@ with tempfile.TemporaryDirectory() as tmp:
         with sqlite3.connect(database) as con:
             con.execute("INSERT INTO ops SELECT share, ?, max(seq)+1, ? FROM ops",
                         (os.urandom(16).hex(), os.urandom(64)))
-        pull(failure="authentication")
+        assert "Replica installed" in pull(failure="authentication")
         assert files(replica/"Vault") == files(source/"Vault"), "good snapshot stranded"
-        pull(failure="authentication")
+        assert "Replica up to date" in pull(failure="authentication")
         with sqlite3.connect(database) as con:
             con.execute("DELETE FROM ops WHERE seq=(SELECT max(seq) FROM ops)")
         assert pull()["status"] == "up to date"

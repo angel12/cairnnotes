@@ -196,9 +196,13 @@ pub fn run(root: &Path, watch: Option<u64>, json: bool) -> Result<()> {
         // still fail the command, even when the preceding snapshot is usable.
         if let Err(error) = fetched {
             if viewer_confirmed && archive.head.is_some() {
-                replica::install(&root, &archive).map_err(|install| {
+                let report = replica::install(&root, &archive).map_err(|install| {
                     anyhow::anyhow!("{error}; snapshot install failed: {install}")
                 })?;
+                eprintln!(
+                    "Replica {} · {} files · {} encrypted records",
+                    report.status, report.files, report.sequence
+                );
             }
             return Err(error);
         }

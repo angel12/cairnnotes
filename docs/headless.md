@@ -54,9 +54,10 @@ cairn --replica "$HOME/cairn-research" sync --watch 60 < "$HOME/hermes-vps.pair"
 ```
 
 One process owns sync for each replica. The first pull runs immediately.
-Stop with Ctrl-C. On a failed pull the command exits with nonzero status. A complete authenticated
-snapshot received before a later failure can still replace the previous snapshot.
-Incomplete snapshots stay out of the vault. When using a service manager, redirect the pairing file into standard
+Stop with Ctrl-C. A failed pull exits with nonzero status. If a complete authenticated
+snapshot is available after viewer confirmation, stderr reports whether the replica
+was installed or already up to date before printing the error. Incomplete snapshots
+stay out of the vault. When using a service manager, redirect the pairing file into standard
 input on every start. Investigate failures before restarting, especially a lost
 cursor, invalid ciphertext or a denied device.
 

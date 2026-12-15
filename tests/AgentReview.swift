@@ -74,6 +74,24 @@ import Foundation
     let after = before + Data("🌲\n".utf8)
     try check(file.read() == after)
     let approved = try request(receipt)
+    // Both files can survive a crash between committing and retiring the proposal.
+    try saved.write(to: queued)
+    issues = []
+    let duplicates = try store.history(grant, warnings: &issues)
+    check(duplicates.count == 1 && duplicates.first?.request.phase == .applied)
+    check(issues.contains { $0.contains("remain in the inbox") })
+    denied { try store.decide(pending, .approve) }
+    let decisions = store.decisions(grant)
+    let backup = temp.appending(path: "DecisionBackup")
+    try fm.moveItem(at: decisions, to: backup)
+    try Data().write(to: decisions)
+    issues = []
+    try check(store.history(grant, warnings: &issues).count == 1)
+    check(issues.contains { $0.contains("decision history") })
+    denied { try store.decide(pending, .approve) }
+    try fm.removeItem(at: decisions)
+    try fm.moveItem(at: backup, to: decisions)
+    try fm.removeItem(at: queued)
     try file.replace(before, expecting: after)
     denied { try store.decide(approved, .undo) }
     try file.replace(after, expecting: before)
@@ -103,8 +121,17 @@ import Foundation
     try check(store.grants(warnings: &warnings) == [grant])
     try check(store.history(grant, warnings: &warnings).count == 4)
     check(warnings.count == 2)
+    // An inbox copy of the old grant must never authorize the CLI or the app.
+    try JSONEncoder().encode(grant).write(to: folder.appending(path: "grant.json"))
     try store.revoke(grant)
+    denied { _ = try cli("read", "Crête.md") }
     denied { try store.decide(request(last), .approve) }
+    try fm.removeItem(at: folder)
+    issues = []
+    let revoked = try store.grants(warnings: &issues).first!
+    check(!revoked.active)
+    let surviving = try store.history(revoked, warnings: &issues)
+    check(surviving.count == 3 && issues.contains { $0.contains("proposal inbox") })
     try store.decide(request(create), .undo)
     try check(disk.trashed().contains { $0.path == "Research/New.md" })
     print(

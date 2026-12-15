@@ -1,5 +1,6 @@
 #if os(macOS)
   import CryptoKit
+  import Darwin
   import Foundation
 
   struct AgentGrant: Codable, Identifiable, Equatable {
@@ -49,8 +50,28 @@
     private let limit = 4 * 1024 * 1024
 
     func directory(_ grant: AgentGrant) -> URL { base.appending(path: grant.id) }
-    private func policy(_ grant: AgentGrant) -> URL {
-      directory(grant).appending(path: "grant.json")
+    private var policies: URL { disk.state.appending(path: "AgentGrants") }
+
+    private func syncDirectory(_ url: URL) throws {
+      let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+      guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+      defer { close(fd) }
+      guard fsync(fd) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+    }
+
+    // Flush the new contents before publishing them, then persist the rename.
+    private func commit(_ value: some Encodable, to url: URL) throws {
+      let parent = url.deletingLastPathComponent()
+      let temp = parent.appending(path: "." + UUID().uuidString)
+      try JSONEncoder().encode(value).write(to: temp, options: .withoutOverwriting)
+      defer { try? fm.removeItem(at: temp) }
+      let handle = try FileHandle(forWritingTo: temp)
+      try handle.synchronize()
+      try handle.close()
+      guard rename(temp.path, url.path) == 0 else {
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+      }
+      try syncDirectory(parent)
     }
 
     func scope(_ folder: String) throws -> URL {
@@ -79,7 +100,12 @@
         at: directory(grant), withIntermediateDirectories: true,
         attributes: [.posixPermissions: 0o700])
       do {
-        try JSONEncoder().encode(grant).write(to: policy(grant), options: .atomic)
+        for folder in [policies, decisions(grant).deletingLastPathComponent(), decisions(grant)] {
+          try fm.createDirectory(
+            at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+          try syncDirectory(folder.deletingLastPathComponent())
+        }
+        try commit(grant, to: policies.appending(path: grant.id))
       } catch {
         try? fm.removeItem(at: directory(grant))
         throw error
@@ -90,20 +116,29 @@
     func revoke(_ grant: AgentGrant) throws {
       var current = try load(grant.id)
       current.active = false
-      try JSONEncoder().encode(current).write(to: policy(grant), options: .atomic)
+      try commit(current, to: policies.appending(path: grant.id))
     }
 
     private func load(_ id: String) throws -> AgentGrant {
       guard UUID(uuidString: id) != nil else { throw NoteError.unsafePath }
-      let url = base.appending(path: id).appending(path: "grant.json")
+      let url = policies.appending(path: id)
       let grant = try JSONDecoder().decode(AgentGrant.self, from: Data(contentsOf: url))
       guard grant.id == id else { throw NoteError.unsafePath }
       return grant
     }
 
     func grants(warnings: inout [String]) throws -> [AgentGrant] {
-      guard fm.fileExists(atPath: base.path) else { return [] }
-      return try fm.contentsOfDirectory(atPath: base.path)
+      let ids =
+        try fm.fileExists(atPath: policies.path) ? fm.contentsOfDirectory(atPath: policies.path) : []
+      if fm.fileExists(atPath: base.path) {
+        do {
+          let legacy = try Set(fm.contentsOfDirectory(atPath: base.path)).subtracting(ids)
+          if legacy.contains(where: { UUID(uuidString: $0) != nil }) {
+            warnings.append("Unrecognized agent inbox. Reissue older preview connections in AI Agents.")
+          }
+        } catch { warnings.append("Cannot list agent inboxes · " + error.localizedDescription) }
+      }
+      return ids
         .filter { UUID(uuidString: $0) != nil }.compactMap { id in
           do { return try load(id) } catch {
             warnings.append("Unreadable grant \(id) · \(error.localizedDescription)")
@@ -118,9 +153,8 @@
       disk.state.appending(path: "AgentDecisions").appending(path: grant.id)
     }
 
-    private func entry(_ grant: AgentGrant, _ name: String) throws -> AgentEntry {
+    private func entry(_ grant: AgentGrant, _ name: String, reviewed: Bool) throws -> AgentEntry {
       let journal = decisions(grant).appending(path: name)
-      let reviewed = fm.fileExists(atPath: journal.path)
       let file = reviewed ? journal : directory(grant).appending(path: name)
       let attrs = try fm.attributesOfItem(atPath: file.path)
       guard attrs[.type] as? FileAttributeType == .typeRegular,
@@ -128,7 +162,9 @@
       else { throw NoteError.unsafePath }
       let data = try Data(contentsOf: file)
       let request = try JSONDecoder().decode(AgentRequest.self, from: data)
-      guard UUID(uuidString: request.id) != nil, file.lastPathComponent == request.id + ".request"
+      // Use the CLI's canonical spelling so case aliases cannot shadow journal entries.
+      guard UUID(uuidString: request.id)?.uuidString.lowercased() == request.id,
+        file.lastPathComponent == request.id + ".request"
       else { throw NoteError.unsafePath }
       guard
         reviewed
@@ -141,13 +177,23 @@
     }
 
     func history(_ grant: AgentGrant, warnings: inout [String]) throws -> [AgentEntry] {
-      var names = Set(try fm.contentsOfDirectory(atPath: directory(grant).path))
-      let journal = decisions(grant)
-      if fm.fileExists(atPath: journal.path) {
-        names.formUnion(try fm.contentsOfDirectory(atPath: journal.path))
+      func names(_ folder: URL, _ label: String) -> Set<String> {
+        do {
+          guard try fm.attributesOfItem(atPath: folder.path)[.type] as? FileAttributeType == .typeDirectory
+          else { throw NoteError.unsafePath }
+          return Set(try fm.contentsOfDirectory(atPath: folder.path).filter { $0.hasSuffix(".request") })
+        } catch {
+          warnings.append("Cannot read " + label + " · " + error.localizedDescription)
+          return []
+        }
       }
-      return names.filter { $0.hasSuffix(".request") }.compactMap { name in
-        do { return try entry(grant, name) } catch {
+      let incoming = names(directory(grant), "proposal inbox")
+      let journal = names(decisions(grant), "decision history")
+      if !incoming.isDisjoint(with: journal) {
+        warnings.append("Reviewed proposals remain in the inbox. Cairn uses the saved decisions.")
+      }
+      return incoming.union(journal).compactMap { name in
+        do { return try entry(grant, name, reviewed: journal.contains(name)) } catch {
           warnings.append("Unreadable request \(name) · \(error.localizedDescription)")
           return nil
         }
@@ -163,7 +209,11 @@
     func decide(_ reviewed: AgentEntry, _ decision: Decision) throws {
       let grant = try load(reviewed.grant.id)
       let name = reviewed.request.id + ".request"
-      let current = try entry(grant, name)
+      // Never act on an inbox copy if the journal cannot be checked.
+      guard try fm.attributesOfItem(atPath: decisions(grant).path)[.type] as? FileAttributeType == .typeDirectory
+      else { throw VaultIssue("Restore the decision history before reviewing proposals.") }
+      let journal = try fm.contentsOfDirectory(atPath: decisions(grant).path)
+      let current = try entry(grant, name, reviewed: journal.contains(name))
       guard current.fingerprint == reviewed.fingerprint, grant == reviewed.grant else {
         throw VaultIssue("The request or grant changed. Refresh and review it again.")
       }
@@ -173,12 +223,9 @@
         request.status = status
         request.updated = Date()
         let folder = decisions(grant)
-        try fm.createDirectory(
-          at: folder, withIntermediateDirectories: true,
-          attributes: [.posixPermissions: 0o700])
-        try JSONEncoder().encode(request).write(to: folder.appending(path: name), options: .atomic)
-        if firstDecision {
-          _ = unlink(directory(grant).appending(path: name).path)
+        try commit(request, to: folder.appending(path: name))
+        if firstDecision, unlink(directory(grant).appending(path: name).path) != 0, errno != ENOENT {
+          NSLog("Cairn could not remove reviewed proposal %@ (errno %d)", name, errno)
         }
       }
       if decision == .reject, request.phase == .pending {

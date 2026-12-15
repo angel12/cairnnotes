@@ -184,11 +184,14 @@
       do {
         var warnings: [String] = []
         grants = try store.grants(warnings: &warnings)
-        if selected == nil { selected = grants.first?.id }
+        if !grants.contains(where: { $0.id == selected }) { selected = grants.first?.id }
         if let grant = grants.first(where: { $0.id == selected }) {
           entries = try store.history(grant, warnings: &warnings)
         }
-        if !warnings.isEmpty { error = warnings.prefix(3).joined(separator: "\n") }
+        if !warnings.isEmpty {
+          let more = warnings.count > 3 ? "\nAnd \(warnings.count - 3) more warnings." : ""
+          error = warnings.prefix(3).joined(separator: "\n") + more
+        }
       } catch { self.error = error.localizedDescription }
     }
 

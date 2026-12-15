@@ -180,14 +180,18 @@ fn mcp_exposes_only_read_tools() {
 fn scoped_grant_and_live_revocation() {
     let temp = tempfile::tempdir().unwrap();
     let id = uuid::Uuid::new_v4().to_string();
-    let folder = temp.path().join(&id);
-    fs::create_dir(&folder).unwrap();
+    let folder = temp.path().join("Agents").join(&id);
+    fs::create_dir_all(&folder).unwrap();
+    let policies = temp.path().join("AgentGrants");
+    fs::create_dir(&policies).unwrap();
     let root = fs::metadata(ROOT).unwrap();
     let write_policy = |active: bool| {
         let policy = json!({"id":id,"device":root.dev(),"inode":root.ino(),"create":true,"append":false,"active":active});
-        fs::write(folder.join("grant.json"), policy.to_string()).unwrap();
+        fs::write(policies.join(&id), policy.to_string()).unwrap();
     };
     write_policy(true);
+    // A stale inbox policy cannot restore access after revocation.
+    fs::copy(policies.join(&id), folder.join("grant.json")).unwrap();
     let other = Vault::open(temp.path()).unwrap();
     assert!(cairn_agent::Grant::open(&folder, &other).is_err());
     let mut command = cli();
@@ -232,15 +236,17 @@ fn scoped_grant_and_live_revocation() {
 fn append_requires_fresh_revision_and_permission() {
     let temp = tempfile::tempdir().unwrap();
     let id = uuid::Uuid::new_v4().to_string();
-    let folder = temp.path().join(&id);
-    fs::create_dir(&folder).unwrap();
+    let folder = temp.path().join("Agents").join(&id);
+    fs::create_dir_all(&folder).unwrap();
+    let policies = temp.path().join("AgentGrants");
+    fs::create_dir(&policies).unwrap();
     let root = fs::metadata(ROOT).unwrap();
     let vault = Vault::open(Path::new(ROOT)).unwrap();
     let path = "Welcome.md";
     let note = vault.read(path).unwrap();
     for append in [false, true] {
         let policy = json!({"id":id,"device":root.dev(),"inode":root.ino(),"create":false,"append":append,"active":true});
-        fs::write(folder.join("grant.json"), policy.to_string()).unwrap();
+        fs::write(policies.join(&id), policy.to_string()).unwrap();
         let grant = cairn_agent::Grant::open(&folder, &vault).unwrap();
         assert!(grant.propose(&vault, "New.md", "x", None).is_err());
         assert!(grant.propose(&vault, path, "x", Some("stale")).is_err());
