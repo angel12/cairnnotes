@@ -23,9 +23,11 @@ struct Properties: Identifiable {
 
     func encoded() throws -> String {
       try validateKey()
+      let encoder = JSONEncoder()
+      encoder.outputFormatting = .withoutEscapingSlashes
       let encoded: String
       switch kind {
-      case .text: encoded = String(decoding: try JSONEncoder().encode(value), as: UTF8.self)
+      case .text: encoded = String(decoding: try encoder.encode(value), as: UTF8.self)
       case .number:
         guard value.wholeMatch(of: #/-?(0|[1-9][0-9]*)(\.[0-9]+)?/#) != nil else {
           throw VaultIssue("Enter a decimal number for " + key)
@@ -39,19 +41,22 @@ struct Properties: Identifiable {
         let items = value.components(separatedBy: ",").map {
           $0.trimmingCharacters(in: .whitespaces)
         }.filter { !$0.isEmpty }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .withoutEscapingSlashes
         encoded = String(decoding: try encoder.encode(items), as: UTF8.self)
       }
       return key + ": " + encoded + suffix
     }
 
-    static func validDate(_ value: String) -> Bool {
-      guard value.wholeMatch(of: #/[0-9]{4}-[0-9]{2}-[0-9]{2}/#) != nil else { return false }
+    private static let dayFormatter: DateFormatter = {
       let formatter = DateFormatter()
       formatter.locale = Locale(identifier: "en_US_POSIX")
+      formatter.timeZone = TimeZone(secondsFromGMT: 0)
       formatter.dateFormat = "yyyy-MM-dd"
-      return formatter.date(from: value) != nil
+      return formatter
+    }()
+
+    static func validDate(_ value: String) -> Bool {
+      guard value.wholeMatch(of: #/[0-9]{4}-[0-9]{2}-[0-9]{2}/#) != nil else { return false }
+      return dayFormatter.date(from: value) != nil
     }
   }
 

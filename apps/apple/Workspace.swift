@@ -31,6 +31,16 @@ enum VaultAction: String, Identifiable {
   @Published var loading = false
   @Published var error: String?
   @Published var action: VaultAction?
+  @Published var noteSheetOpen = false
+
+  func navigationShortcut(_ action: () -> Void) {
+    guard root != nil, self.action == nil, !noteSheetOpen, !busy, !loading else { return }
+    guard !dirty else {
+      error = "Save or discard changes before opening another note."
+      return
+    }
+    action()
+  }
   @Published var revision = UUID()
   @Published var anchor: String?
   @Published var syncMessage: String?
@@ -223,15 +233,21 @@ struct Workspace: View {
     }
     .background {
       HStack {
-        Button("Next tab") { library.cycleTab(1) }.keyboardShortcut(
+        Button("Next tab") { library.navigationShortcut { library.cycleTab(1) } }.keyboardShortcut(
           "]", modifiers: [.command, .shift])
-        Button("Previous tab") { library.cycleTab(-1) }.keyboardShortcut(
-          "[", modifiers: [.command, .shift])
-        Button("Quick switcher") { library.action = .quick }.keyboardShortcut("o")
-        Button("Open today’s note") { library.openToday() }.keyboardShortcut(
-          "d", modifiers: [.command, .shift])
+        Button("Previous tab") { library.navigationShortcut { library.cycleTab(-1) } }
+          .keyboardShortcut(
+            "[", modifiers: [.command, .shift])
+        Button("Quick switcher") { library.navigationShortcut { library.action = .quick } }
+          .keyboardShortcut("o")
+        Button("Open today’s note") { library.navigationShortcut { library.openToday() } }
+          .keyboardShortcut(
+            "d", modifiers: [.command, .shift])
       }
-      .disabled(library.locked || library.root == nil || library.action != nil)
+      .disabled(
+        library.busy || library.loading || library.root == nil || library.action != nil
+          || library.noteSheetOpen
+      )
       .frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
     }
     .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in

@@ -4,6 +4,17 @@ import UniformTypeIdentifiers
 @main struct Cairn: App {
   var body: some Scene {
     WindowGroup { Workspace().tint(.teal) }
+      #if os(macOS)
+        // Reserve Command-P and Shift-Command-P for the focused workspace.
+        .commands {
+          CommandGroup(replacing: .printItem) {
+            Button("Page Setup…") { NSApp.runPageLayout(nil) }
+            Button("Print…") {
+              NSApp.sendAction(#selector(NSView.printView(_:)), to: nil, from: nil)
+            }
+          }
+        }
+      #endif
   }
 }
 
@@ -70,11 +81,19 @@ struct NoteView: View {
     #if os(iOS)
       // Menu items only register shortcuts while open on iPad; keep ⌘S live.
       .background {
-        Button("Save", action: save).keyboardShortcut("s").disabled(!dirty || busy)
+        Button("Save", action: save).keyboardShortcut("s").disabled(
+          !dirty || busy || library.noteSheetOpen || library.action != nil
+        )
         .frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
       }
     #endif
     .background { shortcuts }
+    .onChange(
+      of: showingCommands || properties != nil || showingTables || previewImage != nil
+        || confirmTrash
+    ) { _, presented in
+      library.noteSheetOpen = presented
+    }
     .sheet(
       isPresented: $showingCommands,
       onDismiss: {
@@ -109,6 +128,7 @@ struct NoteView: View {
     }
     .onChange(of: scenePhase) { _, phase in if phase != .active { flushDraft() } }
     .onDisappear {
+      library.noteSheetOpen = false
       flushDraft()
       editor.view.pasteImage = nil
       editor.view.activate = nil
@@ -186,8 +206,11 @@ struct NoteView: View {
       Button("Reference pane") { run(.split) }.keyboardShortcut("\\")
       Button("Bold") { run(.bold) }.keyboardShortcut("b")
       Button("Italic") { run(.italic) }.keyboardShortcut("i")
-    }.disabled(busy || library.loading || syncPending || original == nil || library.action != nil)
-      .frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
+    }.disabled(
+      busy || library.loading || syncPending || original == nil || library.action != nil
+        || library.noteSheetOpen
+    )
+    .frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
   }
 
   private var linksMenu: some View {

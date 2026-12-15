@@ -155,6 +155,41 @@ final class VaultTests: XCTestCase {
     XCTAssertEqual(index.search("tag:ignored"), [])
   }
 
+  func testSearchTagVariantsAndNumericExclusion() {
+    var index = VaultIndex()
+    index.paths = ["A.md", "B.md"]
+    index.saved(path: "A.md", body: "---\nTags: work docs c#\n---\n#123 #123abc")
+    index.saved(path: "B.md", body: "---\ntag: [work, 123]\n---\n")
+    XCTAssertEqual(index.search("tag:work"), index.paths)
+    XCTAssertEqual(index.search("tag:docs tag:c# tag:123abc"), ["A.md"])
+    XCTAssertTrue(index.search("tag:123").isEmpty)
+  }
+
+  func testPropertyURLAndDay() throws {
+    var model = try Properties("---\nsource: https://example.org\nwhen: 2024-02-29\n---\n")
+    model.fields[0].value = "https://example.org/a/b"
+    XCTAssertTrue(try model.rendered().contains("\"https://example.org/a/b\""))
+    XCTAssertEqual(model.fields[1].kind, .date)
+    model.fields[1].value = "2025-02-29"
+    XCTAssertThrowsError(try model.rendered())
+  }
+
+  @MainActor func testNavigationShortcutGuards() throws {
+    let library = Library()
+    library.root = try fixture().root
+    var calls = 0
+    library.noteSheetOpen = true
+    library.navigationShortcut { calls += 1 }
+    XCTAssertNil(library.error)
+    library.noteSheetOpen = false
+    library.dirty = true
+    library.navigationShortcut { calls += 1 }
+    XCTAssertNotNil(library.error)
+    library.dirty = false
+    library.navigationShortcut { calls += 1 }
+    XCTAssertEqual(calls, 1)
+  }
+
   func testCompoundSearch() throws {
     let disk = try fixture()
     try disk.create(

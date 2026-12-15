@@ -56,3 +56,16 @@ fn folded_links_preserve_spelling_and_reject_ambiguity() {
         Some("Nord/Crête.MD")
     );
 }
+
+#[test]
+fn note_index_collects_search_data_in_link_pass() {
+    let source = "---\ntitle: #meta\n---\n# Title\n#山/森 #a_b #123 #123a\n- [ ] [[Plan]]\n- [X] Done\n\n` #inline`\n\n~~~\n#literal\n~~~\n";
+    let result = cairn::index_note(source);
+    assert_eq!(result.links, cairn::note_links(source));
+    assert_eq!(result.links[0].target, "Plan");
+    assert_eq!(result.inline_tags, ["123a", "a_b", "山/森"]);
+    assert!(result.has_open_tasks && result.has_done_tasks);
+    let plain = cairn::index_note("# Heading\n\n`- [ ]` and [x] alone");
+    assert!(!plain.has_open_tasks && !plain.has_done_tasks);
+    assert!(plain.inline_tags.is_empty());
+}

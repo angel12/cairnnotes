@@ -1,7 +1,7 @@
 //! Shared vault, Markdown and sync experiments.
 mod links;
 mod markdown;
-pub use links::{NoteLink, link_key, note_links, resolve, resolve_asset};
+pub use links::{NoteIndex, NoteLink, index_note, link_key, note_links, resolve, resolve_asset};
 pub use markdown::{MarkdownSpan, MarkdownStyle, markdown_spans, markdown_tables};
 use std::path::Path;
 use walkdir::WalkDir;

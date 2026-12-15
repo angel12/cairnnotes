@@ -67,10 +67,21 @@ struct NoteTabs: View {
   }
 }
 
+// Sidebar and tab updates must not invalidate the read-only editor.
+private struct ReferenceText: View, Equatable {
+  let text: String
+  @StateObject private var editor = EditorSession()
+  static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.text.utf8.elementsEqual(rhs.text.utf8)
+  }
+  var body: some View {
+    SourceEditor(text: .constant(text), editable: false, session: editor, mode: .formatted)
+  }
+}
+
 struct ReferencePane: View {
   @ObservedObject var library: Library
   let path: String
-  @StateObject private var editor = EditorSession()
   var body: some View {
     VStack(spacing: 0) {
       HStack {
@@ -96,7 +107,7 @@ struct ReferencePane: View {
       }.labelStyle(.iconOnly).font(.callout).buttonStyle(.borderless).padding(12)
       Divider()
       if let text = library.index.text[path] {
-        SourceEditor(text: .constant(text), editable: false, session: editor, mode: .formatted)
+        ReferenceText(text: text).equatable()
       } else {
         ContentUnavailableView("Note unavailable", systemImage: "doc.badge.ellipsis")
       }

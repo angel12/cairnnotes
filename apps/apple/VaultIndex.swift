@@ -126,7 +126,7 @@ struct VaultIndex {
         case "path": found = path.localizedCaseInsensitiveContains(value)
         case "content": found = body.localizedCaseInsensitiveContains(value)
         case "tag":
-          let tag = value.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+          let tag = value.drop(while: { $0 == "#" }).lowercased()
           found = tags[path]?.contains { $0 == tag || $0.hasPrefix(tag + "/") } == true
         case "task":
           let checked = value.lowercased() == "done"
@@ -156,8 +156,10 @@ struct VaultIndex {
       let trimmed = line.drop(while: { $0.isWhitespace })
       if trimmed.isEmpty || trimmed.first == "#" { continue }
       let values: Substring
-      if line.hasPrefix("tags:") {
-        values = line.dropFirst(5)
+      if let colon = line.firstIndex(of: ":"),
+        ["tags", "tag"].contains(line[..<colon].lowercased())
+      {
+        values = line[line.index(after: colon)...]
         inList = true
       } else if inList, trimmed.hasPrefix("- ") {
         values = trimmed.dropFirst()
@@ -167,9 +169,11 @@ struct VaultIndex {
       }
       // A quoted "#tag" is a tag value. A hash after whitespace starts a comment.
       let end = values.firstMatch(of: #/(?:^|\s)#/#)?.range.lowerBound ?? values.endIndex
-      for item in values[..<end].split(separator: ",") {
-        let name = item.trimmingCharacters(in: CharacterSet(charactersIn: " \t[]\"'#"))
-        if !name.isEmpty { tags.append(name) }
+      for item in values[..<end].split(whereSeparator: { $0.isWhitespace || $0 == "," }) {
+        let name = item.trimmingCharacters(in: CharacterSet(charactersIn: "[]\"'")).drop(while: {
+          $0 == "#"
+        })
+        if name.contains(where: { !$0.isNumber }) { tags.append(String(name)) }
       }
     }
     return []
@@ -199,30 +203,12 @@ struct VaultIndex {
   }
 
   mutating func saved(path: String, body: String) {
-    let parsed = noteLinks(source: body)
-    // Compute search metadata at index/save time, outside the search field's render loop.
-    var names = Set(Self.frontmatterTags(body).map { $0.lowercased() })
+    let metadata = indexNote(source: body)
+    let parsed = metadata.links
+    let names = Set((Self.frontmatterTags(body) + metadata.inlineTags).map { $0.lowercased() })
     var states = Set<Bool>()
-    if body.contains("#") || body.contains("[ ]") || body.contains("[x]") || body.contains("[X]") {
-      let spans = markdownSpans(source: body)
-      var literals: [NSRange] = []
-      for span in spans {
-        switch span.style {
-        case .code, .metadata:
-          literals.append(NSRange(location: Int(span.start), length: Int(span.length)))
-        case .task(let checked): states.insert(checked)
-        default: break
-        }
-      }
-      var cursor = literals.startIndex
-      for match in body.matches(of: #/(?:^|\s)#([\p{L}\p{N}_/-]+)/#) {
-        let offset = NSRange(match.1.startIndex..<match.1.endIndex, in: body).location
-        while cursor < literals.count && NSMaxRange(literals[cursor]) <= offset { cursor += 1 }
-        if cursor == literals.count || literals[cursor].location > offset {
-          names.insert(match.1.lowercased())
-        }
-      }
-    }
+    if metadata.hasDoneTasks { states.insert(true) }
+    if metadata.hasOpenTasks { states.insert(false) }
     tags[path] = names.isEmpty ? nil : names
     tasks[path] = states.isEmpty ? nil : states
     text[path] = body
