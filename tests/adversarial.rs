@@ -186,6 +186,32 @@ fn found_by_fuzzing() {
     );
 }
 
+/// One large anchored scalar replayed many times, near each input cap:
+/// small input, linear but large expansion.
+#[test]
+fn linear_alias_floods_are_refused() {
+    let flood = |total: usize, scalar: usize| {
+        let mut source = format!("a: &s {}\nb: [", "x".repeat(scalar));
+        let copies = (total - scalar - 16) / 4;
+        source.push_str(&vec!["*s"; copies].join(", "));
+        source.push_str("]\n");
+        source
+    };
+    // .base definitions are capped at 256 KiB.
+    let definition = flood(250_000, 128 * 1024);
+    assert!(base_views(&definition).is_err());
+    // Frontmatter headers are capped at 64 KiB; a refused header skips the row.
+    let header = flood(60_000, 32 * 1024);
+    let inputs = vec![BaseInput {
+        path: "A.md".into(),
+        header,
+        tags: vec![],
+    }];
+    let result = base_table("views:\n  - type: table\n", inputs, 0).unwrap();
+    assert!(result.rows.is_empty());
+    assert!(!result.notices.is_empty());
+}
+
 /// A few bytes declaring billions of clients made yrs reserve gigabytes.
 #[test]
 fn huge_declared_client_counts_are_refused_quickly() {

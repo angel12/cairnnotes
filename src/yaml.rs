@@ -22,22 +22,34 @@ fn budget(source: &str) -> usize {
 
 /// Parse `source` into a `Value`, refusing alias expansion beyond the budget.
 pub(crate) fn value(source: &str) -> Result<Value, String> {
+    budgeted(source, true)
+}
+
+fn budgeted(source: &str, strict: bool) -> Result<Value, String> {
     let remaining = Cell::new(budget(source));
-    Node(&remaining)
-        .deserialize(serde_yaml_ng::Deserializer::from_str(source))
-        .map_err(|e| e.to_string())
+    Node {
+        remaining: &remaining,
+        strict,
+    }
+    .deserialize(serde_yaml_ng::Deserializer::from_str(source))
+    .map_err(|e| e.to_string())
 }
 
 /// Parse `source` into `T` once the budgeted pass has shown its expansion is
 /// bounded. The typed parse runs on the source itself so scalars keep
 /// serde_yaml_ng's typed semantics (for example `name: 2026` as a string).
 pub(crate) fn from_str<T: DeserializeOwned>(source: &str) -> Result<T, String> {
-    value(source)?;
+    // Only measure here: duplicate keys and other typing are left to `T`.
+    budgeted(source, false)?;
     serde_yaml_ng::from_str(source).map_err(|e| e.to_string())
 }
 
 #[derive(Clone, Copy)]
-struct Node<'a>(&'a Cell<usize>);
+struct Node<'a> {
+    remaining: &'a Cell<usize>,
+    /// Reject duplicate keys, as `serde_yaml_ng::Value` does.
+    strict: bool,
+}
 
 impl Node<'_> {
     fn charge<E: de::Error>(self) -> Result<(), E> {
@@ -46,9 +58,9 @@ impl Node<'_> {
 
     /// One unit for the node plus one per byte it copies.
     fn charge_bytes<E: de::Error>(self, bytes: usize) -> Result<(), E> {
-        match self.0.get().checked_sub(bytes.saturating_add(1)) {
+        match self.remaining.get().checked_sub(bytes.saturating_add(1)) {
             Some(left) => {
-                self.0.set(left);
+                self.remaining.set(left);
                 Ok(())
             }
             None => Err(E::custom(
@@ -128,6 +140,9 @@ impl<'de> Visitor<'de> for Node<'_> {
         while let Some(key) = map.next_key_seed(self)? {
             let value = map.next_value_seed(self)?;
             match mapping.entry(key) {
+                serde_yaml_ng::mapping::Entry::Occupied(mut entry) if !self.strict => {
+                    entry.insert(value);
+                }
                 serde_yaml_ng::mapping::Entry::Occupied(entry) => {
                     return Err(A::Error::custom(format!(
                         "duplicate entry with key {:?}",
@@ -225,6 +240,16 @@ mod tests {
         let def: Def = from_str("views: [{name: 2026}, {name: true}, {name: 1.5}]").unwrap();
         let names: Vec<_> = def.views.into_iter().map(|v| v.name).collect();
         assert_eq!(names, ["2026", "true", "1.5"]);
+    }
+
+    #[test]
+    fn typed_parsing_matches_the_plain_parser() {
+        use std::collections::BTreeMap;
+        type Map = BTreeMap<String, Value>;
+        for source in ["a: 1\na: 2", "~", "1: nope", "x: null", "a: &x 1\nb: *x"] {
+            let plain = serde_yaml_ng::from_str::<Map>(source).map_err(|e| e.to_string());
+            assert_eq!(from_str::<Map>(source), plain, "{source:?}");
+        }
     }
 
     #[test]
