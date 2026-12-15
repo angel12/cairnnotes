@@ -26,7 +26,8 @@ For an existing deployment, use its normal start command and set these variables
 | --- | --- |
 | `CAIRN_WEB_ORIGIN` | Exact browser origin, e.g. `https://notes.example.org`. Omit a path, trailing slash and default port. HTTP is limited to `127.0.0.1` for local use. |
 | `CAIRN_WEB_BOOTSTRAP` | Initial setup key, 32 random bytes encoded as 64 lowercase hex characters. Generate with `openssl rand -hex 32`. |
-| `CAIRN_WEB_BACKUPS` | Optional native backup directory. Defaults to the database path with extension `.backups`, e.g. `/data/log.backups` in Compose. Keep it private and outside any served directory. |
+| `CAIRN_WEB_BACKUPS` | Directory for console backups. Defaults to the database path with extension `.backups`, e.g. `$HOME/.cairn-server/log.backups`. The supplied Compose file sets `/backups`, a separate volume. Keep it private, outside any served directory and preferably on another disk. |
+| `CAIRN_WEB_BACKUP_KEEP` | How many of the newest console backups to keep, default 14. `0` never prunes. See [Pruning backups](#pruning-backups). |
 
 The supplied Compose file passes through the origin and setup key. Set them alongside `CAIRN_HOST` and run `docker compose -f deploy/compose.yaml up -d --build`. Caddy forwards both `/app/` and `/v1/`. Use a dedicated HTTPS origin you control. Keep the internal HTTP port private. Restrict `/app/*` at the reverse proxy to trusted networks when appropriate. Avoid logging request bodies, cookies and authorization headers. Only use pairing codes on a server whose operator and delivered JavaScript you trust.
 
@@ -102,13 +103,14 @@ Admin commands never create a database. A wrong `--db` path is an error. They ap
 | `access revoke --grants F --share ID --token-hash PREFIX [--apply]` | Emergency removal of one grant from `grants.json`. |
 | `backup create --db F [--grants F] --out DIR` | Consistent copy taken while the server runs, verified before it returns. |
 | `backup verify FILE` | Re-checks a backup against its manifest. |
+| `backup prune --dir DIR [--keep N] [--apply]` | Removes old backups that the newest verified backup makes redundant. Keeps pinned backups. |
 | `retention policy` | Prints the default policy as JSON. |
 | `retention plan [--policy F] [--json]` | Shows what the policy would remove and what is blocked, with reasons. Changes nothing. |
 | `retention apply [--policy F] --plan DIGEST --backup-dir DIR` | Removes exactly the reviewed plan. |
 | `purge-share --share ID [--confirm ID --backup-dir DIR --apply] [--min-idle-days N]` | Removes every row of a share that no grant names. |
 | `compact --db F` | Runs `VACUUM` to return free pages to the filesystem. |
 
-All commands except `retention policy`, `backup verify` and `compact` also take `--grants`. `access revoke` needs only `--grants`.
+All commands except `retention policy`, `backup verify`, `backup prune` and `compact` also take `--grants`. `access revoke` needs only `--grants`.
 
 ### Access
 
@@ -132,9 +134,26 @@ Member devices of a shared folder cannot be revoked server-side. Revocation must
 - checks that the live database still holds exactly that prefix of every share and room;
 - copies the validated grants file.
 
-It writes `cairn-<UTC time>.sqlite`, `….sqlite.json` (the manifest) and `….grants.json`. Files are created with mode 0600 in a directory with mode 0700. Existing files are never overwritten.
+It writes `cairn-<UTC time>.sqlite`, `….sqlite.json` (the manifest) and `….grants.json`. Files are created with mode 0600 in a directory with mode 0700. Existing files are never overwritten. If any step fails, the files of that attempt are removed again.
 
-`backup verify FILE` re-checks the file digests, integrity and contents against the manifest. Keep backups off the server: in Compose, `docker compose -f deploy/compose.yaml cp cairn:/data/backups ./backups`. Backups contain ciphertext, share and device hashes and wrapped member key bundles. They do not contain folder keys or tokens. Protect them like the database.
+`backup verify FILE` re-checks the file digests, integrity and contents against the manifest. Backups contain ciphertext, share and device hashes and wrapped member key bundles. They do not contain folder keys or tokens. Protect them like the database.
+
+Keep backups off the database's disk, and copies off the server. The supplied Compose file mounts a separate `backups` volume at `/backups` for console backups; replace it with a bind mount on another disk (owned by UID 10001, mode 0700) so one failed disk cannot take both. Use `--out /backups` and `--backup-dir /backups` for CLI backups in Compose. To copy backups off the server, run `docker compose -f deploy/compose.yaml cp cairn:/backups ./cairn-backups` on the host and move that directory to protected storage. See [operations](operations.md#backups-in-docker-compose) for a scheduled job.
+
+#### Pruning backups
+
+After each console backup the server prunes the backup directory, keeping the newest `CAIRN_WEB_BACKUP_KEEP` backups (default 14; `0` turns pruning off). For CLI backups run `backup prune`, a dry run unless you pass `--apply`:
+
+```sh
+cairn-server admin backup prune --dir /backups --keep 14
+```
+
+An older backup is removed only if the newest backup, verified first, still holds every snapshot-log and live-room operation the older one recorded. Nothing is removed if the newest backup fails verification. Two kinds of backup are always kept:
+
+- **Pinned backups.** `retention apply` and `purge-share` pin the backup they take with a `….sqlite.pin` file, because it may be the only copy of what they delete.
+- **Backups holding data the newest backup lacks**, for example history removed by retention before pinning existed, or data removed by hand.
+
+Delete a pinned backup yourself, with its `.json`, `.grants.json` and `.pin` files, once you no longer need to recover what that removal deleted. A database copy without a manifest is a leftover of an interrupted backup; pruning removes it after a day. Other files in the directory are never touched.
 
 ### Retention
 
@@ -162,7 +181,7 @@ Workflow:
 cairn-server admin retention plan --db … --grants … --policy policy.json
 # review every "remove" line and every "keep … blocked" reason, then:
 cairn-server admin retention apply --db … --grants … --policy policy.json \
-  --plan 3f9c0d1e2a4b5c6d --backup-dir /data/backups
+  --plan 3f9c0d1e2a4b5c6d --backup-dir /backups
 ```
 
 The 16-digit digest commits to the policy and to a fingerprint of every row each item removes. `apply` recomputes the plan and refuses if anything changed since review, for example an edit that voided a retirement or a newly eligible item. Run `plan` again in that case. `apply` then takes and verifies a backup and recomputes the plan inside the write transaction. It checks each item's fingerprint against the backup before deleting.

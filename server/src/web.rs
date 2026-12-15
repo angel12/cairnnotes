@@ -56,6 +56,8 @@ struct Console {
     path: PathBuf,
     grants: PathBuf,
     backups: PathBuf,
+    /// Newest backups kept when the console prunes; `None` never prunes.
+    keep: Option<usize>,
     setup: Option<String>,
     sessions: HashMap<String, Session>,
     failures: Vec<i64>,
@@ -112,6 +114,19 @@ pub fn routes(path: PathBuf, grants: PathBuf) -> Result<Router, Box<dyn std::err
     let backups = std::env::var_os("CAIRN_WEB_BACKUPS")
         .map(PathBuf::from)
         .unwrap_or_else(|| path.with_extension("backups"));
+    let keep = match std::env::var("CAIRN_WEB_BACKUP_KEEP") {
+        // Compose passes an unset variable through as an empty string.
+        Err(std::env::VarError::NotPresent) => Some(backup::DEFAULT_KEEP),
+        Ok(value) if value.is_empty() => Some(backup::DEFAULT_KEEP),
+        Ok(value) => match value.parse::<usize>() {
+            Ok(0) => None,
+            Ok(n) => Some(n),
+            Err(_) => {
+                return Err("CAIRN_WEB_BACKUP_KEEP must be a whole number (0 never prunes)".into());
+            }
+        },
+        Err(err) => return Err(err.into()),
+    };
     let app = App {
         origin,
         console: Arc::new(Mutex::new(Console {
@@ -119,6 +134,7 @@ pub fn routes(path: PathBuf, grants: PathBuf) -> Result<Router, Box<dyn std::err
             path,
             grants,
             backups,
+            keep,
             setup,
             sessions: HashMap::new(),
             failures: Vec::new(),
@@ -529,7 +545,17 @@ impl Console {
             "backup" => {
                 let path = backup::create(&self.path, Some(&self.grants), &self.backups)
                     .map_err(internal)?;
-                Ok(json!({"name":path.file_name().and_then(|s|s.to_str())}))
+                // A failed prune never fails the backup that was just verified.
+                let pruned = self.keep.map_or(0, |keep| {
+                    backup::prune(&self.backups, keep, admin::Mode::Apply).map_or_else(
+                        |err| {
+                            eprintln!("pruning backups: {err:#}");
+                            0
+                        },
+                        |pruned| pruned.removed.len(),
+                    )
+                });
+                Ok(json!({"name":path.file_name().and_then(|s|s.to_str()),"pruned":pruned}))
             }
             "verify" => {
                 let name = required(v, "file")?;
