@@ -474,24 +474,14 @@ struct NoteView: View {
     bodyText = value
     syncFailed = false
     recount(after: .milliseconds(400))
-    if !value.utf8.elementsEqual(original) {
-      status = "Saving…"
-      // Stale offsets must never activate a link while typing.
-      links = []
-      library.stageDraft(drafts, disk: disk, path: path, original: original, text: value) {
-        [base = $original, parsed = $links, message = $status] saved, links, status in
-        if let saved { base.wrappedValue = saved }
-        parsed.wrappedValue = links
-        message.wrappedValue = status
-      }
-    } else {
-      dirty = false
-      links = library.index.links[path] ?? []
-      do {
-        try drafts.clear(disk: disk, path: path)
-        library.index.drafts.removeAll { $0.path == path }
-        status = "Saved locally"
-      } catch { status = error.localizedDescription }
+    status = "Saving…"
+    // Stale offsets must never activate a link while typing.
+    links = []
+    library.stageDraft(drafts, disk: disk, path: path, original: original, text: value) {
+      [base = $original, parsed = $links, message = $status] saved, links, status in
+      if let saved { base.wrappedValue = saved }
+      parsed.wrappedValue = links
+      message.wrappedValue = status
     }
   }
 
@@ -511,11 +501,14 @@ struct NoteView: View {
       }
       original = data
       if let draft = library.index.drafts.first(where: { $0.path == path }), !discard {
-        guard try disk.recover(draft) == path else {
-          library.open(root, select: path)
+        let recovered = try disk.recover(draft)
+        guard recovered == path else {
+          library.open(root, select: recovered)
+          library.error = "Another editor changed the original. Your edits are in " + recovered
           return
         }
         bodyText = draft.body
+        if bodyText.utf8.elementsEqual(data) { library.saved(path: path, body: text) }
       } else {
         bodyText = text
       }
@@ -531,6 +524,7 @@ struct NoteView: View {
   }
 
   func save() {
+    guard dirty, library.root == root, library.selection == path, !library.locked else { return }
     do {
       try replace(Data(bodyText.utf8))
       status = "Saved locally"

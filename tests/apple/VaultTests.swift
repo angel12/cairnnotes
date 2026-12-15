@@ -196,6 +196,32 @@ final class VaultTests: XCTestCase {
     XCTAssertEqual(library.index.drafts.first?.body, "local")
   }
 
+  @MainActor func testUndoAfterConflictKeepsTheVisibleBufferRecoverable() throws {
+    let disk = try fixture()
+    let library = Library()
+    library.root = disk.root
+    let path = "Welcome.md"
+    library.navigate(path)
+    let file = try disk.file(path)
+    let base = try file.read()
+    let pipeline = DraftPipeline()
+    try file.replace(Data("external".utf8), expecting: base)
+    for text in ["local", String(decoding: base, as: UTF8.self)] {
+      library.stageDraft(pipeline, disk: disk, path: path, original: base, text: text) {
+        saved, _, _ in XCTAssertNil(saved)
+      }
+      XCTAssertTrue(library.autosave())
+      XCTAssertTrue(library.dirty)
+      XCTAssertEqual(library.index.drafts.first?.body, text)
+    }
+    library.navigate("Other.md")
+    let index = try VaultIndex(disk)
+    let copy = try XCTUnwrap(index.restored.first)
+    XCTAssertNotEqual(copy, path)
+    XCTAssertEqual(try disk.file(copy).read(), base)
+    XCTAssertEqual(try file.read(), Data("external".utf8))
+  }
+
   @MainActor func testFailedDraftWriteKeepsEditorOpen() throws {
     let disk = try fixture()
     let library = Library()

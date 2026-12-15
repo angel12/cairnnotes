@@ -67,7 +67,13 @@ enum VaultAction: String, Identifiable {
     guard let edit = activeDraft else { return true }
     let data = Data(edit.text.utf8)
     do {
-      try edit.disk.file(edit.path).replace(data, expecting: edit.original)
+      let file = try edit.disk.file(edit.path)
+      if data == edit.original {
+        // Undo can restore the old buffer while the file has changed elsewhere.
+        guard try file.read() == data else { throw NoteError.changed }
+      } else {
+        try file.replace(data, expecting: edit.original)
+      }
     } catch {
       let reason = error.localizedDescription
       let links = noteLinks(source: edit.text)
