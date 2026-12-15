@@ -14,7 +14,14 @@ async function run() {
   const dir = fs.mkdtempSync("/tmp/cairn-console-"),
     origin = "http://127.0.0.1:" + port,
     key = crypto.randomBytes(32).toString("hex");
-  fs.writeFileSync(dir + "/grants", "[]", { mode: 0o600 });
+  const privatePair = {
+    server: origin, share: crypto.randomBytes(16).toString("hex"),
+    token: crypto.randomBytes(32).toString("hex"), key: crypto.randomBytes(32).toString("base64"),
+  };
+  fs.writeFileSync(dir + "/grants", JSON.stringify([{
+    share: privatePair.share, write: true,
+    token_hash: crypto.createHash("sha256").update(privatePair.token).digest("hex"),
+  }]), { mode: 0o600 });
   const server = cp.spawn(
     "target/debug/cairn-server",
     [dir + "/data.db", dir + "/grants"],
@@ -87,6 +94,27 @@ async function run() {
       await submit();
       await click("Dev");
       await click("Shares");
+      await click(privatePair.share.slice(0, 12) + "…");
+      await click("Pair another device");
+      await fill("code", Buffer.from(JSON.stringify(privatePair)).toString("base64"));
+      await submit();
+      await p.locator(".pairing-qr svg").waitFor();
+      const paired = JSON.parse(Buffer.from(await code(), "base64").toString());
+      assert.equal(paired.key, privatePair.key);
+      assert.notEqual(paired.token, privatePair.token);
+      const download = await fetch(origin + "/v1/shares/" + paired.share + "/next/start", {
+        headers: {Authorization: "Bearer " + paired.token},
+      });
+      assert.equal(download.status, 204);
+      await close();
+      await p.locator('button[data-action="revokePairing"]').click();
+      await p.locator('[name="confirm"]').check();
+      await submit();
+      await p.locator('button[data-action="revokePairing"]').waitFor({state: "detached"});
+      assert.equal((await fetch(origin + "/v1/shares/" + paired.share + "/next/start", {
+        headers: {Authorization: "Bearer " + paired.token},
+      })).status, 403);
+      await click("← Shares");
       await click("New share");
       await fill("name", "Research");
       await submit();

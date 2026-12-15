@@ -34,6 +34,8 @@ The supplied Compose file passes through the origin and setup key. Set them alon
 
 ### Manage access
 
+To pair a new device with a private vault, open **Shares**, select the vault, and choose **Pair another device**. Enter an existing administrator-issued editor pairing code for that vault and choose **Generate pairing code**. Scan the QR in Cairn’s **Private sync** screen or copy the text code. The browser generates a new device token and keeps the vault key local. Use **Revoke** on a paired device to remove it individually, including an unused code. Revoking the issuing grant disables all its paired devices. Restoring the same issuing grant re-enables its remaining pairings.
+
 - **Users** lets administrators create accounts, edit email and display names, grant administrator rights, reset passwords, block, unblock and delete. Give the initial password to the user privately. They can change it after signing in. There is no public registration or outbound email. You cannot block, delete or demote yourself.
 - **Sign-ins** lists native app sessions. Revoke a device to stop its linked non-owner credentials. See [account identity](identity.md) for owner exceptions and sign-out behavior.
 - **Monitoring** shows HTTP errors, share usage, quotas and recent audit events to administrators. See [operations](operations.md) for Prometheus access, quotas and restore drills.

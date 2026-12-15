@@ -289,6 +289,12 @@ def main():
                                                for b in plan["blocked"]), plan["blocked"]
             assert call(url, f"/v1/shares/{private}/next/{snapshot}", reader, headers=capable)[0] == 204
             plan = admin_json("retention", "plan", "--db", db, "--grants", grants)
+            unused = digest(secrets.token_hex(32))
+            assert call(url, f"/v1/shares/{private}/private-devices/{unused}", writer, method="PUT")[0] == 204
+            blocked = admin_json("retention", "plan", "--db", db, "--grants", grants)
+            assert not blocked["items"] and any("retention contract" in b["reason"] for b in blocked["blocked"])
+            sql(db, "DELETE FROM private_pairings WHERE device=?", unused)
+            plan = admin_json("retention", "plan", "--db", db, "--grants", grants)
             [item] = plan["items"]
             assert item["kind"] == "snapshot-history" and item["target"] == base
             admin("retention", "apply", "--db", db, "--grants", grants, "--plan", plan["digest"],

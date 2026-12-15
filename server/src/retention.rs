@@ -472,6 +472,18 @@ fn devices_block(
             "share has no grant; use `admin purge-share` instead".to_owned(),
         ));
     }
+    let mut paired =
+        db.prepare("SELECT device FROM private_pairings WHERE share=? AND parent=?")?;
+    for grant in grants
+        .iter()
+        .filter(|g| g.share == share && g.write && !g.folder_only)
+    {
+        for device in paired.query_map(params![share, grant.token_hash], |row| {
+            row.get::<_, String>(0)
+        })? {
+            credentials.insert(device?);
+        }
+    }
     let pending: i64 = db.query_row(
         "SELECT COUNT(*) FROM members_v1 WHERE share=?1 AND device IS NULL AND expires>?2",
         params![share, at],
@@ -741,7 +753,7 @@ pub struct Purge {
 }
 
 /// Every table that stores per-share data, in deletion order.
-const SHARE_TABLES: [&str; 14] = [
+const SHARE_TABLES: [&str; 15] = [
     "ops",
     "op_times_v1",
     "checkpoints_v1",
@@ -755,6 +767,7 @@ const SHARE_TABLES: [&str; 14] = [
     "console_owners",
     "console_envelopes",
     "console_devices",
+    "private_pairings",
     "identity_links_v1",
 ];
 

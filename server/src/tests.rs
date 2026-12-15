@@ -733,3 +733,41 @@ fn startup_refuses_shared_grants() {
         assert!(private_grants(&fixture.grants()).is_err(), "{mode:o}");
     }
 }
+
+#[tokio::test]
+async fn private_pairing_tracks_issuing_grant() {
+    let fixture = Fixture::new(&standard());
+    let app = fixture.router();
+    let issue = |share, token, child| {
+        Request::put(format!(
+            "/v1/shares/{share}/private-devices/{}",
+            hash(child)
+        ))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap()
+    };
+    for (share, token) in [(SHARE, "reader"), (FOLDER, "owner"), (FOLDER, "writer")] {
+        assert_eq!(
+            send(&app, issue(share, token, "phone")).await.status,
+            Status::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        send(&app, issue(SHARE, "writer", "phone")).await.status,
+        Status::NO_CONTENT
+    );
+    assert_eq!(
+        send(&app, issue(SHARE, "phone", "tablet")).await.status,
+        Status::FORBIDDEN
+    );
+    let read = || {
+        Request::get(format!("/v1/shares/{SHARE}/next/start"))
+            .header(AUTHORIZATION, "Bearer phone")
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert!(send(&app, read()).await.status.is_success());
+    fixture.write(&json!([]));
+    assert_eq!(send(&app, read()).await.status, Status::FORBIDDEN);
+}

@@ -79,6 +79,24 @@ extension SyncPair {
     SHA256.hash(data: Data(token.utf8)).map { String(format: "%02x", $0) }.joined()
   }
 
+  func pairPrivateDevice() async throws -> String {
+    try validate()
+    guard folderOnly != true else { throw SyncFault.invalidConfiguration }
+    let device = Self.randomToken()
+    let code = SyncPair(server: server, share: share, token: device, key: key)
+    var request = URLRequest(
+      url: server.appending(path: "v1/shares/\(share)/private-devices/\(Self.digest(device))"),
+      cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+    request.httpMethod = "PUT"
+    request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+    let session = URLSession(configuration: .ephemeral)
+    defer { session.invalidateAndCancel() }
+    let (_, response) = try await session.data(for: request, delegate: NoRedirect())
+    guard let http = response as? HTTPURLResponse else { throw SyncFault.invalidResponse }
+    guard http.statusCode == 204 else { throw SyncFault.http(http.statusCode) }
+    return try JSONEncoder().encode(code).base64EncodedString()
+  }
+
   private func derive(_ purpose: String) -> Data {
     HKDF<SHA256>.deriveKey(
       inputKeyMaterial: SymmetricKey(data: key), salt: Data(share.utf8),

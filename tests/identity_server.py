@@ -82,6 +82,16 @@ def run(root):
         assert native(url, "me", first["access"])["session"] == first["session"]
         assert native(url, "shares", first["access"]) == {"shares": []}
 
+        # A paired credential can be linked and revoked without affecting its issuer.
+        child = secrets.token_hex(32)
+        assert call(url, f"/v1/shares/{vault}/private-devices/{digest(child)}", private, method="PUT")[0] == 204
+        child_session = native(url, "signin", label="Paired device", **member)
+        native(url, "link", child_session["access"], share=vault, token=child)
+        native(url, "revoke", first["access"], id=child_session["session"])
+        assert call(url, snapshot, child)[0] == 403
+        assert call(url, snapshot, private)[0] in (200, 204)
+        console.api("revokePairing", share=vault, hash=digest(child))
+
         # Proof of possession links a credential to this session.
         native(url, "link", first["access"], 403, share=vault, token=secrets.token_hex(32))
         assert native(url, "link", first["access"], share=vault, token=private)["owner"] is False
@@ -108,7 +118,7 @@ def run(root):
         native(url, "link", third["access"], 409, share=vault, token=private)
         sessions = native(url, "sessions", third["access"])["sessions"]
         assert {s["id"]: s["active"] for s in sessions} == {
-            first["session"]: False, third["session"]: True}
+            first["session"]: False, child_session["session"]: False, third["session"]: True}
         # An administrator's explicit reassignment restores it.
         console.api("link", share=vault, hash=digest(private), user=uid)
         assert call(url, snapshot, private)[0] in (200, 204)
