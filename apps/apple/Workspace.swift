@@ -27,11 +27,84 @@ enum VaultAction: String, Identifiable {
   @Published var root: URL?
   @Published var tabs: [String] = []
   @Published var reference: String?
-  @Published var selection: String? {
+  @Published private(set) var selection: String? {
     didSet { trackTab(selection) }
   }
   @Published var search = ""
-  @Published var dirty = false
+  @Published var dirty = false {
+    didSet { if !dirty { activeDraft = nil } }
+  }
+  private struct PendingEdit {
+    let pipeline: DraftPipeline
+    let disk: VaultDisk
+    let path: String
+    let original: Data
+    let text: String
+    let completion: (Data?, [NoteLink], String) -> Void
+  }
+  private var activeDraft: PendingEdit?
+
+  var draftText: String? {
+    activeDraft?.text ?? index.drafts.first { $0.path == selection }?.body
+  }
+
+  func stageDraft(
+    _ pipeline: DraftPipeline, disk: VaultDisk, path: String, original: Data, text: String,
+    completion: @escaping (Data?, [NoteLink], String) -> Void
+  ) {
+    activeDraft = PendingEdit(
+      pipeline: pipeline, disk: disk, path: path, original: original, text: text,
+      completion: completion)
+    dirty = true
+    pipeline.schedule(disk: disk, path: path, original: original, text: text) { [weak self] in
+      self?.autosave()
+    }
+  }
+
+  // Navigation and scene changes must finish the latest edit before replacing the editor.
+  @discardableResult
+  func autosave() -> Bool {
+    guard let edit = activeDraft else { return true }
+    let data = Data(edit.text.utf8)
+    do {
+      try edit.disk.file(edit.path).replace(data, expecting: edit.original)
+    } catch {
+      let reason = error.localizedDescription
+      let links = noteLinks(source: edit.text)
+      do {
+        try edit.pipeline.flush()
+        let draft = VaultDisk.draft(edit.text, path: edit.path, original: edit.original)
+        index.drafts.removeAll { $0.path == draft.path }
+        index.drafts.append(draft)
+        edit.completion(nil, links, "Draft kept · " + reason)
+        return true
+      } catch {
+        edit.completion(nil, links, "Autosave and draft recovery failed")
+        self.error = "Could not save “" + edit.path + "”. " + reason
+          + " Draft recovery failed. " + error.localizedDescription
+        return false
+      }
+    }
+    dirty = false
+    saved(path: edit.path, body: edit.text)
+    var status = "Saved locally"
+    do { try edit.pipeline.clear(disk: edit.disk, path: edit.path) } catch {
+      status = "Saved · could not clear recovery draft · " + error.localizedDescription
+    }
+    edit.completion(data, index.links[edit.path] ?? [], status)
+    return true
+  }
+
+  @discardableResult
+  func select(_ path: String?) -> Bool {
+    guard !locked else { return false }
+    guard selection != path else { return true }
+    guard autosave() else { return false }
+    dirty = false
+    selection = path
+    return true
+  }
+
   @Published var loading = false
   @Published var error: String?
   @Published var action: VaultAction?
@@ -39,10 +112,6 @@ enum VaultAction: String, Identifiable {
 
   func navigationShortcut(_ action: () -> Void) {
     guard root != nil, self.action == nil, !noteSheetOpen, !busy, !loading else { return }
-    guard !dirty else {
-      error = "Save or discard changes before opening another note."
-      return
-    }
     action()
   }
   @Published var revision = UUID()
@@ -60,13 +129,13 @@ enum VaultAction: String, Identifiable {
 
   @Published var syncMessage: String?
   @Published var busy = false
-  var locked: Bool { dirty || busy || loading }
+  var locked: Bool { busy || loading }
   let demo = URL.applicationSupportDirectory.appending(path: "Trail journal")
   private var scope: URL?
   deinit { scope?.stopAccessingSecurityScopedResource() }
 
   func open(_ url: URL, select preferred: String? = nil, report: Bool = false) {
-    guard !locked else { return }
+    guard !locked, autosave() else { return }
     loading = true
     let scoped = url.startAccessingSecurityScopedResource()
     let isDemo = url == demo
@@ -105,6 +174,7 @@ enum VaultAction: String, Identifiable {
           tabs.removeAll { !result.paths.contains($0) }
           if let reference, !result.paths.contains(reference) { self.reference = nil }
         }
+        dirty = false
         root = url
         indexedInstall = install
         index = result
@@ -130,17 +200,13 @@ enum VaultAction: String, Identifiable {
   }
 
   func navigate(_ path: String, fragment: String? = nil) {
-    guard !locked else {
-      error = "Save or discard changes before opening another note."
-      return
-    }
+    guard select(path) else { return }
     search = ""
     anchor = fragment
-    selection = path
   }
 
   func perform(_ work: @escaping @Sendable (VaultDisk) throws -> String?) {
-    guard let root, !locked else { return }
+    guard let root, !locked, autosave() else { return }
     busy = true
     Task {
       do {
@@ -168,10 +234,10 @@ struct Workspace: View {
   @Environment(\.scenePhase) private var scenePhase
   var body: some View {
     NavigationSplitView {
-      List(selection: $library.selection) {
+      List(selection: Binding(get: { library.selection }, set: { library.select($0) })) {
         if library.search.isEmpty {
           if !library.index.drafts.isEmpty {
-            Section("Recovered drafts") {
+            Section("Drafts") {
               ForEach(library.index.drafts, id: \.path) { draft in
                 Button {
                   library.navigate(draft.path)
@@ -367,6 +433,7 @@ struct Workspace: View {
       }
       Divider()
       Button("Private sync…", systemImage: "arrow.triangle.2.circlepath") { library.action = .sync }
+        .disabled(library.dirty)
       if let message = library.syncMessage { Text(message) }
       Button("New folder", systemImage: "folder.badge.plus") { library.action = .folder }
       Button("Refresh", systemImage: "arrow.clockwise") {

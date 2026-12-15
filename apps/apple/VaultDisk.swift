@@ -161,9 +161,13 @@ struct VaultDisk: Sendable {
     state.appending(path: Self.digest(Data(path.utf8)) + ".draft")
   }
 
+  static func draft(_ text: String, path: String, original: Data) -> Draft {
+    Draft(path: path, base: digest(original), body: text)
+  }
+
   func checkpoint(_ text: String, path: String, original: Data) throws {
     try fm.createDirectory(at: state, withIntermediateDirectories: true)
-    let draft = Draft(path: path, base: Self.digest(original), body: text)
+    let draft = Self.draft(text, path: path, original: original)
     try JSONEncoder().encode(draft).write(to: draftURL(path), options: .atomic)
   }
 
@@ -295,7 +299,7 @@ struct VaultDisk: Sendable {
 
   func schedule(
     disk: VaultDisk, path: String, original: Data, text: String,
-    completion: @escaping ([NoteLink], String?) -> Void
+    completion: @escaping () -> Void
   ) {
     cancel()
     latest = (disk, path, original, text)
@@ -303,18 +307,20 @@ struct VaultDisk: Sendable {
     pending = Task { [weak self] in
       try? await Task.sleep(for: .milliseconds(350))
       guard !Task.isCancelled, let self, token == revision else { return }
-      let result: ([NoteLink], String?) = await withCheckedContinuation { continuation in
+      let protected = await withCheckedContinuation { continuation in
         self.queue.async {
-          var issue: String?
-          do { try disk.checkpoint(text, path: path, original: original) } catch {
-            issue = error.localizedDescription
+          do {
+            try disk.checkpoint(text, path: path, original: original)
+            continuation.resume(returning: true)
+          } catch {
+            continuation.resume(returning: false)
           }
-          continuation.resume(returning: (noteLinks(source: text), issue))
         }
       }
       guard !Task.isCancelled, token == revision else { return }
-      if result.1 == nil { latest = nil }
-      completion(result.0, result.1)
+      // Keep the bytes available for a synchronous retry if the note write also fails.
+      if protected { latest = nil }
+      completion()
     }
   }
 

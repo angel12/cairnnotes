@@ -120,18 +120,100 @@ final class VaultTests: XCTestCase {
     XCTAssertEqual(index.quickMatches(""), index.paths)
   }
 
-  @MainActor func testOpenTodayRespectsUnsavedChanges() throws {
+  @MainActor func testOpenTodayAutosavesLatestEdit() throws {
     let library = Library()
-    library.root = try fixture().root
+    let disk = try fixture()
+    library.root = disk.root
     let path = NoteStamp().path(in: "daily")
-    library.index.paths = [path]
-    library.dirty = true
-    library.openToday()
-    XCTAssertNil(library.selection)
-    XCTAssertFalse(library.busy)
-    library.dirty = false
+    library.index.paths = [path, "Welcome.md"]
+    library.navigate("Welcome.md")
+    let original = try disk.file("Welcome.md").read()
+    let pipeline = DraftPipeline()
+    for text in ["first", "latest"] {
+      library.stageDraft(pipeline, disk: disk, path: "Welcome.md", original: original, text: text) {
+        _, _, _ in
+      }
+    }
     library.openToday()
     XCTAssertEqual(library.selection, path)
+    XCTAssertFalse(library.dirty)
+    XCTAssertNil(library.draftText)
+    XCTAssertEqual(try disk.file("Welcome.md").read(), Data("latest".utf8))
+    XCTAssertTrue(try VaultIndex(disk).drafts.isEmpty)
+    XCTAssertEqual(library.index.text["Welcome.md"], "latest")
+  }
+
+  @MainActor func testAutosaveAfterTypingPause() async throws {
+    let disk = try fixture()
+    let library = Library()
+    library.root = disk.root
+    library.index = try VaultIndex(disk)
+    library.navigate("Welcome.md")
+    let file = try disk.file("Welcome.md")
+    var base = try file.read()
+    let pipeline = DraftPipeline()
+    var saved = [Data]()
+    for text in ["first", "latest [[Pack list]]"] {
+      library.stageDraft(pipeline, disk: disk, path: "Welcome.md", original: base, text: text) {
+        data, _, _ in
+        if let data {
+          base = data
+          saved.append(data)
+        }
+      }
+    }
+    XCTAssertEqual(try file.read(), base)
+    for _ in 0..<100 where library.dirty { try await Task.sleep(for: .milliseconds(25)) }
+    XCTAssertEqual(saved, [Data("latest [[Pack list]]".utf8)])
+    XCTAssertEqual(try file.read(), base)
+    XCTAssertEqual(library.index.links["Welcome.md"]?.first?.target, "Pack list")
+    XCTAssertTrue(try VaultIndex(disk).drafts.isEmpty)
+    library.stageDraft(pipeline, disk: disk, path: "Welcome.md", original: base, text: "again") {
+      _, _, _ in
+    }
+    XCTAssertTrue(library.autosave())
+    XCTAssertFalse(library.dirty)
+    XCTAssertEqual(try file.read(), Data("again".utf8))
+  }
+
+  @MainActor func testAutosaveProtectsExternalChanges() throws {
+    let disk = try fixture()
+    let library = Library()
+    library.root = disk.root
+    library.navigate("Welcome.md")
+    let file = try disk.file("Welcome.md")
+    let base = try file.read()
+    library.stageDraft(
+      DraftPipeline(), disk: disk, path: "Welcome.md", original: base, text: "local"
+    ) { _, _, _ in }
+    try file.replace(Data("external".utf8), expecting: base)
+    XCTAssertTrue(library.autosave())
+    XCTAssertTrue(library.dirty)
+    XCTAssertEqual(try file.read(), Data("external".utf8))
+    var warnings = [String]()
+    XCTAssertEqual(disk.drafts(warnings: &warnings).first?.body, "local")
+    library.navigate("Other.md")
+    XCTAssertEqual(library.index.drafts.first?.body, "local")
+  }
+
+  @MainActor func testFailedDraftWriteKeepsEditorOpen() throws {
+    let disk = try fixture()
+    let library = Library()
+    library.root = disk.root
+    library.navigate("Welcome.md")
+    let file = try disk.file("Welcome.md")
+    let broken = VaultDisk(root: disk.root, recoveryRoot: file.url)
+    library.stageDraft(
+      DraftPipeline(), disk: broken, path: "Welcome.md", original: try file.read(), text: "keep"
+    ) { _, _, _ in }
+    try file.replace(Data("external".utf8), expecting: file.read())
+    library.navigate("Other.md")
+    XCTAssertEqual(library.selection, "Welcome.md")
+    XCTAssertTrue(library.dirty)
+    XCTAssertEqual(library.draftText, "keep")
+    XCTAssertNotNil(library.error)
+    library.closeTab("Welcome.md")
+    XCTAssertEqual(library.tabs, ["Welcome.md"])
   }
 
   func testPropertyRoundTrip() throws {
@@ -229,8 +311,9 @@ final class VaultTests: XCTestCase {
     library.noteSheetOpen = false
     library.dirty = true
     library.navigationShortcut { calls += 1 }
-    XCTAssertNotNil(library.error)
-    library.dirty = false
+    XCTAssertNil(library.error)
+    XCTAssertEqual(calls, 1)
+    library.busy = true
     library.navigationShortcut { calls += 1 }
     XCTAssertEqual(calls, 1)
   }
@@ -261,13 +344,14 @@ final class VaultTests: XCTestCase {
     library.navigate("A.md")
     library.navigate("B.md")
     library.reference = "C.md"
-    library.dirty = true
+    library.busy = true
     library.swapPanes()
     library.closeTab("A.md")
     library.cycleTab(1)
     XCTAssertEqual(library.selection, "B.md")
     XCTAssertEqual(library.tabs, ["A.md", "B.md"])
-    library.dirty = false
+    library.busy = false
+    library.dirty = true
     library.swapPanes()
     XCTAssertEqual(library.selection, "C.md")
     XCTAssertEqual(library.reference, "B.md")
@@ -468,9 +552,7 @@ final class VaultTests: XCTestCase {
     let queue = DraftPipeline()
     var completions = 0
     for text in ["old", "[[Camp]]"] {
-      queue.schedule(disk: disk, path: path, original: before, text: text) { links, error in
-        XCTAssertNil(error)
-        XCTAssertEqual(links.first?.target, "Camp")
+      queue.schedule(disk: disk, path: path, original: before, text: text) {
         completions += 1
       }
     }
@@ -479,10 +561,10 @@ final class VaultTests: XCTestCase {
     for _ in 0..<100 where completions == 0 { try await Task.sleep(for: .milliseconds(25)) }
     XCTAssertEqual(completions, 1)
     XCTAssertEqual(disk.drafts(warnings: &warnings).first?.body, "[[Camp]]")
-    queue.schedule(disk: disk, path: path, original: before, text: "new") { _, _ in XCTFail() }
+    queue.schedule(disk: disk, path: path, original: before, text: "new") { XCTFail() }
     try queue.flush()
     XCTAssertEqual(disk.drafts(warnings: &warnings).first?.body, "new")
-    queue.schedule(disk: disk, path: path, original: before, text: "cancel") { _, _ in XCTFail() }
+    queue.schedule(disk: disk, path: path, original: before, text: "cancel") { XCTFail() }
     try queue.clear(disk: disk, path: path)
     try await Task.sleep(for: .milliseconds(450))
     XCTAssertTrue(disk.drafts(warnings: &warnings).isEmpty)

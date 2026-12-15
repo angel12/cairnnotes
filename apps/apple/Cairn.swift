@@ -73,7 +73,7 @@ struct NoteView: View {
     }
     .navigationTitle(title)
     .navigationSubtitleOnMac(folder.isEmpty ? (library.root?.lastPathComponent ?? "") : folder)
-    .navigationBarBackButtonHiddenOnMobile(dirty || busy)
+    .navigationBarBackButtonHiddenOnMobile(library.locked)
     .toolbar {
       ToolbarItem(placement: .primaryAction) { linksMenu }
       ToolbarItem(placement: .primaryAction) { noteMenu }
@@ -126,10 +126,10 @@ struct NoteView: View {
       editor.view.pasteImage = paste
       editor.view.activate = activate
     }
-    .onChange(of: scenePhase) { _, phase in if phase != .active { flushDraft() } }
+    .onChange(of: scenePhase) { _, phase in if phase != .active { flushAutosave() } }
     .onDisappear {
       library.noteSheetOpen = false
-      flushDraft()
+      flushAutosave()
       editor.view.pasteImage = nil
       editor.view.activate = nil
     }
@@ -166,9 +166,10 @@ struct NoteView: View {
     case .formatted: return mode != .formatted
     case .save: return dirty
     case .split, .properties, .bold, .italic, .highlight, .code: return true
-    case .swap: return !dirty && library.reference != nil && library.reference != path
+    case .swap: return library.reference != nil && library.reference != path
     case .close: return library.reference != nil
-    default: return !dirty
+    case .move, .sync: return !dirty
+    default: return true
     }
   }
 
@@ -257,7 +258,7 @@ struct NoteView: View {
         #endif
         .disabled(!dirty || busy)
       Button("Private sync…", systemImage: "lock.icloud") { library.action = .sync }
-        .disabled(library.locked)
+        .disabled(dirty || library.locked)
       if sample {
         Button("Sync sample", systemImage: "arrow.triangle.2.circlepath") {
           Task { await sync() }
@@ -293,7 +294,7 @@ struct NoteView: View {
           .disabled(library.locked)
       }.disabled(busy || syncPending || original == nil)
       Button("Rename or move…", systemImage: "folder") { library.action = .move }
-        .disabled(library.locked)
+        .disabled(dirty || library.locked)
       Button("Paste image", systemImage: "photo") {
         if let bytes = CairnTextView.clipboardImage() {
           paste(bytes)
@@ -319,7 +320,7 @@ struct NoteView: View {
         .disabled(busy)
       }
       Button("Move to Trash", systemImage: "trash", role: .destructive) { confirmTrash = true }
-        .disabled(library.locked)
+        .disabled(dirty || library.locked)
     } label: {
       Label("Note options", systemImage: "line.3.horizontal")
     }
@@ -473,31 +474,30 @@ struct NoteView: View {
     bodyText = value
     syncFailed = false
     recount(after: .milliseconds(400))
-    dirty = !value.utf8.elementsEqual(original)
-    if dirty {
-      status = "Unsaved changes"
+    if !value.utf8.elementsEqual(original) {
+      status = "Saving…"
       // Stale offsets must never activate a link while typing.
       links = []
-      drafts.schedule(disk: disk, path: path, original: original, text: value) { parsed, issue in
-        links = parsed
-        status = issue.map { "Draft recovery unavailable · " + $0 } ?? "Unsaved · draft protected"
+      library.stageDraft(drafts, disk: disk, path: path, original: original, text: value) {
+        [base = $original, parsed = $links, message = $status] saved, links, status in
+        if let saved { base.wrappedValue = saved }
+        parsed.wrappedValue = links
+        message.wrappedValue = status
       }
     } else {
+      dirty = false
       links = library.index.links[path] ?? []
       do {
         try drafts.clear(disk: disk, path: path)
+        library.index.drafts.removeAll { $0.path == path }
         status = "Saved locally"
       } catch { status = error.localizedDescription }
     }
   }
 
-  func flushDraft() {
-    guard dirty else { return }
-    do {
-      try drafts.flush()
-      links = noteLinks(source: bodyText)
-      status = "Unsaved · draft protected"
-    } catch { status = "Draft recovery unavailable · " + error.localizedDescription }
+  func flushAutosave() {
+    guard library.root == root, library.selection == path else { return }
+    library.autosave()
   }
 
   func read(discard: Bool = false) {
@@ -523,7 +523,7 @@ struct NoteView: View {
       links = noteLinks(source: bodyText)
       status =
         dirty
-        ? "Recovered draft · save or discard" : sample ? "Sample · saved locally" : "Local only"
+        ? "Unsaved · draft protected" : sample ? "Sample · saved locally" : "Local only"
       if syncPending { status = "Interrupted sync · retry Sync sample to finish" }
       if discard { syncFailed = false }
       recount()
@@ -561,7 +561,7 @@ struct NoteView: View {
   }
 
   func sync() async {
-    guard let original, !library.locked else { return }
+    guard let original, !dirty, !library.locked else { return }
     library.busy = true
     defer { library.busy = false }
     let store = SampleStore(file: file, state: stateFile)

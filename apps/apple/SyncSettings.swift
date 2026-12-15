@@ -367,7 +367,7 @@ struct SyncSettings: View {
   }
 
   private func perform(_ progress: String, action: @escaping @MainActor () async throws -> Void) {
-    guard !library.locked else { return }
+    guard !library.locked, !library.dirty else { return }
     let claiming = configuration?.invitation == true
     error = nil
     message = progress
@@ -397,7 +397,7 @@ struct SyncSettings: View {
     guard let configuration else { return }
     perform("Checking encrypted history…") {
       guard library.index.drafts.isEmpty else {
-        throw VaultIssue("Save or discard recovered drafts first.")
+        throw VaultIssue("Save or discard drafts first.")
       }
       var device = saved ?? SavedPair(pair: configuration, folder: scope)
       if saved == nil {

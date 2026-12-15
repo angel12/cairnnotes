@@ -211,7 +211,7 @@ struct ReadingView: View {
   var body: some View {
     NavigationStack {
       ScrollView {
-        ReadingContent(index: library.index, path: path, anchor: nil, parents: [])
+        ReadingContent(index: library.index, path: path, anchor: nil, parents: [], draft: library.draftText)
           .padding(22).frame(maxWidth: 720, alignment: .leading)
       }.navigationTitle(path)
         .toolbar { Button("Done") { library.action = nil } }
@@ -234,6 +234,7 @@ private struct ReadingContent: View {
   let path: String
   let anchor: String?
   let parents: [ReadingTarget]
+  var draft: String? = nil
   @State private var blocks = [ReadingBlock]()
   @State private var folded = Set<Int>()
   @State private var toggled = Set<Int>()
@@ -243,7 +244,7 @@ private struct ReadingContent: View {
         blockView(i)
       }
     }.task {
-      guard let text = index.text[path] else {
+      guard let text = draft ?? index.text[path] else {
         blocks = [.notice("Note unavailable")]
         return
       }

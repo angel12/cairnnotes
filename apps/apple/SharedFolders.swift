@@ -201,7 +201,7 @@ extension Library {
   }
 
   private func canSync(_ vault: URL) -> Bool {
-    !Task.isCancelled && root == vault && !locked && !noteSheetOpen && action == nil
+    !Task.isCancelled && root == vault && !locked && !dirty && !noteSheetOpen && action == nil
       && index.drafts.isEmpty && error == nil
   }
 }

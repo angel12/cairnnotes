@@ -1,6 +1,6 @@
 # Phase 5 · Broader compatibility
 
-Save or discard any edits, then open the note menu, Vault options or the command palette. These tools use the saved vault index. Refresh after editing files outside Cairn. Work on a backed-up copy when testing.
+Open the note menu, Vault options or the command palette while editing. Reading view includes the current draft. Graph and Bases use the saved vault index. Refresh after editing files outside Cairn. Work on a backed-up copy when testing.
 
 ## Graph
 
