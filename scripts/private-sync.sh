@@ -4,6 +4,7 @@ cd "$(dirname "$0")/.."
 export PATH="$(dirname "$(rustup which cargo)"):$PATH"
 cargo build -p cairn-server -p cairn-agent
 swiftc apps/apple/PrivateSync.swift tests/PrivateSyncProbe.swift -o target/private-probe
+python3 tests/pair_tool.py
 python3 tests/private_sync.py
 python3 tests/live_server.py
 python3 tests/admin_retention.py

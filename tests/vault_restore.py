@@ -74,7 +74,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert subprocess.check_output(["python3","deploy/pair.py","export","--directory",admin]) == b""
     assert (admin/"grants.json").read_bytes() == grants
     for grant in credentials["devices"].values():
-        assert grant["token"] not in (admin/"grants.json").read_text()
+        assert "token" not in grant and grant["token_hash"] in (admin/"grants.json").read_text()
     with host(db, admin) as url:
         with subprocess.Popen(["target/vault-sync-probe", source, "sync"],
                               stdin=subprocess.PIPE, text=True) as client:
