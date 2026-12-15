@@ -46,6 +46,7 @@ final class NativeTests: XCTestCase {
         host.layoutIfNeeded()
       #endif
       try await Task.sleep(for: .milliseconds(50))
+      XCTAssertEqual(session.mode, mode, "The requested redraw must reach the native editor")
     }
     try await refresh("", mode: .formatted)
     let editor = session.view

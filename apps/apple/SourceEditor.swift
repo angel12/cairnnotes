@@ -10,7 +10,7 @@ import SwiftUI
 
   // Native typing owns the buffer between explicit loads. A delayed SwiftUI
   // redraw can still carry the pre-keystroke text and reset the insertion point.
-  func shouldLoad(_ revision: Int?) -> Bool {
+  func consumeLoadRevision(_ revision: Int?) -> Bool {
     guard let revision else { return true }  // Read-only reference pane.
     guard revision > loadedRevision else { return false }
     loadedRevision = revision
@@ -103,7 +103,8 @@ import SwiftUI
       session.mode = mode
       defer { session.refresh() }
       if view.isEditable != editable { view.isEditable = editable }
-      guard !view.hasMarkedText(), session.shouldLoad(loadRevision),
+      guard !view.hasMarkedText() else { return }
+      guard session.consumeLoadRevision(loadRevision),
         !view.string.utf8.elementsEqual(text.utf8) else { return }
       let caret = view.selectedRange().location
       view.string = text
@@ -161,7 +162,8 @@ import SwiftUI
       session.mode = mode
       defer { session.refresh() }
       if view.isEditable != editable { view.isEditable = editable }
-      guard view.markedTextRange == nil, session.shouldLoad(loadRevision),
+      guard view.markedTextRange == nil else { return }
+      guard session.consumeLoadRevision(loadRevision),
         !view.text.utf8.elementsEqual(text.utf8) else { return }
       Self.replaceExternalText(view, with: text)
     }
