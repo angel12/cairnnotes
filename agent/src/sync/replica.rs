@@ -31,10 +31,16 @@ pub struct Report {
 
 /// Finder and desktop metadata files. Their names are hidden, so the reader never
 /// exposes them and no manifest can contain them; a refresh discards them.
-fn os_metadata(name: &std::ffi::OsStr) -> bool {
-    name.to_str().is_some_and(|name| {
-        matches!(name, ".DS_Store" | ".localized" | ".directory") || name.starts_with("._")
-    })
+/// A `._name` file counts only beside the `name` it describes, as AppleDouble
+/// writes it; any other `._` file may be someone's work.
+fn os_metadata(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    matches!(name, ".DS_Store" | ".localized" | ".directory")
+        || name.strip_prefix("._").is_some_and(|owner| {
+            !owner.is_empty() && path.with_file_name(owner).symlink_metadata().is_ok()
+        })
 }
 
 pub fn prepare(root: &Path, share: &str) -> Result<PathBuf> {
@@ -127,9 +133,7 @@ fn verify(dir: &Path, archive: &Archive) -> Result<(Uuid, usize)> {
     for item in WalkDir::new(dir).min_depth(1).follow_root_links(false) {
         let item = item?;
         let path = item.path().strip_prefix(dir)?;
-        if path == Path::new(MARKER)
-            || (item.file_type().is_file() && os_metadata(item.file_name()))
-        {
+        if path == Path::new(MARKER) || (item.file_type().is_file() && os_metadata(item.path())) {
             continue;
         }
         ensure!(
@@ -338,6 +342,10 @@ mod tests {
         fs::write(vault.join(".plan.md"), b"mine").unwrap();
         assert!(message(install(&root, &archive)).contains(".plan.md"));
         fs::remove_file(vault.join(".plan.md")).unwrap();
+        // So may a `._` file that sits beside nothing of that name.
+        fs::write(vault.join("Notes/._draft.md"), b"mine").unwrap();
+        assert!(message(install(&root, &archive)).contains("._draft.md"));
+        fs::remove_file(vault.join("Notes/._draft.md")).unwrap();
         fs::write(vault.join("Notes/a.md"), b"edit").unwrap();
         assert!(message(install(&root, &archive)).contains("local bytes changed in Notes/a.md"));
         fs::remove_file(vault.join("Notes/a.md")).unwrap();

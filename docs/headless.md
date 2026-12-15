@@ -127,8 +127,8 @@ the MCP account cannot read `.cairn/`.
   directory. Check it for unsaved local work before cleanup.
 - Keep the replica read-only in normal use. Local edits can be visible to readers
   and block refresh; the error names the first changed, missing or unexpected path.
-  Finder and desktop metadata (`.DS_Store`, `._*` AppleDouble files, `.localized`,
-  `.directory`) never block refresh and are discarded when a new snapshot is
+  Finder and desktop metadata (`.DS_Store`, `.localized`, `.directory`, and a
+  `._name` AppleDouble file beside the `name` it describes) never block refresh and are discarded when a new snapshot is
   installed. Other hidden files still block it. Preserve changes outside the replica
   and pull to a fresh directory. For a missing server anchor, verify server recovery before reconnecting.
   Never discard a destination to force a refresh.
