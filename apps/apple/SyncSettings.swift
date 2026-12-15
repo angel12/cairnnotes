@@ -84,7 +84,9 @@ struct SavedPair: Codable, Equatable, Sendable {
     if !commit || prior == scopes { return }
     try FileManager.default.createDirectory(
       at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-    try JSONEncoder().encode(scopes).write(to: url, options: .atomic)
+    // Folder paths and share IDs; protected at rest but kept in backups so a
+    // restored device still refuses overlapping connections.
+    try VaultDisk.writePrivately(JSONEncoder().encode(scopes), to: url)
   }
 
   @MainActor static func preflight(_ root: URL, entries: [Self]) throws {

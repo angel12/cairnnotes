@@ -50,9 +50,12 @@ actor PrivateSync {
   private var cursor: Cursor
 
   init(root: URL, port: UInt16, share: String, token: String, key: SymmetricKey) throws {
-    try self.init(
-      root: root, server: URL(string: "http://127.0.0.1:\(port)")!, share: share, token: token,
-      key: key)
+    var loopback = URLComponents()
+    loopback.scheme = "http"
+    loopback.host = "127.0.0.1"
+    loopback.port = Int(port)
+    guard let server = loopback.url else { throw SyncFault.invalidConfiguration }
+    try self.init(root: root, server: server, share: share, token: token, key: key)
   }
 
   init(

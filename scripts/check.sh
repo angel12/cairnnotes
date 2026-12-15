@@ -3,6 +3,11 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$(dirname "$(rustup which cargo)"):$PATH"
 cargo fmt --all --check
+# Shipped Swift must not crash on an unexpected nil or failed cast (#46).
+if grep -nE '[A-Za-z0-9_)\]]!([^="]|$)|try!|as! ' apps/apple/*.swift; then
+  echo "Replace force unwraps, try! and as! in apps/apple with guarded errors." >&2
+  exit 1
+fi
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
 cargo doc --workspace --no-deps

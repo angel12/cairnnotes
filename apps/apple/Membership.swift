@@ -7,6 +7,22 @@ struct ShareMember: Codable, Identifiable, Sendable {
   let role: String
   let pending: Bool
   let expires: Int
+
+  /// The label as untrusted plain text. Other members choose labels, and the
+  /// server only rejects control characters, so bidirectional overrides could
+  /// make one label read like another (for example in the revoke dialog).
+  /// Always render this with `Text(verbatim:)`, never as Markdown.
+  var displayLabel: String {
+    let shown = String(label.unicodeScalars.filter { !Self.isBidiControl($0) }.map(Character.init))
+    return shown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Unnamed device" : shown
+  }
+
+  static func isBidiControl(_ scalar: Unicode.Scalar) -> Bool {
+    switch scalar.value {
+    case 0x061C, 0x200E, 0x200F, 0x202A...0x202E, 0x2066...0x2069: true
+    default: false
+    }
+  }
 }
 
 struct Membership: Decodable, Sendable {

@@ -43,9 +43,9 @@ struct NoteStamp: Sendable {
   init(_ date: Date = Date(), zone: TimeZone = .current) {
     var calendar = Calendar(identifier: .gregorian)
     calendar.timeZone = zone
-    let parts = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: date)
-    day = String(format: "%04d-%02d-%02d", parts.year!, parts.month!, parts.day!)
-    time = String(format: "%02d:%02d", parts.hour!, parts.minute!)
+    let part = { (unit: Calendar.Component) in calendar.component(unit, from: date) }
+    day = String(format: "%04d-%02d-%02d", part(.year), part(.month), part(.day))
+    time = String(format: "%02d:%02d", part(.hour), part(.minute))
   }
 
   func path(in folder: String) -> String {
