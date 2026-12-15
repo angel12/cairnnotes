@@ -65,6 +65,22 @@ fn display(v: &Value) -> String {
         _ => "[structured value]".into(),
     }
 }
+// Keep integer comparisons lossless, including integers beyond 2^53.
+// Arithmetic produces floats, so compare mixed whole values in integer space.
+fn equal(a: &Value, b: &Value) -> bool {
+    fn whole(v: &Value) -> Option<i128> {
+        if let Some(i) = v.as_i64() {
+            return Some(i.into());
+        }
+        if let Some(i) = v.as_u64() {
+            return Some(i.into());
+        }
+        let n = v.as_f64()?;
+        (n.fract() == 0.0 && n.abs() <= u64::MAX as f64).then_some(n as i128)
+    }
+    a == b || matches!((whole(a),whole(b)),(Some(x),Some(y)) if x==y)
+}
+
 fn cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
     match (a.as_f64(), b.as_f64()) {
         (Some(x), Some(y)) => x.total_cmp(&y),
@@ -311,7 +327,10 @@ impl Row<'_> {
     fn expr(&mut self, expr: &Expr, depth: usize) -> Query<Value> {
         self.steps += 1;
         self.work.charge(0)?;
-        if depth > 32 || self.steps > 1024 {
+        if self.steps > 1024 {
+            return Err("Expression work limit exceeded for this filter or column".into());
+        }
+        if depth > 32 {
             return Err("Formula cycle or complexity limit".into());
         }
         let result = match expr {
@@ -332,8 +351,8 @@ impl Row<'_> {
                 match op {
                     "||" => (boolean(&a)? || boolean(&b)?).into(),
                     "&&" => (boolean(&a)? && boolean(&b)?).into(),
-                    "==" => (a == b).into(),
-                    "!=" => (a != b).into(),
+                    "==" => equal(&a, &b).into(),
+                    "!=" => (!equal(&a, &b)).into(),
                     ">" => cmp(&a, &b).is_gt().into(),
                     "<" => cmp(&a, &b).is_lt().into(),
                     ">=" => cmp(&a, &b).is_ge().into(),
@@ -359,19 +378,16 @@ impl Row<'_> {
                     }
                 }
             }
+            Expr::Call(function, params) if function == "if" && params.len() == 3 => {
+                let condition = boolean(&self.expr(&params[0], depth + 1)?)?;
+                return self.expr(&params[if condition { 1 } else { 2 }], depth + 1);
+            }
             Expr::Call(function, params) => {
                 let args = params
                     .iter()
                     .map(|p| self.expr(p, depth + 1))
                     .collect::<Query<Vec<_>>>()?;
                 match (function.as_str(), args.as_slice()) {
-                    ("if", [c, a, b]) => {
-                        if boolean(c)? {
-                            a.clone()
-                        } else {
-                            b.clone()
-                        }
-                    }
                     ("file.inFolder", [Value::String(folder)]) => {
                         let folder = crate::link_key(folder.trim_matches('/'));
                         (folder.is_empty()
@@ -516,6 +532,7 @@ fn query(source: &str, inputs: Vec<BaseInput>, selected: u32) -> Query<TableResu
         let mut keep = true;
         for filter in [&def.filters, &view.filters] {
             if !filter.is_null() {
+                row.steps = 0;
                 keep &= boolean(&row.value(filter, 0)?)?;
             }
         }
@@ -528,11 +545,17 @@ fn query(source: &str, inputs: Vec<BaseInput>, selected: u32) -> Query<TableResu
         let keys = view
             .sort
             .iter()
-            .map(|s| row.property(&s.property, 0))
+            .map(|s| {
+                row.steps = 0;
+                row.property(&s.property, 0)
+            })
             .collect::<Query<Vec<_>>>()?;
         let cells = columns
             .iter()
-            .map(|k| row.property(k, 0).map(|v| display(&v)))
+            .map(|k| {
+                row.steps = 0;
+                row.property(k, 0).map(|v| display(&v))
+            })
             .collect::<Query<Vec<_>>>()?;
         bytes += input.path.len()
             + columns.len() * 4
@@ -683,5 +706,24 @@ views:
         assert!(work.charge(1).is_err());
         let mut work = Work::default();
         assert!(work.charge(129 * 1024 * 1024).is_err());
+    }
+
+    #[test]
+    fn arithmetic_filters_and_lazy_conditionals() {
+        let def = r#"
+filters: formula.total == 30 && count + 0 == 10 && count != 11.0
+formulas:
+  total: count * price
+  choice: if(count == 10.0, "Yes", formula.choice)
+views:
+  - order: [formula.choice]
+"#;
+        let result = query(def, notes(), 0).unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].cells, ["Yes"]);
+        assert!(!equal(
+            &Value::from(9007199254740993_u64),
+            &Value::from(9007199254740992.0)
+        ));
     }
 }

@@ -133,10 +133,18 @@ impl Document {
                 caption: node.optional(caption(&kind)?)?,
                 kind,
                 color: node.optional("color")?,
-                x: node.get("x")?,
-                y: node.get("y")?,
-                width: node.get("width")?,
-                height: node.get("height")?,
+                x: node
+                    .get("x")
+                    .map_err(|_| invalid("Canvas x must be a whole number"))?,
+                y: node
+                    .get("y")
+                    .map_err(|_| invalid("Canvas y must be a whole number"))?,
+                width: node
+                    .get("width")
+                    .map_err(|_| invalid("Canvas width must be a whole number"))?,
+                height: node
+                    .get("height")
+                    .map_err(|_| invalid("Canvas height must be a whole number"))?,
             };
             if card.id.is_empty()
                 || !ids.insert(card.id.clone())
@@ -222,6 +230,12 @@ pub fn edit_canvas(source: &str, change: CanvasChange) -> Result<String, Failure
             .position(|n| n.id == id)
             .ok_or_else(|| invalid("Card unavailable"))
     };
+    let validate_target = |kind: &str, content: &str| {
+        if matches!(kind, "file" | "link") && content.trim().is_empty() {
+            return Err(invalid("Enter a file path or URL for this card"));
+        }
+        Ok(())
+    };
     match change {
         CanvasChange::Insert {
             id,
@@ -230,6 +244,7 @@ pub fn edit_canvas(source: &str, change: CanvasChange) -> Result<String, Failure
             x,
             y,
         } => {
+            validate_target(&kind, &content)?;
             let mut n = Fields::default();
             n.set("id", id)?;
             n.set("type", &kind)?;
@@ -248,6 +263,7 @@ pub fn edit_canvas(source: &str, change: CanvasChange) -> Result<String, Failure
         } => {
             let i = index(&id)?;
             let card = &scene.cards[i];
+            validate_target(&card.kind, &content)?;
             if card.caption == content && card.width == width && card.height == height {
                 return Ok(source.into());
             }
@@ -331,6 +347,21 @@ mod tests {
             )
             .is_err()
         );
+        for kind in ["file", "link"] {
+            assert!(
+                edit_canvas(
+                    original,
+                    CanvasChange::Insert {
+                        id: "b".into(),
+                        kind: kind.into(),
+                        content: "   ".into(),
+                        x: 0,
+                        y: 0
+                    }
+                )
+                .is_err()
+            );
+        }
         let changed = edit_canvas(
             original,
             CanvasChange::Move {

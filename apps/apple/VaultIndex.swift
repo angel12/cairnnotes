@@ -64,17 +64,7 @@ struct VaultIndex {
         }
       }
     }
-    let grouped = Dictionary(grouping: folders + paths) {
-      ($0 as NSString).deletingLastPathComponent
-    }
-    let dirs = Set(folders)
-    func nodes(_ parent: String) -> [VaultNode] {
-      (grouped[parent] ?? []).sorted {
-        if dirs.contains($0) != dirs.contains($1) { return dirs.contains($0) }
-        return $0.localizedStandardCompare($1) == .orderedAscending
-      }.map { VaultNode(id: $0, children: dirs.contains($0) ? nodes($0) : nil) }
-    }
-    tree = nodes("")
+    rebuildTree()
     assetNames = Dictionary(grouping: assets, by: Self.nameKey)
     for path in paths {
       guard let bytes = try? disk.file(path).read(), let body = String(data: bytes, encoding: .utf8)
@@ -203,7 +193,30 @@ struct VaultIndex {
     linkKey(path: (path as NSString).lastPathComponent)
   }
 
+  private mutating func rebuildTree() {
+    let grouped = Dictionary(grouping: folders + paths) {
+      ($0 as NSString).deletingLastPathComponent
+    }
+    let dirs = Set(folders)
+    func nodes(_ parent: String) -> [VaultNode] {
+      (grouped[parent] ?? []).sorted {
+        if dirs.contains($0) != dirs.contains($1) { return dirs.contains($0) }
+        return $0.localizedStandardCompare($1) == .orderedAscending
+      }.map { VaultNode(id: $0, children: dirs.contains($0) ? nodes($0) : nil) }
+    }
+    tree = nodes("")
+  }
+
   mutating func addAsset(_ path: String) {
+    guard !assets.contains(path) else { return }
+    var folder = (path as NSString).deletingLastPathComponent
+    var added = false
+    while !folder.isEmpty && folder != "/" && !folders.contains(folder) {
+      folders.append(folder)
+      added = true
+      folder = (folder as NSString).deletingLastPathComponent
+    }
+    if added { rebuildTree() }
     assets.append(path)
     assetNames[Self.nameKey(path), default: []].append(path)
   }

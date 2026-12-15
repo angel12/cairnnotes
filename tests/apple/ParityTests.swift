@@ -70,6 +70,14 @@ final class ParityTests: XCTestCase {
   }
 
   func testNativeMathAndDiagrams() {
+    for text in [
+      "Tickets cost $5 and $10", "$5.50 and $9.00", #"\$5 and \$10"#, "$ open $", "$x$2",
+    ] {
+      XCTAssertEqual(ReadingMath.inline(text), text)
+    }
+    XCTAssertEqual(ReadingMath.inline("Pay $5 for $x^2$ and $y_1$."), "Pay $5 for x² and y₁.")
+    XCTAssertNotEqual(ReadingTarget("A.md", nil), ReadingTarget("A.md", "Lake"))
+    XCTAssertEqual(ReadingTarget("A.md", "North%20Lake"), ReadingTarget("A.md", "north lake"))
     XCTAssertEqual(
       ReadingMath.display(#"\pi r^2 + \sqrt{x} + \frac{a}{b} + x_{10}"#),
       "π r² + √(x) + (a)⁄(b) + x₁₀")
@@ -101,8 +109,15 @@ final class ParityTests: XCTestCase {
 
   func testCollectionCreationAndRoundTrip() throws {
     let disk = try vault()
+    var sidebar = try VaultIndex(disk)
     let path = try CollectionFile.canvas.create("Plans/Trail", in: disk.root)
     XCTAssertEqual(path, "Plans/Trail.canvas")
+    sidebar.addAsset(path)
+    XCTAssertTrue(sidebar.folders.contains("Plans"))
+    XCTAssertTrue(sidebar.tree.contains { $0.id == "Plans" })
+    XCTAssertEqual(
+      sidebar.target(
+        try XCTUnwrap(noteLinks(source: "[[Plans/Trail.canvas]]").first), from: "A.md"), path)
     let file = try disk.file(path)
     var canvas = try CanvasBuffer(file: file)
     let original = try file.read()

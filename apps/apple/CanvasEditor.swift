@@ -157,7 +157,7 @@ struct BoardView: View {
             }
           }.disabled(scene.cards.isEmpty)
           Spacer()
-          Text(dirty ? "Unsaved" : status).font(.caption).lineLimit(2)
+          Text(dirty ? "Unsaved · Save before quitting" : status).font(.caption).lineLimit(2)
         }.padding(10)
       } else {
         ContentUnavailableView(
@@ -218,6 +218,8 @@ struct BoardView: View {
       )
       .contentShape(Rectangle())
       .onTapGesture { edit = CardForm(card) }
+      .accessibilityAddTraits(.isButton)
+      .accessibilityAction { edit = CardForm(card) }
       .gesture(
         DragGesture(minimumDistance: 5, coordinateSpace: .global).onChanged { value in
           dragID = card.id
@@ -376,7 +378,11 @@ private struct CardEditor: View {
                 commit(.insert(id: form.id, kind: form.kind, content: form.value, x: 0, y: 0))
               }
               dismiss()
-            }.disabled(!(1...50000).contains(form.width) || !(1...50000).contains(form.height))
+            }.disabled(
+              !(1...50000).contains(form.width) || !(1...50000).contains(form.height)
+                || (["link", "file"].contains(form.kind)
+                  && form.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            )
           }
         }
     }.frame(minWidth: 300, idealWidth: 480, minHeight: 350)

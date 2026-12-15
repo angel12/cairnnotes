@@ -145,6 +145,44 @@ struct FlowStep: Equatable {
 
 // Only translate constructs with an unambiguous Unicode representation.
 enum ReadingMath {
+  // Delimiters must hug their contents. A closing dollar immediately before
+  // a digit starts another price, not the end of an equation.
+  static func inline(_ source: String) -> String {
+    var start: String.Index?
+    var cursor = source.startIndex
+    var result = ""
+    var escaped = false
+    for i in source.indices {
+      let char = source[i]
+      if escaped {
+        escaped = false
+        continue
+      }
+      if char == "\\" {
+        escaped = true
+        continue
+      }
+      if char.isNewline {
+        start = nil
+        continue
+      }
+      guard char == "$" else { continue }
+      let after = source.index(after: i)
+      let next = after < source.endIndex ? source[after] : nil
+      if let opening = start, source.index(after: opening) < i,
+        !source[source.index(before: i)].isWhitespace, next?.isNumber != true
+      {
+        result += source[cursor..<opening]
+        result += display(String(source[source.index(after: opening)..<i]))
+        cursor = after
+        start = nil
+      } else {
+        start = next?.isWhitespace == false && next != "$" ? i : nil
+      }
+    }
+    return result + source[cursor...]
+  }
+
   static func display(_ source: String) -> String {
     var text = source
     let symbols = [
@@ -182,11 +220,20 @@ struct ReadingView: View {
   }
 }
 
+struct ReadingTarget: Equatable {
+  let path: String
+  let section: String
+  init(_ path: String, _ anchor: String?) {
+    self.path = path
+    section = linkKey(path: anchor?.removingPercentEncoding ?? anchor ?? "")
+  }
+}
+
 private struct ReadingContent: View {
   let index: VaultIndex
   let path: String
   let anchor: String?
-  let parents: [String]
+  let parents: [ReadingTarget]
   @State private var blocks = [ReadingBlock]()
   @State private var folded = Set<Int>()
   @State private var toggled = Set<Int>()
@@ -207,7 +254,7 @@ private struct ReadingContent: View {
   }
   private func prose(_ value: String) -> Text {
     if value.contains("`") { return Text(verbatim: value) }
-    let translated = value.replacing(#/\$([^$]+)\$/#) { ReadingMath.display(String($0.1)) }
+    let translated = ReadingMath.inline(value)
     if translated != value || value.contains("$") { return Text(verbatim: translated) }
     let parsed = try? AttributedString(
       markdown: value, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
@@ -263,12 +310,13 @@ private struct ReadingContent: View {
         }.frame(maxWidth: .infinity)
       }
     case .embed(let target, let fragment):
-      if parents.contains(target) || path == target || parents.count >= 4 {
+      let trail = parents + [ReadingTarget(path, anchor)]
+      if trail.contains(ReadingTarget(target, fragment)) || parents.count >= 4 {
         Label("Embed cycle or depth limit · " + target, systemImage: "arrow.triangle.2.circlepath")
       } else {
         DisclosureGroup(target) {
           AnyView(
-            ReadingContent(index: index, path: target, anchor: fragment, parents: parents + [path]))
+            ReadingContent(index: index, path: target, anchor: fragment, parents: trail))
         }.padding().background(.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
       }
     }

@@ -25,10 +25,16 @@ struct GraphView: View {
   @State private var isolates = true
   @State private var list = false
   @State private var zoom = 1.0
-  @State private var result: GraphMap?
+  private struct Snapshot {
+    let graph: GraphMap
+    let paths: [String]
+    func name(_ node: GraphPoint) -> String { paths[Int(node.index)] }
+  }
+  @State private var snapshot: Snapshot?
   @GestureState private var pinch = 1.0
   private var focus: String? { local ? library.selection : nil }
   private struct Request: Equatable {
+    let revision: UUID
     let query: String
     let focus: String?
     let depth: Int
@@ -53,16 +59,17 @@ struct GraphView: View {
         if let focus {
           Stepper("Depth \(depth) · \(focus)", value: $depth, in: 1...4).lineLimit(1)
         }
-        if let result {
+        if let snapshot {
+          let result = snapshot.graph
           if result.nodes.isEmpty {
             ContentUnavailableView(
               "No matching notes", systemImage: "point.3.connected.trianglepath.dotted")
           } else if list {
             List(result.nodes, id: \.index) { node in
               Button {
-                open(node)
+                open(snapshot.name(node))
               } label: {
-                LabeledContent(name(node), value: "\(node.degree) links")
+                LabeledContent(snapshot.name(node), value: "\(node.degree) links")
               }
             }
           } else {
@@ -70,7 +77,7 @@ struct GraphView: View {
               let scale = max(1, min(6, zoom * pinch))
               let size = CGSize(width: geo.size.width * scale, height: geo.size.height * scale)
               ScrollView([.vertical, .horizontal]) {
-                drawing(result, size: size)
+                drawing(snapshot, size: size)
               }
               .simultaneousGesture(
                 MagnifyGesture().updating($pinch) { value, state, _ in state = value.magnification }
@@ -94,24 +101,32 @@ struct GraphView: View {
         }
       }.padding().navigationTitle("Graph")
         .toolbar { Button("Done") { library.action = nil } }
-        .task(id: Request(query: query, focus: focus, depth: depth, isolates: isolates)) {
-          result = nil
+        .task(
+          id: Request(
+            revision: library.revision, query: query, focus: focus, depth: depth, isolates: isolates
+          )
+        ) {
+          snapshot = nil
           do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
           let work = Task.detached(priority: .userInitiated) {
             [index = library.index, query, focus, depth, isolates] in
-            index.map(query: query, focus: focus, depth: depth, isolates: isolates)
+            Snapshot(
+              graph: index.map(query: query, focus: focus, depth: depth, isolates: isolates),
+              paths: index.paths)
           }
           let next = await work.value
-          if !Task.isCancelled { result = next }
+          if !Task.isCancelled { snapshot = next }
         }
     }.frame(minWidth: 320, idealWidth: 780, minHeight: 420, idealHeight: 620)
   }
-  private func name(_ node: GraphPoint) -> String { library.index.paths[Int(node.index)] }
-  private func open(_ node: GraphPoint) {
+  private func open(_ path: String) {
+    guard library.index.paths.contains(path) else { return }
     library.action = nil
-    library.navigate(name(node))
+    library.navigate(path)
   }
-  private func drawing(_ graph: GraphMap, size: CGSize) -> some View {
+  private func drawing(_ snapshot: Snapshot, size: CGSize) -> some View {
+    let graph = snapshot.graph
+    let name = snapshot.name
     let points = graph.nodes.map {
       CGPoint(x: 24 + $0.x * max(1, size.width - 48), y: 24 + $0.y * max(1, size.height - 48))
     }
@@ -143,10 +158,10 @@ struct GraphView: View {
       .onTapGesture { point in
         func distance(_ i: Int) -> CGFloat { hypot(point.x - points[i].x, point.y - points[i].y) }
         if let i = points.indices.min(by: { distance($0) < distance($1) }), distance(i) <= 20 {
-          open(graph.nodes[i])
+          open(name(graph.nodes[i]))
         }
       }.accessibilityRepresentation {
-        ForEach(graph.nodes, id: \.index) { node in Button(name(node)) { open(node) } }
+        ForEach(graph.nodes, id: \.index) { node in Button(name(node)) { open(name(node)) } }
       }
   }
 }
