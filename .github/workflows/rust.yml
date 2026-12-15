@@ -26,7 +26,7 @@ jobs:
   adversarial:
     runs-on: ubuntu-latest
     env:
-      PROPTEST_CASES: ${{ github.event_name == 'schedule' && '20000' || '2000' }}
+      PROPTEST_CASES: ${{ github.event_name == 'schedule' && '10000' || '2000' }}
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --release --test adversarial

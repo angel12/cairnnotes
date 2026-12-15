@@ -183,12 +183,20 @@ pub fn edit(state: &[u8], body: &str, name: &str) -> Result<Replica, Failure> {
     guarded(|| edit_unguarded(state, body, name))
 }
 
+/// Text offsets are `u32` in yrs; a body past 4 GiB cannot be represented.
+fn advance(offset: u32, len: u32) -> Result<u32, Failure> {
+    offset.checked_add(len).ok_or_else(|| Failure::Invalid {
+        reason: "note body exceeds 4 GiB".into(),
+    })
+}
+
 /// Run a replica operation on bytes that may come from another device.
 ///
 /// yrs asserts on, or overflows while integrating, some malformed updates.
 /// Every operation builds a fresh document from bytes and discards it, so a
 /// panic leaves no shared state behind and is reported as an invalid replica
-/// instead of crashing the app.
+/// instead of crashing the app. This only works with unwinding panics: a
+/// consumer building with `panic = "abort"` loses the protection.
 fn guarded<T>(operation: impl FnOnce() -> Result<T, Failure>) -> Result<T, Failure> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation)).unwrap_or_else(|panic| {
         let cause = panic
@@ -197,7 +205,7 @@ fn guarded<T>(operation: impl FnOnce() -> Result<T, Failure>) -> Result<T, Failu
             .or_else(|| panic.downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "unknown cause".into());
         Err(Failure::Invalid {
-            reason: format!("malformed replica: {cause}"),
+            reason: format!("could not process replica (internal error: {cause})"),
         })
     })
 }
@@ -212,7 +220,7 @@ fn edit_unguarded(state: &[u8], body: &str, name: &str) -> Result<Replica, Failu
         if previous.name != name {
             meta.insert(&mut txn, "name", name.to_owned());
         }
-        let mut offset = 0;
+        let mut offset: u32 = 0;
         // Offsets and lengths are UTF-8 bytes (see `document`). Diff on
         // characters so no change splits a multibyte sequence.
         for change in similar::TextDiff::from_chars(previous.body.as_str(), body).iter_all_changes()
@@ -225,9 +233,9 @@ fn edit_unguarded(state: &[u8], body: &str, name: &str) -> Result<Replica, Failu
                 similar::ChangeTag::Delete => text.remove_range(&mut txn, offset, len),
                 similar::ChangeTag::Insert => {
                     text.insert(&mut txn, offset, value);
-                    offset += len;
+                    offset = advance(offset, len)?;
                 }
-                similar::ChangeTag::Equal => offset += len,
+                similar::ChangeTag::Equal => offset = advance(offset, len)?,
             }
         }
     }

@@ -109,6 +109,16 @@ fn table_floods_are_capped_with_notices() {
     assert_eq!(result.tables[0].len(), 2);
     assert!(!result.notices.iter().any(|n| n.starts_with("Table 1 ")));
 
+    // A header wider than the per-table limit omits the table, never an empty one.
+    let wide = format!(
+        "|{}\n|{}\n| a |\n",
+        "h|".repeat(11_000),
+        "-|".repeat(11_000)
+    );
+    let result = cairn::markdown_tables(&wide);
+    assert!(result.tables.iter().all(|t| !t.is_empty()));
+    assert!(result.notices.iter().any(|n| n.contains("header cells")));
+
     // Clipped cells stay within 4 KiB even when built from several fragments.
     let fragments = format!(
         "| h |\n|---|\n| {}`{}` |\n",

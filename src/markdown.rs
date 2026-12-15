@@ -267,6 +267,13 @@ pub fn markdown_tables(source: &str) -> MarkdownTables {
             skipped += 1;
             return;
         }
+        if rows.is_empty() {
+            // Only a header wider than the cell limit leaves nothing to show.
+            result.notices.push(format!(
+                "A table with more than {MAX_TABLE_CELLS} header cells is not shown."
+            ));
+            return;
+        }
         if truncated {
             result.notices.push(format!(
                 "Table {} shows its first {} rows ({MAX_TABLE_CELLS} cell limit).",
