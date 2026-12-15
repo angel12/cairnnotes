@@ -11,6 +11,20 @@ final class VaultTests: XCTestCase {
     return VaultDisk(root: dir, recoveryRoot: dir.appending(path: ".test-state"))
   }
 
+  #if os(macOS)
+    @MainActor func testAgentReviewWaitsForUnsavedEditsInOverlappingWindows() throws {
+      let disk = try fixture()
+      let editor = Library()
+      editor.root = disk.root.appending(path: "North")
+      editor.dirty = true
+      XCTAssertFalse(editor.locked)
+      XCTAssertTrue(Library.agentReviewBlocked(disk.root))
+      XCTAssertFalse(Library.agentReviewBlocked(disk.root.appending(path: "South")))
+      editor.dirty = false
+      XCTAssertFalse(Library.agentReviewBlocked(disk.root))
+    }
+  #endif
+
   func testDailyNoteUsesLocalTimeAndNeverReappliesTemplate() throws {
     let disk = try fixture()
     let stamp = NoteStamp(Date(timeIntervalSince1970: 0), zone: TimeZone(secondsFromGMT: -3600)!)

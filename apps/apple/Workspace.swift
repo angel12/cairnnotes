@@ -25,9 +25,11 @@ enum VaultAction: String, Identifiable {
     private static let windows = NSHashTable<Library>.weakObjects()
     init() { Self.windows.add(self) }
     static func agentReviewBlocked(_ root: URL) -> Bool {
-      let path = root.standardizedFileURL.pathComponents
+      let path = root.resolvingSymlinksInPath().standardizedFileURL.pathComponents
       return windows.allObjects.contains { window in
-        guard window.locked, let other = window.root?.standardizedFileURL.pathComponents else {
+        guard window.locked || window.dirty,
+          let other = window.root?.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        else {
           return false
         }
         return path.starts(with: other) || other.starts(with: path)
