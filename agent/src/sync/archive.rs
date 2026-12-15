@@ -65,17 +65,25 @@ impl Archive {
         self.operations.len()
     }
 
-    pub fn ingest(&mut self, id: &str, envelope: &[u8]) -> Result<()> {
+    /// Validate first, then persist, then advance the in-memory cursor and indexes.
+    pub fn ingest(
+        &mut self,
+        id: &str,
+        envelope: &[u8],
+        persist: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         ensure!(
-            super::valid_id(id) && self.operations.insert(id.to_owned()),
+            super::valid_id(id) && !self.operations.contains(id),
             "invalid or repeated operation"
         );
         ensure!(
             (28..=super::MAX_ENVELOPE).contains(&envelope.len()),
             "invalid envelope size"
         );
-        self.size += envelope.len();
-        ensure!(self.size <= LIMIT, "encrypted history exceeds 256 MiB");
+        ensure!(
+            self.size + envelope.len() <= LIMIT,
+            "encrypted history exceeds 256 MiB"
+        );
         let (iv, data) = envelope.split_at(12);
         let mut sealed = data.to_vec();
         let aad = format!("cairn/v1/{}/{id}", self.share);
@@ -92,6 +100,7 @@ impl Archive {
         match revision.path.as_str() {
             ":part" => {
                 ensure!(bytes.len() <= 384 * 1024, "oversized part");
+                persist()?;
                 self.parts.insert(Sha256::digest(&bytes).into(), bytes);
             }
             ":snapshot" => {
@@ -119,12 +128,15 @@ impl Archive {
                         ensure!(total <= LIMIT, "replica exceeds 256 MiB");
                     }
                 }
+                persist()?;
                 // Retain references only. Many revisions can reuse the same manifest.
                 self.snapshots.insert(version.id, version.manifest);
                 self.head = Some(version.id);
             }
             _ => bail!("unknown encrypted record type"),
         }
+        self.operations.insert(id.to_owned());
+        self.size += envelope.len();
         self.cursor = id.to_owned();
         Ok(())
     }
@@ -179,6 +191,28 @@ fn safe_path(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rejected_record_does_not_advance_archive() {
+        let mut archive = Archive::new("a".repeat(32), &[0; 32]).unwrap();
+        for _ in 0..2 {
+            let error = archive
+                .ingest(&"b".repeat(32), &[0; 64], || {
+                    panic!("persisted invalid record")
+                })
+                .unwrap_err();
+            assert!(error.to_string().contains("authentication"));
+            assert_eq!(
+                (
+                    archive.sequence(),
+                    archive.size,
+                    archive.head,
+                    archive.cursor.as_str()
+                ),
+                (0, 0, None, "start")
+            );
+        }
+    }
+
     #[test]
     fn manifest_paths_are_relative_and_visible() {
         assert!(safe_path("Journal/Crête.md"));

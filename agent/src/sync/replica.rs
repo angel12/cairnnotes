@@ -134,7 +134,13 @@ pub fn install(root: &Path, archive: &Archive) -> Result<Report> {
         write_new(&target, bytes)
     })?;
     write_new(&stage.path().join(MARKER), head.to_string().as_bytes())?;
-    File::open(stage.path())?.sync_all()?;
+    // Persist every child directory entry before publishing the parent tree.
+    for entry in WalkDir::new(stage.path()).contents_first(true) {
+        let entry = entry?;
+        if entry.file_type().is_dir() {
+            File::open(entry.path())?.sync_all()?;
+        }
+    }
     let lock = File::open(root)?;
     lock.lock()?;
     let flags = if existing.is_some() {

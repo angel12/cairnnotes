@@ -94,7 +94,7 @@ fn restore(cache: &Path, archive: &mut Archive) -> Result<()> {
         File::open(entry.path())?
             .take(MAX_ENVELOPE as u64 + 1)
             .read_to_end(&mut data)?;
-        archive.ingest(id, &data)?;
+        archive.ingest(id, &data, || Ok(()))?;
     }
     Ok(())
 }
@@ -105,6 +105,7 @@ fn pull(
     token: &str,
     cache: &Path,
     archive: &mut Archive,
+    viewer_confirmed: &mut bool,
 ) -> Result<()> {
     loop {
         let url = endpoint.join(&archive.cursor)?;
@@ -128,6 +129,7 @@ fn pull(
                 .is_some_and(|h| h == "viewer"),
             "headless sync requires a private --viewer device"
         );
+        *viewer_confirmed = true;
         if response.status() == StatusCode::NO_CONTENT {
             return Ok(());
         }
@@ -151,12 +153,14 @@ fn pull(
         response
             .take(MAX_ENVELOPE as u64 + 1)
             .read_to_end(&mut bytes)?;
-        archive.ingest(&id, &bytes)?;
-        let mut temp = tempfile::NamedTempFile::new_in(cache)?;
-        temp.write_all(&bytes)?;
-        temp.as_file().sync_all()?;
-        temp.persist_noclobber(cache.join(format!("{sequence:012}-{id}")))?;
-        File::open(cache)?.sync_all()?;
+        archive.ingest(&id, &bytes, || {
+            let mut temp = tempfile::NamedTempFile::new_in(cache)?;
+            temp.write_all(&bytes)?;
+            temp.as_file().sync_all()?;
+            temp.persist_noclobber(cache.join(format!("{sequence:012}-{id}")))?;
+            File::open(cache)?.sync_all()?;
+            Ok(())
+        })?;
     }
 }
 
@@ -179,7 +183,25 @@ pub fn run(root: &Path, watch: Option<u64>, json: bool) -> Result<()> {
         .timeout(Duration::from_secs(30))
         .build()?;
     loop {
-        pull(&client, &endpoint, &pair.token, &cache, &mut archive)?;
+        let mut viewer_confirmed = false;
+        let fetched = pull(
+            &client,
+            &endpoint,
+            &pair.token,
+            &cache,
+            &mut archive,
+            &mut viewer_confirmed,
+        );
+        // Publish only a complete, durable snapshot. A later bad record must
+        // still fail the command, even when the preceding snapshot is usable.
+        if let Err(error) = fetched {
+            if viewer_confirmed && archive.head.is_some() {
+                replica::install(&root, &archive).map_err(|install| {
+                    anyhow::anyhow!("{error}; snapshot install failed: {install}")
+                })?;
+            }
+            return Err(error);
+        }
         let report = replica::install(&root, &archive)?;
         if json {
             println!("{}", serde_json::to_string(&report)?);
