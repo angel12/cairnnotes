@@ -1,0 +1,78 @@
+import CryptoKit
+import XCTest
+
+@testable import Cairn
+
+/// Sync safety rules that run without a server: journal recovery, removal limits,
+/// unsyncable names, co-editing fallback, consent records and stale registrations.
+final class SyncReliabilityTests: XCTestCase {
+  private func temporaryDirectory() throws -> URL {
+    let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+    return url
+  }
+
+  private func hex(_ count: Int) -> String {
+    String(repeating: UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(), count: 2)
+      .prefix(count).description
+  }
+
+  // MARK: #75 interrupted uploads
+
+  private func uploadJournal(parent: UUID, local: [String: Data]) -> SyncPlan {
+    SyncPlan(
+      parent: parent, target: UUID(), local: local,
+      result: local.map { SyncRevision(fileID: UUID(), path: $0.key, bytes: $0.value) },
+      changes: local.keys.map { "Upload · " + $0 }, warnings: [])
+  }
+
+  func testUploadInterruptedBeforeCommitIsRetried() {
+    let parent = UUID()
+    let local = ["Note.md": Data("edited".utf8)]
+    let journal = uploadJournal(parent: parent, local: local)
+    // Journal written, then the task was cancelled or the network dropped before
+    // the snapshot was committed: install always follows publish, so nothing changed.
+    XCTAssertTrue(journal.isRetired(applied: parent, committed: false, current: local))
+    // Edits saved since then do not matter: nothing of this journal was installed.
+    XCTAssertTrue(
+      journal.isRetired(applied: parent, committed: false, current: ["Note.md": Data("later".utf8)]))
+    // A first sync that never committed is equally safe to plan again.
+    XCTAssertTrue(journal.isRetired(applied: nil, committed: false, current: local))
+  }
+
+  func testCommittedUploadWithLostReplyStillReplays() {
+    let parent = UUID()
+    let local = ["Note.md": Data("edited".utf8)]
+    let journal = uploadJournal(parent: parent, local: local)
+    // The reply was lost but the server committed: the refreshed history has the target.
+    XCTAssertFalse(journal.isRetired(applied: parent, committed: true, current: local))
+    // Files still match what was published: finishing only records the baseline.
+    let recovery = journal.recovery(local)
+    XCTAssertTrue(recovery.finishes(journal))
+    XCTAssertFalse(recovery.uploads)
+    // An edit saved after the publish needs review, as before.
+    let edited = journal.recovery(["Note.md": Data("after publish".utf8)])
+    XCTAssertFalse(edited.finishes(journal))
+    // A normal plan never counts as finishing a journal.
+    XCTAssertFalse(uploadJournal(parent: journal.target, local: local).finishes(journal))
+  }
+
+  func testBaselineWrittenBeforeJournalRemovalIsRetired() {
+    let parent = UUID()
+    let local = ["Note.md": Data("edited".utf8)]
+    let journal = uploadJournal(parent: parent, local: local)
+    XCTAssertTrue(journal.isRetired(applied: journal.target, committed: true, current: local))
+  }
+
+  func testPartlyInstalledDownloadIsNotRetired() {
+    let version = UUID()
+    let file = SyncRevision(fileID: UUID(), path: "A.md", bytes: Data("remote".utf8))
+    let journal = SyncPlan(
+      parent: version, target: version, local: ["A.md": Data("old".utf8)], result: [file],
+      changes: ["Write locally · A.md"], warnings: [])
+    XCTAssertFalse(journal.isRetired(applied: UUID(), committed: true, current: ["A.md": file.bytes]))
+    XCTAssertTrue(
+      journal.isRetired(applied: UUID(), committed: true, current: ["A.md": Data("old".utf8)]))
+  }
+}

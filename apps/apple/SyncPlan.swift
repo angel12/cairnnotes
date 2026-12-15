@@ -60,6 +60,28 @@ struct SyncPlan: Codable, Sendable {
     }
   }
 
+  /// Whether this journal is provably without effect, so the next sync can plan
+  /// from the installed baseline as if the interrupted apply never ran.
+  /// `committed` means the target snapshot is in the history just refreshed.
+  /// - The baseline already names the target: only the journal removal was lost.
+  /// - An upload whose snapshot was never committed: installation always follows
+  ///   a successful publish, so no local byte changed. A reply lost after commit
+  ///   is not this case: the refreshed history then contains the target. A request
+  ///   still in flight can only commit against the old head, so it either fails
+  ///   or becomes an ordinary remote revision for the next three-way merge.
+  /// - A pull-only plan that never started installing (see `needsReplay`).
+  func isRetired(applied: UUID?, committed: Bool, current: [String: Data]) -> Bool {
+    if applied == target { return true }
+    if uploads { return !committed }
+    return !needsReplay(current)
+  }
+
+  /// Whether this plan only completes `pending`: its recovery with nothing left to
+  /// write locally and nothing to review. Applying it just records the baseline.
+  func finishes(_ pending: SyncPlan) -> Bool {
+    parent == pending.target && target == pending.target && local == output && warnings.isEmpty
+  }
+
   func recovery(_ current: [String: Data]) -> SyncPlan {
     let expected = output
     var files = result

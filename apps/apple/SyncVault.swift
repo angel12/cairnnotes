@@ -474,7 +474,17 @@ actor VaultSync {
       FileManager.default.fileExists(atPath: baseline.path)
       ? try JSONDecoder().decode(UUID.self, from: Data(contentsOf: baseline)) : nil
     let latest = archive.history.last?.id
-    let pending = try loadPlan()
+    var pending = try loadPlan()
+    if let stale = pending,
+      stale.isRetired(
+        applied: applied, committed: archive.history.contains { $0.id == stale.target },
+        current: local)
+    {
+      // Nothing was committed or installed. Leaving the journal would pin every
+      // later automatic sync, and coediting, behind a manual review.
+      try FileManager.default.removeItem(at: journal)
+      pending = nil
+    }
     var notices: [String] = []
     let plan: SyncPlan
     var safe = false
@@ -490,6 +500,8 @@ actor VaultSync {
         )
       }
       plan = pending.recovery(local)
+      // A committed upload whose files already match it needs only the baseline.
+      safe = applied != nil && plan.finishes(pending)
     } else {
       var base = try await archive.files(applied)
       let remote = applied == latest ? base : try await archive.files(latest)
@@ -570,9 +582,6 @@ actor VaultSync {
     let lock = try acquire()
     defer { Darwin.close(lock) }
     try await archive.transport.checkOwnership()
-    if canInstallAutomatically != nil, hasPendingWork {
-      throw VaultIssue("Review the interrupted sync in Private sync.")
-    }
     let writesFiles = plan.local != plan.output
     let transitionURL = state.appending(path: "upload-transition.json")
     let trackActions = canInstallAutomatically != nil && plan.uploads && !writesFiles
@@ -585,6 +594,16 @@ actor VaultSync {
     guard try folder.scan() == plan.local else { throw NoteError.changed }
     try await refresh()
     guard archive.history.last?.id == plan.parent else { throw SyncFault.historyChanged }
+    // Recheck the journal against the refreshed history before replacing it.
+    if canInstallAutomatically != nil, let pending = try loadPlan() {
+      let applied =
+        FileManager.default.fileExists(atPath: baseline.path)
+        ? try JSONDecoder().decode(UUID.self, from: Data(contentsOf: baseline)) : nil
+      let committed = archive.history.contains { $0.id == pending.target }
+      guard pending.isRetired(applied: applied, committed: committed, current: plan.local)
+        || (applied != nil && plan.finishes(pending))
+      else { throw VaultIssue("Review the interrupted sync in Private sync.") }
+    }
     // Refresh rechecks the role, including when the server has no new revisions.
     if plan.uploads, await archive.transport.access == .viewer { throw SyncFault.http(403) }
     try folder.validate()
