@@ -57,6 +57,7 @@ struct VaultDisk: Sendable {
   {
     let pieces = path.components(separatedBy: "/")
     guard
+      !path.utf8.contains(0),
       pieces.allSatisfy({
         !$0.isEmpty && !$0.hasPrefix(".")
           && !$0.contains(where: { $0.isNewline || "\\:<>|?*".contains($0) })
@@ -87,6 +88,16 @@ struct VaultDisk: Sendable {
     try data.write(to: target, options: .withoutOverwriting)
   }
 
+  // Expose a fully written file without clobbering an external creation.
+  func installNew(_ path: String, data: Data) throws {
+    let target = try location(path, createParents: true)
+    let temporary = target.deletingLastPathComponent().appending(
+      path: ".cairn-" + UUID().uuidString)
+    try data.write(to: temporary, options: .withoutOverwriting)
+    defer { try? fm.removeItem(at: temporary) }
+    try fm.moveItem(at: temporary, to: target)
+  }
+
   func folder(_ path: String) throws {
     try fm.createDirectory(
       at: location(path, createParents: true), withIntermediateDirectories: false)
@@ -100,11 +111,28 @@ struct VaultDisk: Sendable {
     return "![[\(name)]]"
   }
 
-  func trash(_ path: String) throws {
+  func trash(_ path: String, expecting original: Data? = nil) throws {
     let source = try file(path)
-    _ = try source.read()
+    let bytes = try source.read()
+    if let original, original != bytes { throw NoteError.changed }
     let dest = try location(UUID().uuidString + "/" + path, createParents: true, trash: true)
-    try fm.moveItem(at: source.url, to: dest)
+    var coordination: NSError?
+    var moved: Result<Void, Error>?
+    NSFileCoordinator().coordinate(
+      writingItemAt: source.url, options: .forMoving, error: &coordination
+    ) { url in
+      moved = Result {
+        guard
+          url.resolvingSymlinksInPath().standardizedFileURL
+            == source.url.resolvingSymlinksInPath().standardizedFileURL,
+          try Data(contentsOf: url) == bytes
+        else { throw NoteError.changed }
+        try fm.moveItem(at: url, to: dest)
+      }
+    }
+    if let coordination { throw coordination }
+    guard let moved else { throw NoteError.unavailable }
+    try moved.get()
   }
 
   func trashed() throws -> [TrashEntry] {

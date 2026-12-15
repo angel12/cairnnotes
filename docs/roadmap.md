@@ -4,7 +4,7 @@
 
 Phase 1 is complete for the local alpha on macOS and the iPhone and iPad simulators. The [user guide](../README.md) lists supported operations and limits. The local recovery probe kills a writer after checkpointing, recovers its draft, moves and restores a linked note, and verifies the pasted image hash. Obsidian 1.13.7 indexed the updated links and preserved all nine content files. The paired tests separately verify the sample sync experiment.
 
-The next milestone is private vault sync. General sync, physical-device validation, live cloud-provider checks, spoken dictation and VoiceOver testing remain open. Current local search uses an in-memory snapshot and manual refresh for external changes.
+Phase 2 adds [manual private sync](private-sync.md) for whole vaults and selected folders. The alpha covers device credentials, encrypted snapshots, pending changes, conflict copies, interrupted transfers and restore. Automatic background sync, physical-device validation, live cloud-provider checks, spoken dictation and VoiceOver testing remain open. Current local search uses an in-memory snapshot and manual refresh for external changes.
 
 ## What counts as a replacement
 

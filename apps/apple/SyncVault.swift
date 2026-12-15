@@ -1,0 +1,360 @@
+import CryptoKit
+import Darwin
+import Foundation
+
+/// Use the directory's identity rather than its mount path. Include birth time
+/// to avoid associating a reused inode with another vault's credentials.
+enum SyncIdentity {
+  static func account(_ root: URL) throws -> String {
+    let canonical = root.resolvingSymlinksInPath().standardizedFileURL
+    var metadata = stat()
+    guard Darwin.lstat(canonical.path, &metadata) == 0 else { throw NoteError.unavailable }
+    let volume = try canonical.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
+    let birth = metadata.st_birthtimespec
+    let identity: String
+    if let volume, !volume.isEmpty, metadata.st_ino != 0, birth.tv_sec > 0 {
+      identity = "directory/\(volume)/\(metadata.st_ino)/\(birth.tv_sec)/\(birth.tv_nsec)"
+    } else {
+      let home = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath()
+        .standardizedFileURL
+      identity =
+        canonical.pathComponents.starts(with: home.pathComponents)
+        ? "container/"
+          + canonical.pathComponents.dropFirst(home.pathComponents.count).joined(separator: "/")
+        : "provider/" + canonical.path
+    }
+    return SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+  }
+}
+
+struct SyncPair: Codable, Sendable {
+  let server: URL
+  let share: String
+  let token: String
+  let key: Data
+
+  init(code: String) throws {
+    guard let data = Data(base64Encoded: code.trimmingCharacters(in: .whitespacesAndNewlines))
+    else { throw SyncFault.invalidConfiguration }
+    self = try JSONDecoder().decode(Self.self, from: data)
+  }
+
+  init(server: URL, share: String, token: String, key: Data) {
+    self.server = server
+    self.share = share
+    self.token = token
+    self.key = key
+  }
+}
+
+extension SyncFault: LocalizedError {
+  var errorDescription: String? {
+    switch self {
+    case .invalidConfiguration: "Check the pairing code. Use HTTPS or the local test server."
+    case .invalidResponse: "The server returned an incompatible or incomplete revision."
+    case .tooLarge: "This record exceeds the server limit."
+    case .busy: "Another sync is in progress."
+    case .historyChanged:
+      "History changed. Preview again. If the server was restored, preserve local files and check the backup."
+    case .http(412): "Another device published changes. Preview again."
+    case .http(401), .http(403): "Access denied. Check your device token and write permissions."
+    case .http(let code): "Sync server returned HTTP \(code)."
+    }
+  }
+}
+
+/// A share is rooted at exactly one visible folder. A failed enumeration or a
+/// placeholder aborts the whole preview instead of generating tombstones.
+struct SyncFolder: Sendable {
+  let vault: VaultDisk
+  let disk: VaultDisk
+  let folder: String
+
+  init(root: URL, folder: String) throws {
+    self.folder = folder
+    vault = VaultDisk(root: root)
+    let scoped = folder.isEmpty ? root : try vault.file(folder).url
+    disk = VaultDisk(root: scoped)
+    try validate()
+  }
+
+  private func validate() throws {
+    if !folder.isEmpty { _ = try vault.file(folder) }
+    let values = try URL(fileURLWithPath: disk.root.path).resourceValues(forKeys: [
+      .isDirectoryKey, .isSymbolicLinkKey,
+    ])
+    guard values.isDirectory == true, values.isSymbolicLink != true else {
+      throw NoteError.unsafePath
+    }
+  }
+
+  func scan() throws -> [String: Data] {
+    try validate()
+    let fm = FileManager.default
+    let keys: Set<URLResourceKey> = [
+      .isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey, .isHiddenKey,
+      .ubiquitousItemDownloadingStatusKey,
+    ]
+    let canonical = disk.root.resolvingSymlinksInPath().standardizedFileURL
+    var failure: Error?
+    guard
+      let items = fm.enumerator(
+        at: canonical, includingPropertiesForKeys: Array(keys),
+        options: [],
+        errorHandler: { _, error in
+          failure = error
+          return false
+        })
+    else { throw NoteError.unavailable }
+    var files: [String: Data] = [:]
+    var names = Set<String>()
+    for case let url as URL in items {
+      if url.lastPathComponent.hasPrefix(".") {
+        if url.pathExtension == "icloud" { throw NoteError.unavailable }
+        items.skipDescendants()
+        continue
+      }
+      let info = try url.resourceValues(forKeys: keys)
+      guard info.isSymbolicLink != true, info.ubiquitousItemDownloadingStatus != .notDownloaded
+      else { throw NoteError.unavailable }
+      if info.isHidden == true {
+        items.skipDescendants()
+        continue
+      }
+      if info.isDirectory == true { continue }
+      guard info.isRegularFile == true else { throw NoteError.unsafePath }
+      let components = url.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+      guard components.starts(with: canonical.pathComponents) else { throw NoteError.unsafePath }
+      let path = url.pathComponents.suffix(components.count - canonical.pathComponents.count)
+        .joined(separator: "/")
+      guard names.insert(linkKey(path: path)).inserted else {
+        throw VaultIssue("Rename duplicate paths before syncing · " + path)
+      }
+      files[path] = try disk.file(path).read()
+    }
+    if let failure { throw failure }
+    return files
+  }
+
+  func checkDestinations(_ files: [SyncRevision]) throws {
+    let targets = Set(files.map { linkKey(path: $0.path) })
+    guard targets.count == files.count else {
+      throw VaultIssue("Resolve duplicate filenames before syncing.")
+    }
+    for file in files {
+      let destination = try disk.file(file.path).url
+      if FileManager.default.fileExists(atPath: destination.path) {
+        let flags = try destination.resourceValues(forKeys: [.isDirectoryKey, .isHiddenKey])
+        if flags.isDirectory == true || flags.isHidden == true {
+          throw VaultIssue("Destination is a folder or hidden file · " + file.path)
+        }
+      }
+      var parent = (file.path as NSString).deletingLastPathComponent
+      while !parent.isEmpty {
+        let ancestor = disk.root.appending(path: parent)
+        if FileManager.default.fileExists(atPath: ancestor.path),
+          try ancestor.resourceValues(forKeys: [.isHiddenKey]).isHidden == true
+        {
+          throw VaultIssue("Destination folder is hidden · " + parent)
+        }
+        if targets.contains(linkKey(path: parent)) {
+          throw VaultIssue("A file and a folder have the same name · " + parent)
+        }
+        parent = (parent as NSString).deletingLastPathComponent
+      }
+    }
+  }
+
+  func install(_ plan: SyncPlan) throws {
+    let output = plan.output
+    guard try scan() == plan.local else { throw NoteError.changed }
+    try checkDestinations(plan.result)
+    // Retire old names before creating new ones, including case-only moves.
+    for (path, bytes) in plan.local where output[path] == nil {
+      try disk.trash(path, expecting: bytes)
+    }
+    for (path, bytes) in output where plan.local[path] != bytes {
+      if let before = plan.local[path] {
+        try disk.file(path).replace(bytes, expecting: before)
+      } else {
+        try disk.installNew(path, data: bytes)
+      }
+    }
+    guard try scan() == output else { throw NoteError.changed }
+  }
+}
+
+struct SyncPreview: Sendable {
+  let plan: SyncPlan
+  let history: [SyncVersion]
+  let queued: Int
+  let notices: [String]
+}
+
+actor VaultSync {
+  private let folder: SyncFolder
+  private let state: URL
+  private let key: SymmetricKey
+  private var archive: SyncArchive
+  // Each window owns a separate engine. Serialize the whole read/modify/write
+  // operation across windows, including network suspension points.
+  private func acquire() throws -> Int32 {
+    let fd = Darwin.open(state.appending(path: "sync.lock").path, O_RDWR | O_CREAT, 0o600)
+    guard fd >= 0 else { throw NoteError.unavailable }
+    guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+      Darwin.close(fd)
+      throw SyncFault.busy
+    }
+    return fd
+  }
+
+  init(root: URL, scope: String, pair: SyncPair, storage: URL? = nil) throws {
+    folder = try SyncFolder(root: root, folder: scope)
+    let location =
+      try storage
+      ?? URL.applicationSupportDirectory.appending(path: "PrivateSync")
+      .appending(path: SyncIdentity.account(root))
+    let binding = Data(SHA256.hash(data: Data((pair.server.absoluteString + "|" + scope).utf8)))
+      .map { String(format: "%02x", $0) }.joined()
+    let directory = location.appending(path: binding)
+    key = SymmetricKey(data: pair.key)
+    let transport = try PrivateSync(
+      root: directory, server: pair.server, share: pair.share,
+      token: pair.token, key: key)
+    archive = SyncArchive(transport)
+    state = directory.appending(path: pair.share)
+  }
+
+  private var baseline: URL { state.appending(path: "applied.json") }
+  private var journal: URL { state.appending(path: "pending.bin") }
+
+  private func loadPlan() throws -> SyncPlan? {
+    guard FileManager.default.fileExists(atPath: journal.path) else { return nil }
+    let sealed = try AES.GCM.SealedBox(combined: Data(contentsOf: journal))
+    return try JSONDecoder().decode(SyncPlan.self, from: AES.GCM.open(sealed, using: key))
+  }
+
+  private func record(_ plan: SyncPlan) throws {
+    let data = try JSONEncoder().encode(plan)
+    guard let sealed = try AES.GCM.seal(data, using: key).combined else {
+      throw SyncFault.invalidConfiguration
+    }
+    try sealed.write(to: journal, options: .atomic)
+  }
+
+  private func refresh() async throws {
+    var updated = archive
+    try await updated.refresh()
+    archive = updated
+  }
+
+  var hasPendingWork: Bool {
+    FileManager.default.fileExists(atPath: journal.path)
+  }
+
+  /// Keep both disk contents and downloaded history. The next preview will
+  /// reconcile from the last fully installed snapshot.
+  func discardPendingWork() async throws {
+    let lock = try acquire()
+    defer { Darwin.close(lock) }
+    try await archive.transport.checkOwnership()
+    try await archive.transport.stagePart(nil)
+    if hasPendingWork { try FileManager.default.removeItem(at: journal) }
+  }
+
+  func preview(deleteMissing: Bool = false) async throws -> SyncPreview {
+    let lock = try acquire()
+    defer { Darwin.close(lock) }
+    try await archive.transport.checkOwnership()
+    let local = try folder.scan()
+    try await refresh()
+    let applied =
+      FileManager.default.fileExists(atPath: baseline.path)
+      ? try JSONDecoder().decode(UUID.self, from: Data(contentsOf: baseline)) : nil
+    let latest = archive.history.last?.id
+    let pending = try loadPlan()
+    var notices: [String] = []
+    let plan: SyncPlan
+    if let pending, archive.history.contains(where: { $0.id == pending.target }),
+      applied != pending.target, pending.needsReplay(local)
+    {
+      // A newer remote head must never be overwritten by an old recovery.
+      // Keep the journal intact until the user explicitly discards it.
+      guard latest == pending.target else {
+        throw VaultIssue(
+          "A newer revision exists. Back up local files, discard the pending sync and preview again."
+        )
+      }
+      plan = pending.recovery(local)
+    } else {
+      let base = try await archive.files(applied)
+      let remote = try await archive.files(latest)
+      plan = try SyncPlan.make(
+        base: base, remote: remote, local: local, parent: latest, deleteMissing: deleteMissing)
+    }
+    try folder.checkDestinations(plan.result)
+    for file in plan.result {
+      if !folder.folder.isEmpty && file.path.lowercased().hasSuffix(".md"),
+        let text = String(data: file.bytes, encoding: .utf8)
+      {
+        for link in noteLinks(source: text) where link.embed {
+          let target = link.target.components(separatedBy: "#")[0]
+          let decoded = target.removingPercentEncoding ?? target
+          let dest = folder.disk.root.appending(path: file.path).deletingLastPathComponent()
+            .appending(path: decoded).standardizedFileURL
+          if decoded.hasPrefix("/")
+            || !dest.pathComponents.starts(
+              with: folder.disk.root.standardizedFileURL.pathComponents)
+          {
+            notices.append("Check embed outside folder · " + file.path + " → " + target)
+          }
+        }
+      }
+    }
+    return SyncPreview(
+      plan: plan, history: archive.history, queued: await archive.transport.pending,
+      notices: notices)
+  }
+
+  func apply(_ plan: SyncPlan) async throws {
+    let lock = try acquire()
+    defer { Darwin.close(lock) }
+    try await archive.transport.checkOwnership()
+    guard try folder.scan() == plan.local else { throw NoteError.changed }
+    try await refresh()
+    guard archive.history.last?.id == plan.parent else { throw SyncFault.historyChanged }
+    try record(plan)
+    if plan.uploads {
+      var updated = archive
+      try await updated.publish(plan.result, id: plan.target, parent: plan.parent)
+      archive = updated
+    } else {
+      try await archive.transport.stagePart(nil)
+    }
+    try folder.install(plan)
+    try JSONEncoder().encode(plan.target).write(to: baseline, options: .atomic)
+    try FileManager.default.removeItem(at: journal)
+  }
+
+  func restore(_ id: UUID) async throws -> SyncPlan {
+    let lock = try acquire()
+    defer { Darwin.close(lock) }
+    try await archive.transport.checkOwnership()
+    let local = try folder.scan()
+    try await refresh()
+    guard let current = archive.history.last?.id else { throw SyncFault.historyChanged }
+    let head = try await archive.files(current)
+    guard Dictionary(uniqueKeysWithValues: head.map { ($0.path, $0.bytes) }) == local
+    else { throw VaultIssue("Sync current changes before restoring a revision.") }
+    let files = try await archive.files(id)
+    try folder.checkDestinations(files)
+    let output = Dictionary(uniqueKeysWithValues: files.map { ($0.path, $0.bytes) })
+    let changes = Set(local.keys).union(output.keys).sorted().compactMap { path -> String? in
+      guard local[path] != output[path] else { return nil }
+      return (output[path] == nil ? "Move to local Trash · " : "Restore · ") + path
+    }
+    return SyncPlan(
+      parent: current, target: UUID(), local: local, result: files,
+      changes: changes, warnings: ["Restore this snapshot across the share as a new revision."])
+  }
+}

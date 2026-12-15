@@ -6,6 +6,7 @@ enum VaultAction: String, Identifiable {
   case folder = "New folder"
   case move = "Rename or move"
   case trash = "Trash"
+  case sync = "Private sync"
   case report = "Vault report"
   var id: String { rawValue }
 }
@@ -21,6 +22,7 @@ enum VaultAction: String, Identifiable {
   @Published var action: VaultAction?
   @Published var revision = UUID()
   @Published var anchor: String?
+  @Published var syncMessage: String?
   @Published var busy = false
   var locked: Bool { dirty || busy || loading }
   let demo = URL.applicationSupportDirectory.appending(path: "Trail journal")
@@ -58,6 +60,7 @@ enum VaultAction: String, Identifiable {
         }.value
         scope?.stopAccessingSecurityScopedResource()
         scope = scoped ? url : nil
+        if root != url { syncMessage = nil }
         root = url
         index = result
         search = ""
@@ -208,8 +211,13 @@ struct Workspace: View {
     }
     .task { if library.root == nil { library.open(library.demo) } }
     .sheet(item: $library.action, onDismiss: { prefix = "" }) { action in
-      VaultSheet(
-        library: library, action: action, name: action == .move ? library.selection ?? "" : prefix)
+      if action == .sync, let root = library.root {
+        SyncSettings(library: library, root: root)
+      } else {
+        VaultSheet(
+          library: library, action: action, name: action == .move ? library.selection ?? "" : prefix
+        )
+      }
     }
     .alert(
       "Cairn",
@@ -260,6 +268,8 @@ struct Workspace: View {
     Button("Sample vault", systemImage: "mountain.2") { library.open(library.demo) }
     if let root = library.root {
       Divider()
+      Button("Private sync…", systemImage: "arrow.triangle.2.circlepath") { library.action = .sync }
+      if let message = library.syncMessage { Text(message) }
       Button("New folder", systemImage: "folder.badge.plus") { library.action = .folder }
       Button("Refresh", systemImage: "arrow.clockwise") {
         library.open(root, select: library.selection)

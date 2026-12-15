@@ -175,3 +175,55 @@ pub fn merge(state: &[u8], remote: &[u8]) -> Result<Replica, Failure> {
     apply(&doc, remote)?;
     Ok(snapshot(&doc))
 }
+
+/// Three-way merge edits against a common Markdown revision. Overlaps require
+/// preserving both versions. Keep words intact so edits to different characters
+/// of one word cannot silently synthesize a new value.
+#[uniffi::export]
+pub fn merge_markdown(base: &str, local: &str, remote: &str) -> Option<String> {
+    use similar::{DiffTag, TextDiff};
+    if local == remote || remote == base {
+        return Some(local.to_owned());
+    }
+    if local == base {
+        return Some(remote.to_owned());
+    }
+    // Bound the cost of diffing unrelated documents. Larger conflicts keep a copy.
+    if [base, local, remote].iter().any(|s| s.len() > 512 * 1024) {
+        return None;
+    }
+    let mut changes = Vec::new();
+    let mut original = Vec::new();
+    for text in [local, remote] {
+        let diff = TextDiff::configure()
+            .timeout(std::time::Duration::from_millis(200))
+            .diff_words(base, text);
+        if original.is_empty() {
+            original.extend_from_slice(diff.old_slices());
+        }
+        for op in diff.ops().iter().filter(|op| op.tag() != DiffTag::Equal) {
+            let range = op.old_range();
+            changes.push((
+                range.start,
+                range.end,
+                diff.new_slices()[op.new_range()].concat(),
+            ));
+        }
+    }
+    changes.sort_unstable();
+    changes.dedup();
+    let mut result = String::new();
+    let mut cursor = 0;
+    let mut previous = None;
+    for (start, end, replacement) in changes {
+        if start < cursor || previous == Some(start) {
+            return None;
+        }
+        result.extend(original[cursor..start].iter().copied());
+        result.push_str(&replacement);
+        previous = Some(start);
+        cursor = end;
+    }
+    result.extend(original[cursor..].iter().copied());
+    Some(result)
+}

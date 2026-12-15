@@ -73,3 +73,32 @@ fn diagnostics_include_context_and_cause() {
     let error = merge(SEED, &[255]).unwrap_err().to_string();
     assert!(error.contains("decoding 1 bytes: "));
 }
+
+#[test]
+fn three_way_preserves_disjoint_edits_and_rejects_overlap() {
+    use cairn::merge_markdown;
+    let original = "🌲 lake at sunrise\r\n";
+    let left = "🌲 lake 🐟 at sunrise\r\n";
+    let right = "🌲 lake at dawn\r\n";
+    for (a, b) in [(left, right), (right, left)] {
+        assert_eq!(
+            merge_markdown(original, a, b).as_deref(),
+            Some("🌲 lake 🐟 at dawn\r\n")
+        );
+    }
+    assert_eq!(merge_markdown("abc", "axc", "ayc"), None);
+    assert_eq!(merge_markdown("abc", "a1bc", "a2bc"), None);
+}
+
+#[test]
+fn concurrent_edits_must_not_invent_words_or_times() {
+    use cairn::merge_markdown;
+    for (base, left, right) in [
+        ("Meet at 3pm", "Meet at 4pm", "Meet at 3am"),
+        ("cat", "cut", "car"),
+        ("Saturday", "Satuday", "Saturdays"),
+    ] {
+        assert_eq!(merge_markdown(base, left, right), None);
+        assert_eq!(merge_markdown(base, right, left), None);
+    }
+}

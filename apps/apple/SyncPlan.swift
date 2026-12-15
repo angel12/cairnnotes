@@ -1,0 +1,175 @@
+import Foundation
+
+struct SyncPlan: Codable, Sendable {
+  let parent: UUID?
+  let target: UUID
+  let local: [String: Data]
+  let result: [SyncRevision]
+  let changes: [String]
+  let warnings: [String]
+  var uploads: Bool { target != parent }
+  var output: [String: Data] {
+    Dictionary(uniqueKeysWithValues: result.map { ($0.path, $0.bytes) })
+  }
+
+  private static func recoveredName(_ path: String, used: inout Set<String>, local: [String: Data])
+    -> String
+  {
+    let stem = (path as NSString).deletingPathExtension
+    let ext = (path as NSString).pathExtension
+    var n = 1
+    while true {
+      let name = stem + " recovered " + String(n) + (ext.isEmpty ? "" : "." + ext)
+      if local[name] == nil && used.insert(linkKey(path: name)).inserted { return name }
+      n += 1
+    }
+  }
+
+  /// A pull-only plan that never started installing has no committed local
+  /// effects. Reconcile it against the latest head instead of pinning a retry.
+  func needsReplay(_ current: [String: Data]) -> Bool {
+    if uploads { return true }
+    let expected = output
+    return Set(local.keys).union(expected.keys).contains {
+      local[$0] != expected[$0] && current[$0] == expected[$0]
+    }
+  }
+
+  func recovery(_ current: [String: Data]) -> SyncPlan {
+    let expected = output
+    var files = result
+    var notes = warnings
+    var used = Set(expected.keys.map { linkKey(path: $0) })
+    for path in current.keys.sorted() {
+      guard let bytes = current[path], bytes != local[path], bytes != expected[path] else {
+        continue
+      }
+      let name: String
+      if local[path] == nil && used.insert(linkKey(path: path)).inserted {
+        // A new, unrelated file should never be moved to Trash.
+        name = path
+      } else {
+        name = Self.recoveredName(path, used: &used, local: current)
+        notes.append("External edit · preserve as " + name)
+      }
+      files.append(SyncRevision(fileID: UUID(), path: name, bytes: bytes))
+    }
+    let planned = Dictionary(uniqueKeysWithValues: files.map { ($0.path, $0.bytes) })
+    let paths = Set(current.keys).union(planned.keys).filter { current[$0] != planned[$0] }.sorted()
+    return SyncPlan(
+      parent: target, target: target, local: current, result: files,
+      changes: ["Finish interrupted sync, then preview again"]
+        + paths.map {
+          (planned[$0] == nil ? "Move to local Trash · " : "Write locally · ") + $0
+        }, warnings: notes)
+  }
+
+  /// Merge by stable identity first. Match external moves by unique unchanged
+  /// content only. An ambiguous edit never replaces either writer's bytes.
+  static func make(
+    base: [SyncRevision], remote: [SyncRevision], local: [String: Data],
+    parent: UUID?, deleteMissing: Bool
+  ) throws -> SyncPlan {
+    var remaining = local
+    var result: [SyncRevision] = []
+    var warnings: [String] = []
+    var used = Set<String>()
+    let previous = Dictionary(uniqueKeysWithValues: base.map { ($0.fileID, $0) })
+    let latest = Dictionary(uniqueKeysWithValues: remote.map { ($0.fileID, $0) })
+    let originalNames = Set(base.map(\.path))
+    let missing = Dictionary(grouping: base.filter { local[$0.path] == nil }, by: \.bytes)
+    let candidates = Dictionary(grouping: local.keys.filter { !originalNames.contains($0) }) {
+      local[$0]!
+    }
+    var recovered: [(String, Data)] = []
+    func add(_ file: SyncRevision) {
+      if used.insert(linkKey(path: file.path)).inserted {
+        result.append(file)
+      } else {
+        recovered.append((file.path, file.bytes))
+      }
+    }
+    func recover(_ path: String, _ data: Data) { recovered.append((path, data)) }
+
+    for old in base {
+      let other = latest[old.fileID]
+      var path = old.path
+      if remaining[path] == nil, missing[old.bytes]?.count == 1,
+        let matches = candidates[old.bytes], matches.count == 1
+      {
+        path = matches[0]
+      }
+      guard let bytes = remaining.removeValue(forKey: path) else {
+        if let other {
+          if other.path != old.path, remaining[other.path] == other.bytes {
+            remaining.removeValue(forKey: other.path)
+            add(other)
+          } else if !deleteMissing {
+            add(other)
+            warnings.append("Missing locally · restore " + other.path)
+          } else if other != old {
+            recover(other.path, other.bytes)
+          }
+        }
+        continue
+      }
+      guard let other else {
+        if path != old.path || bytes != old.bytes { recover(path, bytes) }
+        continue
+      }
+      let name = path == old.path ? other.path : path
+      if path != old.path && other.path != old.path && other.path != path {
+        add(other)
+        recover(path, bytes)
+        continue
+      }
+      let merged: Data
+      if bytes == other.bytes || other.bytes == old.bytes {
+        merged = bytes
+      } else if bytes == old.bytes {
+        merged = other.bytes
+      } else if name.lowercased().hasSuffix(".md"),
+        let a = String(data: old.bytes, encoding: .utf8),
+        let b = String(data: bytes, encoding: .utf8),
+        let c = String(data: other.bytes, encoding: .utf8),
+        let text = mergeMarkdown(base: a, local: b, remote: c)
+      {
+        merged = Data(text.utf8)
+      } else {
+        merged = other.bytes
+        recover(path, bytes)
+      }
+      add(SyncRevision(fileID: old.fileID, path: name, bytes: merged))
+    }
+    for file in remote where previous[file.fileID] == nil {
+      if let data = remaining.removeValue(forKey: file.path), data != file.bytes {
+        recover(file.path, data)
+      }
+      add(file)
+    }
+    for path in remaining.keys.sorted() {
+      add(SyncRevision(fileID: UUID(), path: path, bytes: remaining[path]!))
+    }
+    for (path, data) in recovered {
+      let name = recoveredName(path, used: &used, local: local)
+      result.append(SyncRevision(fileID: UUID(), path: name, bytes: data))
+      warnings.append("Conflict · keep both · " + name)
+    }
+    let output = Dictionary(uniqueKeysWithValues: result.map { ($0.path, $0.bytes) })
+    let server = Dictionary(uniqueKeysWithValues: remote.map { ($0.path, $0.bytes) })
+    let paths = Set(local.keys).union(server.keys).union(output.keys)
+    var changes: [String] = []
+    for path in paths.sorted() {
+      if server[path] != output[path] {
+        changes.append((output[path] == nil ? "Delete on server · " : "Upload · ") + path)
+      }
+      if local[path] != output[path] {
+        changes.append((output[path] == nil ? "Move to local Trash · " : "Write locally · ") + path)
+      }
+    }
+    let publish = server != output || parent == nil
+    return SyncPlan(
+      parent: parent, target: publish ? UUID() : parent!, local: local, result: result,
+      changes: changes, warnings: warnings)
+  }
+}
