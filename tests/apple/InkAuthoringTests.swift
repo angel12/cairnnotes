@@ -38,6 +38,22 @@ final class InkAuthoringTests: XCTestCase {
     XCTAssertEqual(try InkDocument.read(disk.file(path).read()).pages.first, page)
   }
 
+  @MainActor func testNewDrawingEditRequestExpiresOnNavigation() async throws {
+    let disk = try vault()
+    let library = Library()
+    try disk.create("Other.md", data: Data())
+    for preferred in ["missing.cairnink", path] {
+      library.open(disk.root, select: preferred, editNewDrawing: true)
+      for _ in 0..<100 where library.loading { try await Task.sleep(for: .milliseconds(25)) }
+      XCTAssertFalse(library.loading)
+      XCTAssertNil(library.error)
+      XCTAssertEqual(library.newDrawing, preferred == path ? path : nil)
+    }
+    XCTAssertTrue(library.select("Other.md"))
+    XCTAssertTrue(library.select(path))
+    XCTAssertNil(library.newDrawing)
+  }
+
   @MainActor func testPaperAndCanvasRoundTrip() async throws {
     let disk = try vault()
     let session = try editor(disk)
@@ -418,6 +434,51 @@ final class InkAuthoringTests: XCTestCase {
       let shift = canvas.zoomScale * InkDocument.Page.limit
       XCTAssertEqual(canvas.contentOffset.x + canvas.bounds.width / 2 - shift, x, accuracy: 1)
       XCTAssertEqual(canvas.contentOffset.y + canvas.bounds.height / 2 - shift, y, accuracy: 1)
+    }
+
+    @MainActor func testInfiniteCanvasScrollAndReturnToDefaultPage() throws {
+      let session = try editor(vault())
+      session.setInfiniteCanvas(true)
+      let surface = InkCanvas.Surface(frame: CGRect(x: 0, y: 0, width: 400, height: 500))
+      surface.update(
+        InkCanvas(
+          session: session, mode: .pen, color: .black, finger: false,
+          revision: session.canvasRevision, tap: { _, _ in }, pin: { _, _ in }))
+      surface.layoutIfNeeded()
+      let canvas = surface.canvas
+      let workspace = session.current.page.editorBounds
+      func visible() -> CGRect {
+        let z = canvas.zoomScale
+        return CGRect(
+          x: canvas.contentOffset.x / z + workspace.minX,
+          y: canvas.contentOffset.y / z + workspace.minY,
+          width: canvas.bounds.width / z, height: canvas.bounds.height / z)
+      }
+      XCTAssertTrue(visible().contains(CGPoint(x: 100, y: 100)))
+      canvas.zoomScale = 2
+      canvas.contentOffset = .zero
+      XCTAssertTrue(visible().contains(CGPoint(x: workspace.minX + 10, y: workspace.minY + 10)))
+      canvas.contentOffset = CGPoint(
+        x: canvas.contentSize.width - canvas.bounds.width,
+        y: canvas.contentSize.height - canvas.bounds.height)
+      XCTAssertTrue(visible().contains(CGPoint(x: workspace.maxX - 10, y: workspace.maxY - 10)))
+
+      // Move the same PencilKit stroke from negative coordinates back onto the original sheet.
+      var stroke = InkExperiment.drawing().strokes[0]
+      for offset in [-500.0, 100.0] {
+        stroke.transform = CGAffineTransform(
+          translationX: offset - workspace.minX, y: offset - workspace.minY)
+        canvas.drawing = PKDrawing(strokes: [stroke])
+        surface.canvasViewDrawingDidChange(canvas)
+        let recorded = try XCTUnwrap(session.current.page.strokes.first)
+        XCTAssertEqual(recorded.transform[4], offset, accuracy: 0.01)
+        XCTAssertEqual(recorded.transform[5], offset, accuracy: 0.01)
+      }
+      XCTAssertLessThan(session.current.page.bounds.minX, 0)
+      session.setInfiniteCanvas(false)
+      XCTAssertFalse(session.current.page.isInfinite)
+      XCTAssertEqual(
+        session.current.page.bounds, CGRect(origin: .zero, size: InkDocument.Page.standard))
     }
 
     @MainActor func testPencilKitRoundTripAcrossOrigin() throws {

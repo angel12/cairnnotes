@@ -63,6 +63,7 @@ enum VaultAction: String, Identifiable {
   @Published private(set) var selection: String? {
     didSet {
       if oldValue != selection {
+        newDrawing = nil
         inkJump = nil
         incomingNote = nil
         renamedNote = nil
@@ -258,7 +259,7 @@ enum VaultAction: String, Identifiable {
 
   func open(
     _ url: URL, select preferred: String? = nil, report: Bool = false, liveSync: Bool = false,
-    onFailure: ((Error) -> Void)? = nil, onOpened: (() async -> Void)? = nil
+    editNewDrawing: Bool = false, onFailure: ((Error) -> Void)? = nil, onOpened: (() async -> Void)? = nil
   ) {
     guard !locked, autosave() else { return }
     loading = true
@@ -333,6 +334,7 @@ enum VaultAction: String, Identifiable {
         let choices = [preferred, result.restored.first, "Welcome.md", index.documents.first]
           .compactMap { $0 }
         selection = choices.first(where: index.documents.contains)
+        newDrawing = editNewDrawing && selection == preferred ? preferred : nil
         revision = UUID()
         await onOpened?()
         if report { action = .report }
@@ -426,14 +428,13 @@ enum VaultAction: String, Identifiable {
         }.value
         busy = false
         action = nil
-        if editNewDrawing { newDrawing = next }
         if let plan {
           tabs = tabs.map { $0 == plan.from ? plan.to : $0 }
           if reference == plan.from { reference = plan.to }
           WorkspaceSettings.moved(plan, root: root)
         }
         syncGeneration = UUID()
-        open(root, select: next)
+        open(root, select: next, editNewDrawing: editNewDrawing)
       } catch {
         busy = false
         self.error = error.localizedDescription
