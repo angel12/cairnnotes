@@ -719,6 +719,13 @@ struct NoteView: View {
 
   func save() {
     guard dirty, library.root == root, library.selection == path, !library.locked else { return }
+    if library.installingRename == path {
+      library.autosave()
+      return
+    }
+    if library.renamedNote?.from == path {
+      guard library.autosave(), dirty else { return }
+    }
     do {
       try replace(Data(bodyText.utf8))
       status = "Saved locally"
@@ -739,12 +746,13 @@ struct NoteView: View {
 
   func replace(_ data: Data) throws {
     guard let original else { throw NoteError.unavailable }
-    try file.replace(data, expecting: original)
+    let destination = library.renamedNote.flatMap { $0.from == path ? $0.to : nil } ?? path
+    try disk.file(destination).replace(data, expecting: original)
     self.original = data
     dirty = false
     let saved = String(decoding: data, as: UTF8.self)
-    library.saved(path: path, body: saved)
-    links = library.index.links[path] ?? []
+    library.saved(path: destination, body: saved)
+    links = library.index.links[destination] ?? []
     try drafts.clear(disk: disk, path: path)
   }
 

@@ -359,7 +359,33 @@ final class SyncTests: XCTestCase {
     XCTAssertEqual(retry.plan.output["Added.md"], Data("second".utf8))
     XCTAssertEqual(retry.plan.output["Peer.md"], Data("incoming".utf8))
     try await restarted.apply(retry.plan) { true }
-    try FileManager.default.removeItem(at: vault.appending(path: "New.md"))
+    try await remote.apply(remote.preview().plan)
+    try FileManager.default.moveItem(
+      at: remoteVault.appending(path: "New.md"), to: remoteVault.appending(path: "Renamed.md"))
+    try await remote.apply(remote.preview().plan)
+    let renamedEdit = String(decoding: merged, as: UTF8.self) + "\nkept typing"
+    var typedAfterRename = false
+    let renameObserver = library.$liveRevision.dropFirst().sink { _ in
+      guard !typedAfterRename, library.selection == "New.md" else { return }
+      typedAfterRename = true
+      library.stageDraft(DraftPipeline(), disk: VaultDisk(root: vault), path: "New.md",
+        original: merged, text: renamedEdit) { _, _, _ in }
+    }
+    let renamePoll = Task { await library.watchShares(vault, interval: .milliseconds(100)) }
+    defer { renamePoll.cancel(); renameObserver.cancel() }
+    for _ in 0..<200 {
+      if typedAfterRename && library.selection == "Renamed.md"
+        && library.automaticSyncResults[""]?.hasPrefix("Synced") == true { break }
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    renamePoll.cancel()
+    await renamePoll.value
+    XCTAssertTrue(typedAfterRename)
+    XCTAssertEqual(library.selection, "Renamed.md")
+    XCTAssertFalse(FileManager.default.fileExists(atPath: vault.appending(path: "New.md").path))
+    let renamed = try await remote.preview()
+    XCTAssertEqual(renamed.plan.output["Renamed.md"], Data(renamedEdit.utf8))
+    try FileManager.default.removeItem(at: vault.appending(path: "Renamed.md"))
     await library.watchShares(vault, once: true)
     XCTAssertTrue(library.syncMessage?.hasPrefix("Review changes") == true)
     XCTAssertEqual(library.automaticSyncResults[""], library.syncMessage)

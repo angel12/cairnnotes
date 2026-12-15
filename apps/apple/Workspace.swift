@@ -63,7 +63,11 @@ enum VaultAction: String, Identifiable {
   @Published var reference: String?
   @Published private(set) var selection: String? {
     didSet {
-      if oldValue != selection { inkJump = nil; incomingNote = nil }
+      if oldValue != selection {
+        inkJump = nil
+        incomingNote = nil
+        renamedNote = nil
+      }
       trackTab(selection)
     }
   }
@@ -82,6 +86,8 @@ enum VaultAction: String, Identifiable {
   }
   // Only rebase an editor buffer across the exact replacement made by sync.
   var incomingNote: (path: String, before: Data, after: Data)?
+  var installingRename: String?
+  var renamedNote: (from: String, to: String)?
   private var rebaseRetry: Task<Void, Never>?
   private var activeDraft: PendingEdit?
   private(set) var resumeLiveSyncAt = ContinuousClock.now
@@ -113,8 +119,14 @@ enum VaultAction: String, Identifiable {
     guard let edit = activeDraft else { return true }
     var data = Data(edit.text.utf8)
     var text = edit.text
+    let destination = renamedNote.flatMap { $0.from == edit.path ? $0.to : nil } ?? edit.path
     do {
-      let file = try edit.disk.file(edit.path)
+      if installingRename == edit.path {
+        // Keep the editor live while the old and new paths are exchanged.
+        try edit.pipeline.flush()
+        return false
+      }
+      let file = try edit.disk.file(destination)
       do {
         if data == edit.original {
           // Undo can restore the old buffer while the file has changed elsewhere.
@@ -176,12 +188,13 @@ enum VaultAction: String, Identifiable {
     if incomingNote?.path == edit.path && incomingNote?.before != data {
       incomingNote = nil
     }
-    saved(path: edit.path, body: text)
+    if destination != edit.path { index.drafts.removeAll { $0.path == edit.path } }
+    saved(path: destination, body: text)
     var status = "Saved locally"
     do { try edit.pipeline.clear(disk: edit.disk, path: edit.path) } catch {
       status = "Saved · could not clear recovery draft · " + error.localizedDescription
     }
-    edit.completion(data, index.links[edit.path] ?? [], status)
+    edit.completion(data, index.links[destination] ?? [], status)
     return true
   }
 
@@ -288,6 +301,7 @@ enum VaultAction: String, Identifiable {
         scope = scoped ? url : nil
         if root != url {
           incomingNote = nil
+          renamedNote = nil
           automaticSyncResults.removeAll()
           syncMessage = nil
           syncNeedsAttention = false

@@ -220,13 +220,25 @@ extension Library {
             }
             let previousIncoming = incomingNote
             var stagedIncoming: Data?
+            var rename: (from: String, to: String)?
+            defer {
+              if let rename, installingRename == rename.from {
+                installingRename = nil
+                if root == vault && selection == rename.from && dirty { autosave() }
+              }
+            }
             let result = try await client.apply(preview.plan, openPath: openPath) {
               guard allowed(), self.canSync(vault), self.selection == selectionAtPreview, self.revision == current,
                 self.syncGeneration == generation, SavedPair.generation == snapshot
               else { return false }
               if let path = selectionAtPreview, let name = openPath {
+                let destination = preview.moves[name] ?? name
+                if destination != name {
+                  rename = (path, prefix + destination)
+                  self.installingRename = path
+                }
                 if let before = preview.plan.local[name],
-                  let after = preview.plan.result.first(where: { $0.path == name })?.bytes,
+                  let after = preview.plan.result.first(where: { $0.path == destination })?.bytes,
                   before != after {
                   let prior = self.incomingNote
                   let original = prior?.path == path && prior?.after == before ? prior?.before : nil
@@ -241,6 +253,9 @@ extension Library {
               incomingNote = previousIncoming
             }
             if result == .installed {
+              if let rename, root == vault, selection == rename.from {
+                renamedNote = rename
+              }
               let prefix = entry.folder.isEmpty ? "" : entry.folder + "/"
               let moves = Dictionary(uniqueKeysWithValues: preview.moves.map {
                 (prefix + $0.key, prefix + $0.value)
