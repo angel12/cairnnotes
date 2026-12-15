@@ -2,6 +2,8 @@
 name = "cairn"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
+publish = false
 
 [lib]
 crate-type = ["lib", "staticlib", "cdylib"]
@@ -34,9 +36,28 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }
 serde_yaml_ng = "0.10.0"
 
+[lints]
+workspace = true
+
 [workspace]
 members = ["server", "agent"]
 resolver = "3"
+
+[workspace.package]
+# The oldest compiler the workspace and lockfile build with (1.94 fails on
+# yrs). rust-toolchain.toml selects the compiler CI and local builds use.
+rust-version = "1.95"
+
+# A starting set the code already passes; CI turns warnings into errors.
+[workspace.lints.rust]
+unsafe_code = "warn"
+unused_lifetimes = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+mem_forget = "warn"
 
 [dev-dependencies]
 proptest = "1"
