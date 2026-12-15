@@ -113,8 +113,8 @@ struct LayoutsView: View {
               Button(layout.name) {
                 guard !library.locked else { return }
                 let next = layout.available(in: library.index.paths)
+                guard library.select(next.selection) else { return }
                 library.tabs = next.tabs
-                library.selection = next.selection
                 library.reference = next.reference
                 library.search = next.query
                 library.action = nil

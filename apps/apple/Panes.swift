@@ -9,10 +9,13 @@ extension Library {
 
   func closeTab(_ path: String) {
     guard !locked, let i = tabs.firstIndex(of: path) else { return }
-    tabs.remove(at: i)
     if selection == path {
-      if tabs.isEmpty { selection = nil } else { navigate(tabs[min(i, tabs.count - 1)]) }
+      let next = tabs.indices.contains(i + 1) ? tabs[i + 1] : tabs.prefix(i).last
+      guard select(next) else { return }
+      search = ""
+      anchor = nil
     }
+    tabs.remove(at: i)
   }
 
   func cycleTab(_ delta: Int) {
@@ -22,8 +25,8 @@ extension Library {
 
   func swapPanes() {
     guard !locked, let path = reference, let selection else { return }
-    reference = selection
     navigate(path)
+    if self.selection == path { reference = selection }
   }
 }
 
@@ -136,7 +139,7 @@ struct NotePanes: View {
             root: root, url: root.appending(path: path), path: path, library: library,
             sample: root == library.demo && path == "Welcome.md", dirty: $library.dirty
           )
-          .id(library.revision.uuidString + path)
+          .id(library.editorRevision.uuidString + path)
           .frame(maxWidth: .infinity, maxHeight: .infinity)
           if let reference = library.reference {
             Divider()
