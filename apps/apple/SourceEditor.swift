@@ -6,6 +6,17 @@ import SwiftUI
   var mode = EditorMode.formatted
   private var pendingStyle: Task<Void, Never>?
 
+  private var loadedRevision = -1
+
+  // Native typing owns the buffer between explicit loads. A delayed SwiftUI
+  // redraw can still carry the pre-keystroke text and reset the insertion point.
+  func consumeLoadRevision(_ revision: Int?) -> Bool {
+    guard let revision else { return true }  // Read-only reference pane.
+    guard revision > loadedRevision else { return false }
+    loadedRevision = revision
+    return true
+  }
+
   func refresh() {
     pendingStyle?.cancel()
     pendingStyle = nil
@@ -36,6 +47,7 @@ import SwiftUI
 #if os(macOS)
   struct SourceEditor: NSViewRepresentable {
     @Binding var text: String
+    let loadRevision: Int?
     var editable: Bool
     let session: EditorSession
     let mode: EditorMode
@@ -91,7 +103,9 @@ import SwiftUI
       session.mode = mode
       defer { session.refresh() }
       if view.isEditable != editable { view.isEditable = editable }
-      guard !view.hasMarkedText(), !view.string.utf8.elementsEqual(text.utf8) else { return }
+      guard !view.hasMarkedText() else { return }
+      guard session.consumeLoadRevision(loadRevision),
+        !view.string.utf8.elementsEqual(text.utf8) else { return }
       let caret = view.selectedRange().location
       view.string = text
       view.setSelectedRange(NSRange(location: min(caret, view.string.utf16.count), length: 0))
@@ -101,6 +115,7 @@ import SwiftUI
 #else
   struct SourceEditor: UIViewRepresentable {
     @Binding var text: String
+    let loadRevision: Int?
     var editable: Bool
     let session: EditorSession
     let mode: EditorMode
@@ -147,7 +162,9 @@ import SwiftUI
       session.mode = mode
       defer { session.refresh() }
       if view.isEditable != editable { view.isEditable = editable }
-      guard view.markedTextRange == nil, !view.text.utf8.elementsEqual(text.utf8) else { return }
+      guard view.markedTextRange == nil else { return }
+      guard session.consumeLoadRevision(loadRevision),
+        !view.text.utf8.elementsEqual(text.utf8) else { return }
       Self.replaceExternalText(view, with: text)
     }
 

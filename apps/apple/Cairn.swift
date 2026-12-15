@@ -36,6 +36,7 @@ struct NoteView: View {
   @State private var wordGeneration = 0
   @State private var original: Data?
   @State private var bodyText = ""
+  @State private var loadRevision = 0
   @State private var status = "Opening…"
   private var busy: Bool { library.busy }
   @State private var confirmTrash = false
@@ -64,7 +65,7 @@ struct NoteView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       SourceEditor(
-        text: Binding(get: { bodyText }, set: update),
+        text: Binding(get: { bodyText }, set: update), loadRevision: loadRevision,
         editable: !busy && !syncPending && !library.loading && original != nil,
         session: editor, mode: mode
       )
@@ -519,6 +520,7 @@ struct NoteView: View {
       } else {
         bodyText = text
       }
+      loadRevision += 1
       dirty = Data(bodyText.utf8) != data
       links = noteLinks(source: bodyText)
       status =
@@ -582,6 +584,7 @@ struct NoteView: View {
       syncFailed = false
       self.original = data
       bodyText = String(decoding: data, as: UTF8.self)
+      loadRevision += 1
       library.saved(path: path, body: bodyText)
       links = library.index.links[path] ?? []
       try drafts.clear(disk: disk, path: path)
