@@ -1,4 +1,8 @@
 name: Cairn
+options:
+  preGenCommand: |
+    mkdir -p Generated
+    printf '#include? "%s/.config/cairn/mac-signing.xcconfig"\n' "$HOME" > Generated/CairnMac.xcconfig
 settings:
   base:
     PRODUCT_BUNDLE_IDENTIFIER: com.cairnnotes.phasezero
@@ -27,6 +31,9 @@ targetTemplates:
         buildPhase: resources
 targets:
   CairnMac:
+    configFiles:
+      Debug: Generated/CairnMac.xcconfig
+      Release: Generated/CairnMac.xcconfig
     templates: [App]
     sources:
       - assets/icons/macOS/Assets.xcassets

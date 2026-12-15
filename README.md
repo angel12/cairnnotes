@@ -36,6 +36,18 @@ open build/mac/Build/Products/Debug/Cairn.app
 
 Preparation generates the Swift bindings, Rust libraries and Xcode project. Repeat it after changing Rust or adding source files. Open the generated Cairn.xcodeproj and run CairnMobile on an arm64 simulator for iPhone or iPad.
 
+### Keep Mac Keychain access across local builds
+
+For a Mac that uses private sync, sign successive installs with the same Apple Development identity. Run `security find-identity -v -p codesigning` to locate the certificate's 40-character SHA-1 fingerprint. Save these settings in `~/.config/cairn/mac-signing.xcconfig`, replacing both placeholders with your own values.
+
+```xcconfig
+CODE_SIGN_STYLE = Manual
+DEVELOPMENT_TEAM = YOUR_TEAM_ID
+CODE_SIGN_IDENTITY = YOUR_CERTIFICATE_SHA1
+```
+
+Run `xcodegen generate` once in each existing checkout after this update. Both Debug and Release builds of CairnMac read the same local file. Without it, Xcode uses its default signing settings and an ad hoc build can prompt for Keychain access after each update. Update the fingerprint when you renew the certificate.
+
 ## Local workflows
 
 - **Vault options** in the sidebar opens a folder, switches back to the sample, refreshes the index, creates folders and opens Trash. Review the vault report for unavailable files, duplicate names and formats preserved without editing.
