@@ -168,12 +168,16 @@ enum VaultAction: String, Identifiable {
       do {
         let result = try await Task.detached(priority: .userInitiated) {
           if isDemo && !FileManager.default.fileExists(atPath: url.path) {
+            guard let resources = Bundle.main.resourceURL else {
+              throw VaultIssue("The sample vault is missing from this copy of Cairn.")
+            }
             try FileManager.default.createDirectory(
               at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try FileManager.default.copyItem(
-              at: Bundle.main.resourceURL!.appending(path: "Vault"), to: url)
+            try FileManager.default.copyItem(at: resources.appending(path: "Vault"), to: url)
           }
           let disk = VaultDisk(root: url)
+          disk.sweepTemporaries()
+          disk.protectExistingState()
           var syncWarning: String?
           if isDemo {
             do {

@@ -78,9 +78,9 @@ struct SyncPlan: Codable, Sendable {
     let latest = Dictionary(uniqueKeysWithValues: remote.map { ($0.fileID, $0) })
     let originalNames = Set(base.map(\.path))
     let missing = Dictionary(grouping: base.filter { local[$0.path] == nil }, by: \.bytes)
-    let candidates = Dictionary(grouping: local.keys.filter { !originalNames.contains($0) }) {
-      local[$0]!
-    }
+    let candidates = Dictionary(
+      grouping: local.filter { !originalNames.contains($0.key) }, by: \.value
+    ).mapValues { $0.map(\.key) }
     var recovered: [(String, Data)] = []
     func add(_ file: SyncRevision) {
       if used.insert(linkKey(path: file.path)).inserted {
@@ -147,8 +147,8 @@ struct SyncPlan: Codable, Sendable {
       }
       add(file)
     }
-    for path in remaining.keys.sorted() {
-      add(SyncRevision(fileID: UUID(), path: path, bytes: remaining[path]!))
+    for (path, bytes) in remaining.sorted(by: { $0.key < $1.key }) {
+      add(SyncRevision(fileID: UUID(), path: path, bytes: bytes))
     }
     for (path, data) in recovered {
       let name = recoveredName(path, used: &used, local: local)
@@ -167,9 +167,15 @@ struct SyncPlan: Codable, Sendable {
         changes.append((output[path] == nil ? "Move to local Trash · " : "Write locally · ") + path)
       }
     }
-    let publish = server != output || parent == nil
+    // Publish a new snapshot unless the server already matches its parent.
+    let target: UUID
+    if let parent, server == output {
+      target = parent
+    } else {
+      target = UUID()
+    }
     return SyncPlan(
-      parent: parent, target: publish ? UUID() : parent!, local: local, result: result,
+      parent: parent, target: target, local: local, result: result,
       changes: changes, warnings: warnings)
   }
 }

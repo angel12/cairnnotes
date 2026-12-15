@@ -584,8 +584,10 @@ struct NoteView: View {
           throw NoteError.unavailable
         }
         let local = try store.prepare(original: original, seed: seed)
-        let result = try await SampleSync.exchange(
-          local, server: URL(string: "http://127.0.0.1:47391")!)
+        guard let relay = URL(string: "http://127.0.0.1:47391") else {
+          throw URLError(.badURL)
+        }
+        let result = try await SampleSync.exchange(local, server: relay)
         try store.stage(result, expecting: original)
         guard let merged = try store.resume() else { throw NoteError.changed }
         return merged

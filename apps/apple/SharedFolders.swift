@@ -64,14 +64,13 @@ struct MembersView: View {
               label = ""
             }
           }.disabled(
-            !code.isEmpty || label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-              || label.utf8.count > 100)
+            !code.isEmpty || !ShareMember.acceptsInvitationLabel(label))
         }
         Section("Members and invitations") {
           if report.members.isEmpty { Text("Only this owner has access.") }
           ForEach(report.members) { member in
             VStack(alignment: .leading, spacing: 6) {
-              Text(member.label).font(.headline)
+              Text(verbatim: member.displayLabel).font(.headline)
               Text(member.role.capitalized + " · " + String(member.id.prefix(8))).foregroundStyle(
                 .secondary)
               if member.pending {
@@ -100,15 +99,19 @@ struct MembersView: View {
         isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
         titleVisibility: .visible, presenting: removing
       ) { member in
-        Button("Revoke " + member.label, role: .destructive) {
+        Button(role: .destructive) {
           guard let report else { return }
           perform {
             try await pair.revoke(report, id: member.id)
             code = ""
           }
+        } label: {
+          Text(verbatim: "Revoke " + member.displayLabel)
         }
-      } message: { _ in
-        Text("Other members keep access. Existing copies cannot be taken back.")
+      } message: { member in
+        Text(
+          verbatim: "Device " + member.id.prefix(8)
+            + ". Other members keep access. Existing copies cannot be taken back.")
       }
   }
 }

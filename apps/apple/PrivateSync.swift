@@ -50,9 +50,12 @@ actor PrivateSync {
   private var cursor: Cursor
 
   init(root: URL, port: UInt16, share: String, token: String, key: SymmetricKey) throws {
-    try self.init(
-      root: root, server: URL(string: "http://127.0.0.1:\(port)")!, share: share, token: token,
-      key: key)
+    var loopback = URLComponents()
+    loopback.scheme = "http"
+    loopback.host = "127.0.0.1"
+    loopback.port = Int(port)
+    guard let server = loopback.url else { throw SyncFault.invalidConfiguration }
+    try self.init(root: root, server: server, share: share, token: token, key: key)
   }
 
   init(
@@ -115,7 +118,7 @@ actor PrivateSync {
 
   private func persist(_ next: [Envelope]) throws {
     try JSONEncoder().encode(next).write(
-      to: directory.appending(path: "outbox.json"), options: .atomic)
+      to: directory.appending(path: "outbox.json"), options: stateWrite)
     queue = next
   }
 
@@ -246,11 +249,11 @@ actor PrivateSync {
       guard try JSONDecoder().decode(Envelope.self, from: Data(contentsOf: file)) == envelope
       else { throw SyncFault.historyChanged }
     } else {
-      try JSONEncoder().encode(envelope).write(to: file, options: .atomic)
+      try JSONEncoder().encode(envelope).write(to: file, options: stateWrite)
     }
     let next = Cursor(id: id, sequence: sequence)
     try JSONEncoder().encode(next).write(
-      to: directory.appending(path: "cursor.json"), options: .atomic)
+      to: directory.appending(path: "cursor.json"), options: stateWrite)
     cursor = next
     return revision
   }
@@ -261,3 +264,11 @@ actor PrivateSync {
     return try open(JSONDecoder().decode(Envelope.self, from: Data(contentsOf: file)))
   }
 }
+
+/// Matches `VaultDisk.privateWrite`, repeated because this file is also built
+/// on its own: protected while locked on iOS, FileVault on macOS.
+#if os(iOS)
+  private let stateWrite: Data.WritingOptions = [.atomic, .completeFileProtectionUnlessOpen]
+#else
+  private let stateWrite: Data.WritingOptions = [.atomic]
+#endif

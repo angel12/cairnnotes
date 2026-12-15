@@ -7,6 +7,46 @@ struct ShareMember: Codable, Identifiable, Sendable {
   let role: String
   let pending: Bool
   let expires: Int
+
+  /// The label as untrusted plain text. Other members choose labels, and
+  /// servers before #49 accepted bidirectional overrides, which could make one
+  /// label read like another (for example in the revoke dialog).
+  /// Always render this with `Text(verbatim:)`, never as Markdown.
+  var displayLabel: String {
+    let shown = String(label.unicodeScalars.filter { !Self.isBidiControl($0) }.map(Character.init))
+    return Self.hasVisibleContent(shown) ? shown : "Unnamed device"
+  }
+
+  /// False for labels made only of whitespace and invisible format
+  /// characters (such as U+200D, U+2060, U+FEFF), which would render blank.
+  /// Joined emoji still count because they contain visible scalars.
+  static func hasVisibleContent(_ label: String) -> Bool {
+    label.unicodeScalars.contains {
+      !$0.properties.isWhitespace && $0.properties.generalCategory != .format
+        && $0.properties.generalCategory != .control
+    }
+  }
+
+  /// Labels this client will send: visible, at most 100 bytes, and free of
+  /// controls, line separators and invisible format characters. U+200D stays
+  /// allowed so joined emoji work. Revoke dialogs also show the device ID.
+  static func acceptsInvitationLabel(_ label: String) -> Bool {
+    hasVisibleContent(label) && label.utf8.count <= 100
+      && !label.unicodeScalars.contains {
+        switch $0.properties.generalCategory {
+        case .control, .lineSeparator, .paragraphSeparator: true
+        case .format: $0.value != 0x200D
+        default: false
+        }
+      }
+  }
+
+  static func isBidiControl(_ scalar: Unicode.Scalar) -> Bool {
+    switch scalar.value {
+    case 0x061C, 0x200E, 0x200F, 0x202A...0x202E, 0x2066...0x2069: true
+    default: false
+    }
+  }
 }
 
 struct Membership: Decodable, Sendable {

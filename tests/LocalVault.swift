@@ -18,6 +18,45 @@ import Foundation
       try Data().write(to: root.deletingLastPathComponent().appending(path: "ready"))
       while true { Thread.sleep(forTimeInterval: 60) }
     }
+    // Interrupted installs: only old, exact .cairn-<UUID> files outside hidden folders go.
+    let fm = FileManager.default
+    let stale = root.appending(path: "North/.cairn-" + UUID().uuidString)
+    let fresh = root.appending(path: ".cairn-" + UUID().uuidString)
+    let named = root.appending(path: ".cairn-notes")
+    try fm.createDirectory(at: root.appending(path: ".hidden"), withIntermediateDirectories: true)
+    let hidden = root.appending(path: ".hidden/.cairn-" + UUID().uuidString)
+    for url in [stale, fresh, named, hidden] { try Data("partial".utf8).write(to: url) }
+    let old = Date(timeIntervalSinceNow: -3 * 24 * 60 * 60)
+    for url in [stale, named, hidden] {
+      try fm.setAttributes([.modificationDate: old], ofItemAtPath: url.path)
+    }
+    precondition(disk.sweepTemporaries() == 1)
+    precondition(!fm.fileExists(atPath: stale.path))
+    precondition([fresh, named, hidden].allSatisfy { fm.fileExists(atPath: $0.path) })
+    for url in [fresh, named, hidden] { try fm.removeItem(at: url) }
+    try fm.removeItem(at: root.appending(path: ".hidden"))
+    // A swapped-in directory is never removed recursively.
+    let swapped = root.appending(path: ".cairn-" + UUID().uuidString)
+    try fm.createDirectory(at: swapped, withIntermediateDirectories: false)
+    try Data("keep".utf8).write(to: swapped.appending(path: "inside"))
+    try fm.setAttributes([.modificationDate: old], ofItemAtPath: swapped.path)
+    precondition(disk.sweepTemporaries() == 0 && fm.fileExists(atPath: swapped.path))
+    try fm.removeItem(at: swapped)
+
+    // An unreadable move journal (as when the device is locked) is retried, not archived.
+    let journal = disk.state.appending(path: "move.json")
+    try fm.createDirectory(at: disk.state, withIntermediateDirectories: true)
+    try Data("{}".utf8).write(to: journal)
+    try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: journal.path)
+    var pending: [String] = []
+    disk.finishMove(warnings: &pending)
+    precondition(fm.fileExists(atPath: journal.path))
+    precondition(pending.count == 1 && pending[0].hasPrefix("Move pending"))
+    let archives = try fm.contentsOfDirectory(atPath: disk.state.path)
+    precondition(!archives.contains { $0.hasSuffix(".unresolved") })
+    try fm.removeItem(at: journal)
+    disk.protectExistingState()
+
     var warnings: [String] = []
     let drafts = disk.drafts(warnings: &warnings)
     precondition(warnings.isEmpty)

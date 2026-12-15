@@ -296,7 +296,7 @@ actor VaultSync {
     guard let sealed = try AES.GCM.seal(data, using: key).combined else {
       throw SyncFault.invalidConfiguration
     }
-    try sealed.write(to: journal, options: .atomic)
+    try sealed.write(to: journal, options: VaultDisk.privateWrite)
   }
 
   private func refresh() async throws {
@@ -402,7 +402,7 @@ actor VaultSync {
       try await archive.transport.stagePart(nil)
     }
     try folder.install(plan)
-    try JSONEncoder().encode(plan.target).write(to: baseline, options: .atomic)
+    try JSONEncoder().encode(plan.target).write(to: baseline, options: VaultDisk.privateWrite)
     try FileManager.default.removeItem(at: journal)
   }
 

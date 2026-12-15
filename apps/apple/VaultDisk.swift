@@ -88,14 +88,46 @@ struct VaultDisk: Sendable {
     try data.write(to: target, options: .withoutOverwriting)
   }
 
+  /// Prefix of the hidden temporary file `installNew` writes beside its target.
+  static let temporaryPrefix = ".cairn-"
+
   // Expose a fully written file without clobbering an external creation.
   func installNew(_ path: String, data: Data) throws {
     let target = try location(path, createParents: true)
     let temporary = target.deletingLastPathComponent().appending(
-      path: ".cairn-" + UUID().uuidString)
+      path: Self.temporaryPrefix + UUID().uuidString)
     try data.write(to: temporary, options: .withoutOverwriting)
     defer { try? fm.removeItem(at: temporary) }
     try fm.moveItem(at: temporary, to: target)
+  }
+
+  /// Remove `installNew` temporaries left by a crash mid-install. Vault scans
+  /// skip hidden files, so they would otherwise accumulate unseen. Only exact
+  /// `.cairn-<UUID>` regular files older than `age` are removed. An install
+  /// writes its temporary and renames it immediately, so only a writer suspended
+  /// for longer than `age` could lose one; its rename then fails visibly. Hidden folders
+  /// (including `.obsidian` and the trash) are not searched.
+  @discardableResult
+  func sweepTemporaries(olderThan age: TimeInterval = 24 * 60 * 60, now: Date = Date()) -> Int {
+    let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .contentModificationDateKey]
+    guard let walk = fm.enumerator(at: root, includingPropertiesForKeys: keys) else { return 0 }
+    var removed = 0
+    for case let url as URL in walk {
+      let name = url.lastPathComponent
+      guard let values = try? url.resourceValues(forKeys: Set(keys)) else { continue }
+      if values.isDirectory == true {
+        if name.hasPrefix(".") { walk.skipDescendants() }
+        continue
+      }
+      guard values.isRegularFile == true, name.hasPrefix(Self.temporaryPrefix),
+        UUID(uuidString: String(name.dropFirst(Self.temporaryPrefix.count))) != nil,
+        let modified = values.contentModificationDate, now.timeIntervalSince(modified) > age
+      else { continue }
+      // unlink(2), not removeItem: if the entry was swapped for a directory
+      // since it was listed, this fails instead of deleting recursively.
+      if unlink(url.path) == 0 { removed += 1 }
+    }
+    return removed
   }
 
   func folder(_ path: String) throws {
@@ -165,10 +197,50 @@ struct VaultDisk: Sendable {
     Draft(path: path, base: digest(original), body: text)
   }
 
-  func checkpoint(_ text: String, path: String, original: Data) throws {
+  /// Drafts and move journals hold plaintext note bodies. Keep them out of
+  /// device backups (the vault itself is the backed-up copy) and unreadable
+  /// while the device is locked unless already open.
+  private func prepareState() throws {
     try fm.createDirectory(at: state, withIntermediateDirectories: true)
+    var excluded = URLResourceValues()
+    excluded.isExcludedFromBackup = true
+    var directory = state
+    try directory.setResourceValues(excluded)
+  }
+
+  /// Apply the same protection to state written before it existed, such as
+  /// drafts and archived moves from an earlier version. Best effort; see
+  /// `privateWrite` for why macOS only gets the backup exclusion.
+  func protectExistingState() {
+    guard fm.fileExists(atPath: state.path) else { return }
+    try? prepareState()
+    guard let items = try? fm.contentsOfDirectory(at: state, includingPropertiesForKeys: nil)
+    else { return }
+    #if os(iOS)
+      for item in items {
+        try? fm.setAttributes(
+          [.protectionKey: FileProtectionType.completeUnlessOpen], ofItemAtPath: item.path)
+      }
+    #endif
+  }
+
+  /// iOS: unreadable while locked unless already open; the app is not running
+  /// then. macOS keeps apps (and share polling) running on a locked screen and
+  /// enforces this class there, so the Mac relies on FileVault instead.
+  #if os(iOS)
+    static let privateWrite: Data.WritingOptions = [.atomic, .completeFileProtectionUnlessOpen]
+  #else
+    static let privateWrite: Data.WritingOptions = [.atomic]
+  #endif
+
+  static func writePrivately(_ data: Data, to url: URL) throws {
+    try data.write(to: url, options: privateWrite)
+  }
+
+  func checkpoint(_ text: String, path: String, original: Data) throws {
+    try prepareState()
     let draft = Self.draft(text, path: path, original: original)
-    try JSONEncoder().encode(draft).write(to: draftURL(path), options: .atomic)
+    try Self.writePrivately(JSONEncoder().encode(draft), to: draftURL(path))
   }
 
   func clear(_ path: String) throws {
@@ -230,8 +302,8 @@ struct VaultDisk: Sendable {
     for change in plan.changes {
       guard try file(change.path).read() == change.before else { throw NoteError.changed }
     }
-    try fm.createDirectory(at: state, withIntermediateDirectories: true)
-    try JSONEncoder().encode(plan).write(to: journal, options: .atomic)
+    try prepareState()
+    try Self.writePrivately(JSONEncoder().encode(plan), to: journal)
     do {
       try fm.moveItem(at: location(plan.from), to: location(plan.to, createParents: true))
     } catch {
@@ -252,9 +324,17 @@ struct VaultDisk: Sendable {
       }
     }
     guard fm.fileExists(atPath: journal.path) else { return }
+    // A journal that exists but cannot be read (for example, protected data
+    // while the device is locked) is retried later, never archived.
+    let recorded: Data
+    do { recorded = try Data(contentsOf: journal) } catch {
+      warnings.append(
+        "Move pending · will retry when the journal is readable · " + error.localizedDescription)
+      return
+    }
     var failures: [String] = []
     do {
-      let plan = try JSONDecoder().decode(MovePlan.self, from: Data(contentsOf: journal))
+      let plan = try JSONDecoder().decode(MovePlan.self, from: recorded)
       let sourceExists = fm.fileExists(atPath: try location(plan.from).path)
       let destExists = fm.fileExists(atPath: try location(plan.to).path)
       guard sourceExists != destExists else {
@@ -283,8 +363,7 @@ struct VaultDisk: Sendable {
     do {
       try fm.moveItem(at: journal, to: archived)
       warnings.append(detail + " · " + archived.path)
-      try? detail.write(
-        to: archived.appendingPathExtension("txt"), atomically: true, encoding: .utf8)
+      try? Self.writePrivately(Data(detail.utf8), to: archived.appendingPathExtension("txt"))
     } catch { warnings.append(detail + " · journal retained at " + journal.path) }
   }
 }
