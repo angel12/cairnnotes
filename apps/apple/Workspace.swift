@@ -693,15 +693,9 @@ struct Workspace: View {
       #endif
       Button("Private sync…", systemImage: "arrow.triangle.2.circlepath") { library.action = .sync }
         .disabled(library.dirty)
-      // Menus can't render a ProgressView (it shows as a blank row that pops in and out
-      // while syncing), so fold the percentage into the status line instead.
-      if let message = library.syncMessage {
-        if let progress = library.syncProgress {
-          Text("\(message) — \(progress, format: .percent.precision(.fractionLength(0)))")
-        } else {
-          Text(message)
-        }
-      }
+      // No ProgressView here: menus draw it as a blank row. The sync poll puts the
+      // percentage in syncMessage instead (Library.progressMessage).
+      if let message = library.syncMessage { Text(message) }
       Button("New handwritten note", systemImage: "pencil.and.scribble") { library.action = .ink }
       Button("New folder", systemImage: "folder.badge.plus") { library.action = .folder }
       Button("Refresh", systemImage: "arrow.clockwise") {
