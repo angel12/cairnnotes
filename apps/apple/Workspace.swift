@@ -510,7 +510,7 @@ struct Workspace: View {
           .layoutPriority(1)
       }
       .padding(.horizontal, 12)
-      .frame(height: BottomBar.height)
+      .frame(minHeight: BottomBar.height)
     }
     .background(BottomBar.floatingSidebarInset > 0 ? AnyShapeStyle(.clear) : AnyShapeStyle(.bar))
     .disabled(library.locked)

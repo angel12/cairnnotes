@@ -27,6 +27,8 @@ struct NoteView: View {
   private var file: NoteFile { NoteFile(root: root, url: url) }
   let sample: Bool
   @Binding var dirty: Bool
+  /// False when a reference pane is stacked below, so the status bar is mid-window.
+  var atWindowBottom = true
   @Environment(\.scenePhase) private var scenePhase
   @StateObject private var drafts = DraftPipeline()
   @State private var syncPending = false
@@ -411,8 +413,8 @@ struct NoteView: View {
       .foregroundStyle(.secondary)
       .padding(.horizontal, 16)
       #if os(macOS)
-        .frame(height: BottomBar.height)
-        .padding(.bottom, BottomBar.floatingSidebarInset)
+        .frame(minHeight: BottomBar.height)
+        .padding(.bottom, atWindowBottom ? BottomBar.floatingSidebarInset : 0)
       #else
         .padding(.vertical, 6)
       #endif

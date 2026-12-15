@@ -131,13 +131,15 @@ struct NotePanes: View {
         Divider()
       }
       GeometryReader { geo in
+        let sideBySide = geo.size.width >= 700
         let layout =
-          geo.size.width >= 700
+          sideBySide
           ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
         layout {
           NoteView(
             root: root, url: root.appending(path: path), path: path, library: library,
-            sample: root == library.demo && path == "Welcome.md", dirty: $library.dirty
+            sample: root == library.demo && path == "Welcome.md", dirty: $library.dirty,
+            atWindowBottom: sideBySide || library.reference == nil
           )
           .id(library.editorRevision.uuidString + path)
           .frame(maxWidth: .infinity, maxHeight: .infinity)
