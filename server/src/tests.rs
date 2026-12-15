@@ -672,9 +672,11 @@ async fn invitation_labels_refuse_control_and_bidi_characters() {
 )]
 async fn excess_requests_are_shed_but_health_is_not() {
     let fixture = Fixture::new(&standard());
-    let server = Arc::new(Server::new(fixture.grants(), database()));
-    let slots = Arc::new(tokio::sync::Semaphore::new(2));
-    let app = limited_router(server.clone(), slots.clone());
+    let mut server = Server::new(fixture.grants(), database());
+    server.slots = Arc::new(tokio::sync::Semaphore::new(2));
+    let slots = server.slots.clone();
+    let server = Arc::new(server);
+    let app = router(server.clone());
     let read = || {
         Request::get(format!("/v1/shares/{SHARE}/next/start"))
             .header(AUTHORIZATION, "Bearer reader")
@@ -770,4 +772,80 @@ async fn private_pairing_tracks_issuing_grant() {
     assert!(send(&app, read()).await.status.is_success());
     fixture.write(&json!([]));
     assert_eq!(send(&app, read()).await.status, Status::FORBIDDEN);
+}
+
+/// A request body that never sends a byte, like a client trickling an upload.
+struct Stalled;
+
+impl http_body::Body for Stalled {
+    type Data = axum::body::Bytes;
+    type Error = std::convert::Infallible;
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Pending
+    }
+}
+
+#[tokio::test]
+async fn strangers_and_slow_bodies_never_hold_slots() {
+    let fixture = Fixture::new(&standard());
+    let mut server = Server::new(fixture.grants(), database());
+    server.slots = Arc::new(tokio::sync::Semaphore::new(1));
+    server.body_timeout = std::time::Duration::from_millis(200);
+    let server = Arc::new(server);
+    let app = router(server.clone());
+    let stalled = |token: &str| put_op(SHARE, OP, token).body(Body::new(Stalled)).unwrap();
+    let within = |reply| tokio::time::timeout(std::time::Duration::from_secs(5), reply);
+    // Unknown credentials are refused from headers alone, before any body byte.
+    for (token, status) in [("stranger", Status::FORBIDDEN), ("", Status::FORBIDDEN)] {
+        let reply = within(send(&app, stalled(token)))
+            .await
+            .expect("refused at once");
+        assert_eq!(reply.status, status, "{token:?}");
+    }
+    let anonymous = Request::put(format!("/v1/shares/{SHARE}/ops/{OP}"))
+        .body(Body::new(Stalled))
+        .unwrap();
+    assert_eq!(
+        within(send(&app, anonymous)).await.unwrap().status,
+        Status::UNAUTHORIZED
+    );
+    // A known credential that stalls its body loses the slot after the timeout.
+    let reply = within(send(&app, stalled("writer")))
+        .await
+        .expect("timed out");
+    assert_eq!(reply.status, Status::REQUEST_TIMEOUT);
+    assert_eq!(server.slots.available_permits(), 1);
+    assert_eq!(server.requests.held(&hash("writer")), 0);
+    assert_eq!(append_op(&app, OP, &[7; 40], None).await.status, Status::OK);
+}
+
+#[tokio::test]
+async fn one_credential_cannot_take_every_slot() {
+    let fixture = Fixture::new(&standard());
+    let server = Arc::new(Server::new(fixture.grants(), database()));
+    let app = router(server.clone());
+    let held: Vec<_> = (0..PER_CREDENTIAL)
+        .map(|_| {
+            server
+                .requests
+                .try_acquire(&hash("reader"), PER_CREDENTIAL)
+                .unwrap()
+        })
+        .collect();
+    let read = |token: &str| {
+        Request::get(format!("/v1/shares/{SHARE}/next/start"))
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        send(&app, read("reader")).await.status,
+        Status::TOO_MANY_REQUESTS
+    );
+    assert_eq!(send(&app, read("writer")).await.status, Status::NO_CONTENT);
+    drop(held);
+    assert_eq!(send(&app, read("reader")).await.status, Status::NO_CONTENT);
 }
