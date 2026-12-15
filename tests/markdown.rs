@@ -80,3 +80,11 @@ fn sparse_offsets_cross_surrogates_and_nested_boundaries() {
     let text = format!("{} **end**", "a".repeat(1_000_000));
     assert_eq!(parts(&text, Style::Strong), ["**end**"]);
 }
+
+#[test]
+fn highlights_only_in_prose() {
+    let note =
+        "---\ntitle: ==skip==\n---\n🌲 ==café== and ==二== `==code==`\n\n~~~\n==raw==\n~~~\n";
+    assert_eq!(parts(note, Style::Highlight), ["café", "二"]);
+    assert!(parts("===ignore=== or ==unfinished", Style::Highlight).is_empty());
+}

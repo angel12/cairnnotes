@@ -4,6 +4,17 @@ import UniformTypeIdentifiers
 @main struct Cairn: App {
   var body: some Scene {
     WindowGroup { Workspace().tint(.teal) }
+      #if os(macOS)
+        // Reserve Command-P and Shift-Command-P for the focused workspace.
+        .commands {
+          CommandGroup(replacing: .printItem) {
+            Button("Page Setup…") { NSApp.runPageLayout(nil) }
+            Button("Print…") {
+              NSApp.sendAction(#selector(NSView.printView(_:)), to: nil, from: nil)
+            }
+          }
+        }
+      #endif
   }
 }
 
@@ -30,6 +41,9 @@ struct NoteView: View {
   @State private var confirmTrash = false
   @State private var links: [NoteLink] = []
   @State private var previewImage: String?
+  @State private var showingCommands = false
+  @State private var pendingCommand: NoteCommand?
+  @State private var properties: Properties?
   @State private var showingTables = false
   @State private var tables: [[[String]]] = []
   private var images: [String] {
@@ -67,10 +81,45 @@ struct NoteView: View {
     #if os(iOS)
       // Menu items only register shortcuts while open on iPad; keep ⌘S live.
       .background {
-        Button("Save", action: save).keyboardShortcut("s").disabled(!dirty || busy)
+        Button("Save", action: save).keyboardShortcut("s").disabled(
+          !dirty || busy || library.noteSheetOpen || library.action != nil
+        )
         .frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
       }
     #endif
+    .background { shortcuts }
+    .onChange(
+      of: showingCommands || properties != nil || showingTables || previewImage != nil
+        || confirmTrash
+    ) { _, presented in
+      library.noteSheetOpen = presented
+    }
+    .sheet(
+      isPresented: $showingCommands,
+      onDismiss: {
+        if let command = pendingCommand {
+          pendingCommand = nil
+          run(command)
+        }
+      }
+    ) {
+      CommandPalette(commands: NoteCommand.allCases.filter(available)) { command in
+        pendingCommand = command
+        showingCommands = false
+      }
+    }
+    .sheet(item: $properties) { model in
+      PropertySheet(properties: model) { updated, length in
+        let range = NSRange(location: 0, length: length)
+        guard bodyText.utf8.starts(with: model.header.utf8), available(.properties) else {
+          library.error = "The note changed. Reopen Properties to try again."
+          return
+        }
+        if !model.header.utf8.elementsEqual(updated.utf8) {
+          editor.insert(updated, at: range)
+        }
+      }
+    }
     .sheet(isPresented: $showingTables) { TableViewer(tables: tables) }
     .onAppear {
       if original == nil { read() }
@@ -79,6 +128,7 @@ struct NoteView: View {
     }
     .onChange(of: scenePhase) { _, phase in if phase != .active { flushDraft() } }
     .onDisappear {
+      library.noteSheetOpen = false
       flushDraft()
       editor.view.pasteImage = nil
       editor.view.activate = nil
@@ -107,6 +157,60 @@ struct NoteView: View {
         }.frame(minWidth: 300, minHeight: 320)
       }
     }
+  }
+
+  private func available(_ command: NoteCommand) -> Bool {
+    guard !busy, !library.loading, !syncPending, original != nil else { return false }
+    switch command {
+    case .source: return mode != .source
+    case .formatted: return mode != .formatted
+    case .save: return dirty
+    case .split, .properties, .bold, .italic, .highlight, .code: return true
+    case .swap: return !dirty && library.reference != nil && library.reference != path
+    case .close: return library.reference != nil
+    default: return !dirty
+    }
+  }
+
+  private func run(_ command: NoteCommand) {
+    guard available(command) else { return }
+    switch command {
+    case .quick: library.action = .quick
+    case .today: library.openToday()
+    case .newNote: library.action = .note
+    case .properties:
+      do { properties = try Properties(bodyText) } catch {
+        library.error = error.localizedDescription
+      }
+    case .split: library.action = .reference
+    case .swap: library.swapPanes()
+    case .close: library.reference = nil
+    case .source: mode = .source
+    case .formatted: mode = .formatted
+    case .save: save()
+    case .bold: editor.wrap("**")
+    case .italic: editor.wrap("*")
+    case .highlight: editor.wrap("==")
+    case .code: editor.wrap("`")
+    case .move: library.action = .move
+    case .settings: library.action = .capture
+    case .sync: library.action = .sync
+    }
+  }
+
+  private var shortcuts: some View {
+    HStack {
+      Button("Commands") { showingCommands = true }.keyboardShortcut("p")
+      Button("Properties") { run(.properties) }.keyboardShortcut(
+        "p", modifiers: [.command, .shift])
+      Button("Reference pane") { run(.split) }.keyboardShortcut("\\")
+      Button("Bold") { run(.bold) }.keyboardShortcut("b")
+      Button("Italic") { run(.italic) }.keyboardShortcut("i")
+    }.disabled(
+      busy || library.loading || syncPending || original == nil || library.action != nil
+        || library.noteSheetOpen
+    )
+    .frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
   }
 
   private var linksMenu: some View {
@@ -157,8 +261,32 @@ struct NoteView: View {
         .disabled(original == nil || busy || dirty)
       }
       Divider()
+      Button("Commands…", systemImage: "command") { showingCommands = true }.disabled(
+        !available(.properties))
+      Button("Properties…", systemImage: "list.bullet.rectangle") { run(.properties) }.disabled(
+        !available(.properties))
+      Button("Open reference pane…", systemImage: "rectangle.split.2x1") { run(.split) }.disabled(
+        !available(.split))
+      Button("Quick switcher…", systemImage: "magnifyingglass") { library.action = .quick }
+        .disabled(library.locked)
+      Button("Open today’s note", systemImage: "calendar") { library.openToday() }
+        .disabled(library.locked)
       Button("New note", systemImage: "square.and.pencil") { library.action = .note }
         .disabled(library.locked)
+      Menu("Insert template", systemImage: "doc.on.doc") {
+        ForEach(library.templates, id: \.self) { name in
+          Button(name) {
+            guard let source = library.index.text[name] else {
+              status = "Template unavailable · " + name
+              return
+            }
+            editor.insert(NoteStamp().render(source, for: path))
+          }
+        }
+        Divider()
+        Button("Daily notes and templates…") { library.action = .capture }
+          .disabled(library.locked)
+      }.disabled(busy || syncPending || original == nil)
       Button("Rename or move…", systemImage: "folder") { library.action = .move }
         .disabled(library.locked)
       Button("Paste image", systemImage: "photo") {

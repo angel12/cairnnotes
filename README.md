@@ -2,7 +2,9 @@
 
 Cairn is a local-first Markdown editor for Mac, iPhone and iPad. It opens an existing Obsidian vault as a folder and stores ordinary Markdown files and attachments. The shared Rust library handles parsing, link resolution and experimental sync. The Apple apps use SwiftUI and TextKit.
 
-**Phase 2 · Private sync alpha.** Local editing still works without an account or server. Use **Private sync** in the vault or note menu to pair a device, review changes and sync a vault or folder. Start with a backed-up test vault. See the [setup and recovery guide](docs/private-sync.md).
+**Phase 3 · Daily use candidate.** The Apple apps now include daily notes, templates, properties, keyboard commands, tabs, a reference pane and search filters. The [daily-use trial](docs/phase-3.md) is still open.
+
+**Private sync remains in alpha.** Local editing still works without an account or server. Use **Private sync** in the vault or note menu to pair a device, review changes and sync a vault or folder. Start with a backed-up test vault. See the [setup and recovery guide](docs/private-sync.md).
 
 ## Build on Apple Silicon
 
@@ -22,11 +24,34 @@ Preparation generates the Swift bindings, Rust libraries and Xcode project. Repe
 
 - **Vault options** in the sidebar opens a folder, switches back to the sample, refreshes the index, creates folders and opens Trash. Review the vault report for unavailable files, duplicate names and formats preserved without editing.
 - **New note** or ⌘N accepts nested paths such as `Projects/Field trip`. Cairn creates missing directories. Search matches filenames and saved note text, including tags.
+- **Quick switcher** (⌘O) searches note names and folders. Type words in any order, such as `camp north`, to narrow the list. Use ↑ and ↓ then Return, or tap a result.
+- **Open today’s note** (⇧⌘D) opens `Daily/YYYY-MM-DD.md` using the device’s local date. Cairn creates the note with a date heading or your chosen template on first use. Opening it again leaves existing text intact.
+- **Templates** are ordinary notes. Create `Templates/Meeting.md`, write `# {{title}} · {{date}} {{time}}` and save. Choose it in **New note** or use **☰ → Insert template** to replace the current selection. Cairn substitutes the destination filename without its extension, local date (`YYYY-MM-DD`) and 24-hour time (`HH:mm`). Other expressions stay literal.
+- **Vault options → Daily notes and templates** sets the folders and starting template per vault on this device. Enter paths relative to the vault, without a trailing slash. Leave the daily folder empty to use the vault root. Refresh after editing templates outside Cairn.
 - **☰ Note options** switches between editable Source and Formatted modes. Formatted reveals Markdown on the active line. Both modes share the same text buffer. Use **Save** or ⌘S before navigating. Discard reloads the file from disk.
 - **Links** and **Backlinks** navigate between notes. Tap an internal link or task marker in Formatted mode. Switch to Source to edit the syntax. Use **View tables** to inspect Markdown tables in a grid.
 - **Paste image** or ordinary image paste stores a PNG beside the note and inserts an Obsidian embed. Formatted mode displays a thumbnail strip. Tap a thumbnail for a larger view. The attachment is written immediately and stays on disk if you discard the text.
 - **Rename or move** previews which files need link updates. Use a vault-relative destination. Cairn keeps wikilinks that still resolve and uses the shortest unique suffix when rewriting them. Relative Markdown links to attachments move with the note. **Move to Trash** stores a note under a unique folder inside `.trash/Cairn`. Restore preserves its original path and refuses to overwrite a replacement.
 - **Draft recovery** writes unsaved text to local Application Support after a 350 ms typing pause and flushes pending changes when the app becomes inactive. An abrupt exit before the checkpoint can lose recent edits. Reopen the same vault to recover after quitting. A conflicting external save produces a separate recovered copy. The vault report identifies unreadable drafts, skipped folders and interrupted moves. Cairn keeps conflicting move records as `.unresolved` files alongside the drafts so you can review missed link updates. These files contain plaintext. Maintain independent backups.
+
+## Editing and navigation
+
+Open **☰ → Commands** (⌘P) in a note to filter the available actions. Use the arrow keys and Return to run one. The palette includes Source and Formatted modes, Save, sync, template settings and formatting actions. Use ⌘B or ⌘I to wrap a selection in bold or italic Markdown. **Highlight selection** wraps text in `==`. Formatted mode highlights plain text between paired markers and reveals the markers on the active line.
+
+**Properties** (⇧⌘P) edits text, numbers, checkboxes, dates and comma-separated lists. Apply updates the editor buffer. Save writes the note. The form preserves unchanged frontmatter lines and comments. Use Source for nested YAML, block lists and multiline values.
+
+The workspace keeps up to eight tabs per window. Use ⇧⌘[ and ⇧⌘] to cycle through them. **Open reference pane** (`⌘\`) shows the saved version of a second note beside the editor, or below it in narrow windows. Use the arrows to swap the two notes after saving. The magnifier changes the reference without leaving the editor.
+
+### Search saved notes
+
+Combine terms to require every match. Quote phrases and prefix a term with a minus sign to exclude it.
+
+| Query | Matches |
+| --- | --- |
+| `path:Work file:"trip plan"` | Names containing “trip plan” under a path containing “Work” |
+| `content:"next steps" -path:Archive` | Notes containing the phrase outside paths matching “Archive” |
+| `tag:field task:open` | Notes tagged `field` or a child such as `field/trips` with an unchecked task |
+| `task:done -task:open` | Notes with completed tasks and no open tasks |
 
 ## Limits
 
@@ -38,6 +63,6 @@ Refresh after external edits. The search index is rebuilt in memory and ignores 
 
 Run `./scripts/check.sh` for Rust checks, two-client convergence, fixture hashes and a forced-exit local recovery test. Use the recovery directory printed at the end with `python3 scripts/obsidian.py build/recovery.<id>/Vault --local` to verify the renamed link and pasted PNG in an isolated installation profile. This optional check expects Obsidian in /Applications.
 
-Run `./scripts/native.sh` for Mac tests or `./scripts/roundtrip.sh <simulator-UDID>` for paired Mac and mobile app-hosted tests. The latter starts the sample relay and a separate SQLite server, tests encrypted note and image exchange, and prints the output directory. Run `python3 scripts/obsidian.py build/roundtrip.<id>/Vault` to check the merged note.
+Run `./scripts/native.sh` for Mac tests or `./scripts/roundtrip.sh <simulator-UDID>` for paired Mac and mobile app-hosted tests. The latter starts the sample relay and a separate SQLite server, tests encrypted note and image exchange, and prints the output directory. Run `python3 scripts/obsidian.py build/roundtrip.<id>/Vault` to check the merged note. Add `--daily` to include seven generated daily notes from the same run.
 
 See the [roadmap](docs/roadmap.md), [architecture proposal](docs/architecture.md) and [Phase 0 experiments](docs/phase-zero.md).

@@ -11,6 +11,264 @@ final class VaultTests: XCTestCase {
     return VaultDisk(root: dir, recoveryRoot: dir.appending(path: ".test-state"))
   }
 
+  func testDailyNoteUsesLocalTimeAndNeverReappliesTemplate() throws {
+    let disk = try fixture()
+    let stamp = NoteStamp(Date(timeIntervalSince1970: 0), zone: TimeZone(secondsFromGMT: -3600)!)
+    let template = "Templates/Work/Journal.md"
+    let settings = CaptureSettings(dailyFolder: "Work/Log", dailyTemplate: template)
+    let source = "---\r\ndate: {{date}}\r\n---\r\n# {{title}} 🏕 {{time}} {{unknown}}\r\n"
+    try disk.create(template, data: Data(source.utf8))
+    let path = try disk.dailyNote(settings, stamp: stamp)
+    XCTAssertEqual(path, "Work/Log/1969-12-31.md")
+    let note = try disk.file(path)
+    let expected = Data(
+      "---\r\ndate: 1969-12-31\r\n---\r\n# 1969-12-31 🏕 23:00 {{unknown}}\r\n".utf8)
+    XCTAssertEqual(try note.read(), expected)
+    try note.replace(Data("edited".utf8), expecting: expected)
+    try disk.trash(template)
+    XCTAssertEqual(try disk.dailyNote(settings, stamp: stamp), path)
+    XCTAssertEqual(try note.read(), Data("edited".utf8))
+    XCTAssertEqual(stamp.render("{{title}}", for: "A/{{time}}.md"), "{{time}}")
+  }
+
+  func testCaptureCreationFailsSafely() throws {
+    let disk = try fixture()
+    let stamp = NoteStamp()
+    let template = "Templates/Bad.md"
+    let settings = CaptureSettings(dailyFolder: "", dailyTemplate: template)
+    let path = stamp.day + ".md"
+    XCTAssertThrowsError(try disk.dailyNote(settings, stamp: stamp))
+    try disk.create(template, data: Data([0xff]))
+    XCTAssertThrowsError(try disk.dailyNote(settings, stamp: stamp))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: disk.root.appending(path: path).path))
+    XCTAssertEqual(try disk.dailyNote(CaptureSettings(dailyFolder: ""), stamp: stamp), path)
+    XCTAssertThrowsError(try disk.createNote(path, template: "", stamp: stamp))
+    XCTAssertEqual(try disk.file(path).read(), Data(("# " + stamp.day + "\n\n").utf8))
+  }
+
+  func testCapturePreferencesAreVaultScoped() throws {
+    let root = try fixture().root
+    let suite = UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let settings = CaptureSettings(
+      dailyFolder: "", templateFolder: "Forms", dailyTemplate: "Forms/A.md")
+    try settings.save(root, defaults: defaults)
+    XCTAssertThrowsError(
+      try CaptureSettings(dailyFolder: "../Outside").save(root, defaults: defaults))
+    XCTAssertThrowsError(
+      try CaptureSettings(templateFolder: ".hidden").save(root, defaults: defaults))
+    XCTAssertEqual(CaptureSettings.load(root, defaults: defaults), settings)
+    XCTAssertEqual(CaptureSettings.load(try fixture().root, defaults: defaults), CaptureSettings())
+    XCTAssertEqual(
+      settings.templates(in: ["Forms/A.md", "Forms/B/C.md", "Forms2/D.md"]),
+      ["Forms/A.md", "Forms/B/C.md"])
+  }
+
+  func testQuickSwitcherRanksNamesBeforeFolders() throws {
+    var index = try VaultIndex(fixture())
+    XCTAssertEqual(index.quickMatches("  CAMP "), ["North/Camp.md", "South/Camp.md"])
+    XCTAssertEqual(index.quickMatches("camp north"), ["North/Camp.md"])
+    XCTAssertTrue(index.quickMatches("sunrise").isEmpty)
+    index.paths = ["Camp/Trip.md", "My camp.md", "Camping.md", "Camp.md"]
+    XCTAssertEqual(index.quickMatches("Camp"), Array(index.paths.reversed()))
+    XCTAssertEqual(index.quickMatches(""), index.paths)
+  }
+
+  @MainActor func testOpenTodayRespectsUnsavedChanges() throws {
+    let library = Library()
+    library.root = try fixture().root
+    let path = NoteStamp().path(in: "daily")
+    library.index.paths = [path]
+    library.dirty = true
+    library.openToday()
+    XCTAssertNil(library.selection)
+    XCTAssertFalse(library.busy)
+    library.dirty = false
+    library.openToday()
+    XCTAssertEqual(library.selection, path)
+  }
+
+  func testPropertyRoundTrip() throws {
+    let header =
+      "---\r\n# keep\r\ntags: [field/trips] # keep this comment\r\ncount: 2\r\ndone: false\r\nday: 2026-01-01\r\n---\r\n"
+    var model = try Properties(header + "🏔️ body\r\n")
+    XCTAssertEqual(model.length, header.utf16.count)
+    XCTAssertEqual(try model.rendered(), header)
+    XCTAssertEqual(model.fields.map(\.kind), [.list, .number, .checkbox, .date])
+    model.fields[1].value = "42"
+    XCTAssertEqual(
+      try model.rendered(), header.replacingOccurrences(of: "count: 2", with: "count: 42"))
+    model.fields[0].value = "field/trips, walks"
+    model.fields.remove(at: 2)
+    model.fields.append(.init(key: "name", value: "A: \"B\""))
+    let edited = try model.rendered()
+    XCTAssertTrue(edited.contains("] # keep this comment\r\n"))
+    let parsed = try Properties(edited)
+    XCTAssertEqual(
+      parsed.fields.map(\.value), ["field/trips, walks", "42", "2026-01-01", "A: \"B\""])
+    var fresh = try Properties("# Title\r\nBody")
+    fresh.fields.append(.init(key: "done", kind: .checkbox, value: "true"))
+    XCTAssertEqual(try fresh.rendered(), "---\r\ndone: true\r\n---\r\n")
+  }
+
+  func testPropertyRenamesPreserveYAMLTypesAndComments() throws {
+    let source =
+      "---\nstatus: null\nlabels: [true, 1]\nproject: hello\t# audit\ntitle: \"A # B\"  # keep\n---\n"
+    var model = try Properties(source)
+    XCTAssertEqual(model.fields[3].value, "A # B")
+    model.fields[0].key = "state"
+    model.fields[1].key = "values"
+    model.fields[2].value = "next"
+    model.fields[3].value = "C # D"
+    let result = try model.rendered()
+    XCTAssertEqual(
+      result,
+      "---\nstate: null\nvalues: [true, 1]\nproject: \"next\"\t# audit\ntitle: \"C # D\"  # keep\n---\n"
+    )
+    XCTAssertEqual(try Properties(result).rendered(), result)
+  }
+
+  func testUnsafePropertyEdits() throws {
+    for source in [
+      "---\nmissing: end\n", "---\nnested:\n  inner: 2\n---\n", "---\na: one\nA: two\n---",
+      "---\nbody: |\n  hello\n---\n",
+    ] {
+      XCTAssertThrowsError(try Properties(source))
+    }
+    var model = try Properties("---\ncount: 1\n---")
+    model.fields[0].value = "1\nnew: key"
+    XCTAssertThrowsError(try model.rendered())
+    model.fields[0].value = "12"
+    model.fields.append(.init(key: "COUNT"))
+    XCTAssertThrowsError(try model.rendered())
+  }
+
+  func testQuotedFrontmatterTagsAndComments() {
+    var index = VaultIndex()
+    index.paths = ["A.md", "B.md"]
+    index.saved(path: "A.md", body: "---\r\ntags: [\"#work/field\", 'gear'] # ignored\r\n---\r\n")
+    index.saved(path: "B.md", body: "---\ntags:\n  - lake\n  # keep\n  - '#work'\n---\n")
+    XCTAssertEqual(index.search("tag:work"), index.paths)
+    XCTAssertEqual(index.search("tag:gear"), ["A.md"])
+    XCTAssertEqual(index.search("tag:lake"), ["B.md"])
+    XCTAssertEqual(index.search("tag:ignored"), [])
+  }
+
+  func testSearchTagVariantsAndNumericExclusion() {
+    var index = VaultIndex()
+    index.paths = ["A.md", "B.md"]
+    index.saved(path: "A.md", body: "---\nTags: work docs c#\n---\n#123 #123abc")
+    index.saved(path: "B.md", body: "---\ntag: [work, 123]\n---\n")
+    XCTAssertEqual(index.search("tag:work"), index.paths)
+    XCTAssertEqual(index.search("tag:docs tag:c# tag:123abc"), ["A.md"])
+    XCTAssertTrue(index.search("tag:123").isEmpty)
+  }
+
+  func testPropertyURLAndDay() throws {
+    var model = try Properties("---\nsource: https://example.org\nwhen: 2024-02-29\n---\n")
+    model.fields[0].value = "https://example.org/a/b"
+    XCTAssertTrue(try model.rendered().contains("\"https://example.org/a/b\""))
+    XCTAssertEqual(model.fields[1].kind, .date)
+    model.fields[1].value = "2025-02-29"
+    XCTAssertThrowsError(try model.rendered())
+  }
+
+  @MainActor func testNavigationShortcutGuards() throws {
+    let library = Library()
+    library.root = try fixture().root
+    var calls = 0
+    library.noteSheetOpen = true
+    library.navigationShortcut { calls += 1 }
+    XCTAssertNil(library.error)
+    library.noteSheetOpen = false
+    library.dirty = true
+    library.navigationShortcut { calls += 1 }
+    XCTAssertNotNil(library.error)
+    library.dirty = false
+    library.navigationShortcut { calls += 1 }
+    XCTAssertEqual(calls, 1)
+  }
+
+  func testCompoundSearch() throws {
+    let disk = try fixture()
+    try disk.create(
+      "Work/Lake report.md",
+      data: Data(
+        "---\ntags:\n  - Field/camp\n---\n# Lake\n- [ ] Pack tent #gear\n- [x] Return\n".utf8))
+    let index = try VaultIndex(disk)
+    let report = ["Work/Lake report.md"]
+    XCTAssertEqual(index.search("tag:field -path:work"), ["Welcome.md"])
+    XCTAssertEqual(index.search("tag:#FIELD path:work task:open"), report)
+    XCTAssertEqual(index.search("tag:gear task:done file:\"lake report\""), report)
+    XCTAssertEqual(index.search("content:\"Pack tent\" -file:welcome"), report)
+    XCTAssertEqual(index.search("lake -content:tent"), ["Welcome.md"])
+    XCTAssertTrue(index.search("tag:ge").isEmpty)
+    var changed = index
+    changed.saved(path: "Work/Lake report.md", body: "Code only ` #gear `")
+    XCTAssertTrue(changed.search("tag:gear").isEmpty)
+    XCTAssertTrue(changed.search("path:Work task:open").isEmpty)
+    XCTAssertTrue(index.search("task:open -task:done path:work").isEmpty)
+  }
+
+  @MainActor func testTabAndPaneNavigation() {
+    let library = Library()
+    library.navigate("A.md")
+    library.navigate("B.md")
+    library.reference = "C.md"
+    library.dirty = true
+    library.swapPanes()
+    library.closeTab("A.md")
+    library.cycleTab(1)
+    XCTAssertEqual(library.selection, "B.md")
+    XCTAssertEqual(library.tabs, ["A.md", "B.md"])
+    library.dirty = false
+    library.swapPanes()
+    XCTAssertEqual(library.selection, "C.md")
+    XCTAssertEqual(library.reference, "B.md")
+    library.cycleTab(1)
+    XCTAssertEqual(library.selection, "A.md")
+    library.closeTab("A.md")
+    XCTAssertEqual(library.selection, "B.md")
+    for i in 1...10 { library.navigate("\(i).md") }
+    XCTAssertEqual(library.tabs.count, 8)
+    XCTAssertEqual(library.tabs.first, "3.md")
+  }
+
+  func testSyntheticDailyWorkflow() throws {
+    let disk = try fixture()
+    let template = "Templates/Journal.md"
+    let text =
+      "---\ntags: [cairn/trial]\nday: {{date}}\ndone: false\n---\n# {{title}}\n\n- [ ] ==Review== [[Welcome]]\n"
+    try disk.create(template, data: Data(text.utf8))
+    for i in 0..<7 {
+      let stamp = NoteStamp(
+        Date(timeIntervalSince1970: TimeInterval(1_767_225_600 + i * 86400)),
+        zone: TimeZone(secondsFromGMT: 0)!)
+      let settings = CaptureSettings(dailyTemplate: template)
+      let path = try disk.dailyNote(settings, stamp: stamp)
+      let note = try disk.file(path)
+      let before = try note.read()
+      let source = String(decoding: before, as: UTF8.self)
+      var model = try Properties(source)
+      model.fields[2].value = "true"
+      let result =
+        try model.rendered()
+        + (source as NSString).substring(from: model.length).replacingOccurrences(
+          of: "[ ]", with: "[x]")
+      let bytes = Data(result.utf8)
+      try note.replace(bytes, expecting: before)
+      XCTAssertEqual(try disk.dailyNote(settings, stamp: stamp), path)
+      XCTAssertEqual(try note.read(), bytes)
+      #if os(macOS)
+        print("CAIRN_DAILY " + stamp.day + " " + bytes.base64EncodedString())
+      #endif
+    }
+    let index = try VaultIndex(disk)
+    XCTAssertEqual(index.search("path:Daily/ tag:cairn task:done").count, 7)
+    XCTAssertEqual(index.backlinks("Welcome.md").filter { $0.hasPrefix("Daily/") }.count, 7)
+  }
+
   func testLocalWorkflows() throws {
     let disk = try fixture()
     let index = try VaultIndex(disk)

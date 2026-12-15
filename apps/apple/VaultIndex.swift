@@ -13,6 +13,8 @@ struct VaultIndex {
   var paths: [String] = []
   private var byName: [String: [String]] = [:]
   private var assetNames: [String: [String]] = [:]
+  private var tags: [String: Set<String>] = [:]
+  private var tasks: [String: Set<Bool>] = [:]
   private var incoming: [String: Set<String>] = [:]
   private var outgoing: [String: Set<String>] = [:]
   var restored: [String] = []
@@ -103,10 +105,78 @@ struct VaultIndex {
   }
 
   func search(_ query: String) -> [String] {
-    paths.filter {
-      $0.localizedCaseInsensitiveContains(query)
-        || text[$0]?.localizedCaseInsensitiveContains(query) == true
+    let terms = query.matches(of: #/(?:[^\s"]+|"[^"]*")+/#).map { match in
+      var token = String(match.output).replacingOccurrences(of: "\"", with: "")
+      let excluded = token.hasPrefix("-") && token.count > 1
+      if excluded { token.removeFirst() }
+      let parts = token.split(separator: ":", maxSplits: 1)
+      let key = parts.first?.lowercased() ?? ""
+      if parts.count == 2, ["file", "path", "content", "tag", "task"].contains(key) {
+        return (excluded, key, String(parts[1]))
+      }
+      return (excluded, "", token)
     }
+    return paths.filter { path in
+      terms.allSatisfy { excluded, key, value in
+        let body = text[path] ?? ""
+        let found: Bool
+        switch key {
+        case "file":
+          found = (path as NSString).lastPathComponent.localizedCaseInsensitiveContains(value)
+        case "path": found = path.localizedCaseInsensitiveContains(value)
+        case "content": found = body.localizedCaseInsensitiveContains(value)
+        case "tag":
+          let tag = value.drop(while: { $0 == "#" }).lowercased()
+          found = tags[path]?.contains { $0 == tag || $0.hasPrefix(tag + "/") } == true
+        case "task":
+          let checked = value.lowercased() == "done"
+          found =
+            (checked || value.lowercased() == "open")
+            && tasks[path]?.contains(checked) == true
+        default:
+          found =
+            path.localizedCaseInsensitiveContains(value)
+            || body.localizedCaseInsensitiveContains(value)
+        }
+        return found != excluded
+      }
+    }
+  }
+
+  private static func frontmatterTags(_ body: String) -> [String] {
+    guard body.hasPrefix("---\n") || body.hasPrefix("---\r\n") else { return [] }
+    var tags: [String] = []
+    var inList = false
+    // Stop at the closing fence without allocating a substring for every body line.
+    var remaining = body.dropFirst(4)
+    while !remaining.isEmpty {
+      let line = remaining.prefix(while: { !$0.isNewline })
+      remaining = remaining[line.endIndex...].dropFirst()
+      if line == "---" { return tags }
+      let trimmed = line.drop(while: { $0.isWhitespace })
+      if trimmed.isEmpty || trimmed.first == "#" { continue }
+      let values: Substring
+      if let colon = line.firstIndex(of: ":"),
+        ["tags", "tag"].contains(line[..<colon].lowercased())
+      {
+        values = line[line.index(after: colon)...]
+        inList = true
+      } else if inList, trimmed.hasPrefix("- ") {
+        values = trimmed.dropFirst()
+      } else {
+        inList = false
+        continue
+      }
+      // A quoted "#tag" is a tag value. A hash after whitespace starts a comment.
+      let end = values.firstMatch(of: #/(?:^|\s)#/#)?.range.lowerBound ?? values.endIndex
+      for item in values[..<end].split(whereSeparator: { $0.isWhitespace || $0 == "," }) {
+        let name = item.trimmingCharacters(in: CharacterSet(charactersIn: "[]\"'")).drop(while: {
+          $0 == "#"
+        })
+        if name.contains(where: { !$0.isNumber }) { tags.append(String(name)) }
+      }
+    }
+    return []
   }
 
   private static func nameKey(_ path: String) -> String {
@@ -133,7 +203,14 @@ struct VaultIndex {
   }
 
   mutating func saved(path: String, body: String) {
-    let parsed = noteLinks(source: body)
+    let metadata = indexNote(source: body)
+    let parsed = metadata.links
+    let names = Set((Self.frontmatterTags(body) + metadata.inlineTags).map { $0.lowercased() })
+    var states = Set<Bool>()
+    if metadata.hasDoneTasks { states.insert(true) }
+    if metadata.hasOpenTasks { states.insert(false) }
+    tags[path] = names.isEmpty ? nil : names
+    tasks[path] = states.isEmpty ? nil : states
     text[path] = body
     links[path] = parsed
     let targets = Set(parsed.compactMap { target($0, from: path) }).subtracting([path])

@@ -25,12 +25,65 @@ pub struct NoteLink {
 /// Read inline destinations without matching code, YAML, or escaped brackets.
 #[uniffi::export]
 pub fn note_links(source: &str) -> Vec<NoteLink> {
-    let options = Options::ENABLE_YAML_STYLE_METADATA_BLOCKS | Options::ENABLE_WIKILINKS;
+    parse_note(source, false).links
+}
+
+/// Index search metadata alongside link destinations without constructing editor spans.
+#[derive(Default, uniffi::Record)]
+pub struct NoteIndex {
+    pub links: Vec<NoteLink>,
+    pub inline_tags: Vec<String>,
+    pub has_open_tasks: bool,
+    pub has_done_tasks: bool,
+}
+
+#[uniffi::export]
+pub fn index_note(source: &str) -> NoteIndex {
+    parse_note(source, true)
+}
+
+fn parse_note(source: &str, collect_search: bool) -> NoteIndex {
+    let options = Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+        | Options::ENABLE_WIKILINKS
+        | Options::ENABLE_TASKLISTS;
+    let mut result = NoteIndex::default();
+    let mut literal_end = 0;
+    let mut tags = std::collections::BTreeSet::new();
     let mut links = Vec::new();
     let mut cursor = 0;
     let mut start = 0;
     for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
         let (kind, dest, embed) = match event {
+            Event::Start(Tag::CodeBlock(_) | Tag::MetadataBlock(_)) => {
+                literal_end = range.end;
+                continue;
+            }
+            Event::TaskListMarker(done) => {
+                if done {
+                    result.has_done_tasks = true;
+                } else {
+                    result.has_open_tasks = true;
+                }
+                continue;
+            }
+            Event::Text(_) if collect_search && range.start >= literal_end => {
+                for (offset, _) in source[range.clone()].match_indices('#') {
+                    let pos = range.start + offset;
+                    if pos != 0 && !source[..pos].ends_with(char::is_whitespace) {
+                        continue;
+                    }
+                    // Markdown can split a tag at an underscore, so read through the full name.
+                    let tail = &source[pos + 1..];
+                    let tag = tail
+                        .split(|c: char| !c.is_alphanumeric() && !"_-/".contains(c))
+                        .next()
+                        .unwrap_or_default();
+                    if tag.chars().any(|c| !c.is_numeric()) {
+                        tags.insert(tag);
+                    }
+                }
+                continue;
+            }
             Event::Start(Tag::Link {
                 link_type,
                 dest_url,
@@ -84,7 +137,9 @@ pub fn note_links(source: &str) -> Vec<NoteLink> {
             embed,
         });
     }
-    links
+    result.links = links;
+    result.inline_tags = tags.into_iter().map(str::to_owned).collect();
+    result
 }
 
 /// Resolve relative or vault paths and unique basenames. Never leave the vault.

@@ -11,6 +11,7 @@ pub enum MarkdownStyle {
     Strong,
     Emphasis,
     Strike,
+    Highlight,
     Code,
     Metadata,
     Quote,
@@ -72,6 +73,7 @@ pub fn markdown_spans(source: &str) -> Vec<MarkdownSpan> {
             });
         }
     };
+    let mut literal_end = 0;
     for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
         let raw = &source[range.clone()];
         let (start, end) = (range.start, range.end);
@@ -98,8 +100,34 @@ pub fn markdown_spans(source: &str) -> Vec<MarkdownSpan> {
                 (Style::Strike, if raw.starts_with("~~") { 2 } else { 1 })
             }
             Event::Code(_) => (Style::Code, raw.len() - raw.trim_start_matches('`').len()),
-            Event::Start(Tag::CodeBlock(_)) => (Style::Code, 0),
-            Event::Start(Tag::MetadataBlock(_)) => (Style::Metadata, 0),
+            Event::Start(Tag::CodeBlock(_)) => {
+                literal_end = end;
+                (Style::Code, 0)
+            }
+            Event::Start(Tag::MetadataBlock(_)) => {
+                literal_end = end;
+                (Style::Metadata, 0)
+            }
+            Event::Text(_) if start >= literal_end && raw.contains("==") => {
+                // Pair standalone markers only inside one ordinary text run.
+                let mut opening = None;
+                for (i, _) in raw.match_indices("==") {
+                    if raw[..i].ends_with('=') || raw[i + 2..].starts_with('=') {
+                        continue;
+                    }
+                    if let Some(left) = opening.take() {
+                        let inner = &raw[left + 2..i];
+                        if !inner.trim().is_empty() && !inner.contains(['\n', '\r']) {
+                            emit(start + left + 2..start + i, Style::Highlight);
+                            emit(start + left..start + left + 2, Style::Delimiter);
+                            emit(start + i..start + i + 2, Style::Delimiter);
+                        }
+                    } else {
+                        opening = Some(i);
+                    }
+                }
+                continue;
+            }
             Event::Start(Tag::BlockQuote(_)) => (Style::Quote, 0),
             Event::Start(Tag::Item) => {
                 if let Some(i) = raw.find(char::is_whitespace) {

@@ -6,6 +6,8 @@ Phase 1 is complete for the local alpha on macOS and the iPhone and iPad simulat
 
 Phase 2 adds [manual private sync](private-sync.md) for whole vaults and selected folders. The alpha covers device credentials, encrypted snapshots, pending changes, conflict copies, interrupted transfers and restore. Automatic background sync, physical-device validation, live cloud-provider checks, spoken dictation and VoiceOver testing remain open. Current local search uses an in-memory snapshot and manual refresh for external changes.
 
+Phase 3 implements the daily-use workflows on Apple platforms. The [validation record](phase-3.md) covers the synthetic daily-note comparison in Obsidian 1.13.7 and remaining gaps. The week of real work on a backed-up vault is still pending.
+
 ## What counts as a replacement
 
 A person can point Cairn at an existing vault, keep their folder structure and links, and switch back to Obsidian without exporting. Local use requires neither an account nor a server. Sync is a built-in option using a separate Cairn server. No particular community plugin is required for the first release.
