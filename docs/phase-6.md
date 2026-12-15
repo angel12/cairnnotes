@@ -71,9 +71,12 @@ manually. Existing files cannot be replaced by a create request.
 Connections identify a local configuration by its grant directory. Anyone able to
 use that configuration can submit proposals under the same name. macOS must permit
 the CLI to access both the selected folder and Cairn's local grant directory.
-The grant directory lives under the app's Application Support recovery area. It
-retains request text in plaintext, including rejected and undone changes, alongside
-the latest decision and timestamp. Reads are not logged. The records stay on this Mac.
+Cairn accepts only pending proposals from the grant directory. On the first decision,
+the Mac app saves the request and its status in a separate AgentDecisions directory
+under Application Support, then removes the incoming copy. Older preview files with
+decision fields in the incoming directory are reported as unreadable. Request text,
+including rejected and undone changes, remains in plaintext on this Mac. Reads are
+not logged. Protect the entire recovery area from independent filesystem access.
 
 ## Phase 6E · Semantic retrieval
 

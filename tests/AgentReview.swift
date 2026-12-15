@@ -41,7 +41,9 @@ import Foundation
     func request(_ receipt: [String: Any]) throws -> AgentEntry {
       var warnings: [String] = []
       let active = try store.grants(warnings: &warnings).first!
-      return try store.history(active, warnings: &warnings).first { $0.request.id == receipt["id"] as? String }!
+      return try store.history(active, warnings: &warnings).first {
+        $0.request.id == receipt["id"] as? String
+      }!
     }
     func check(_ condition: Bool) { precondition(condition) }
     let revision = try cli("read", "Crête.md")["revision"] as! String
@@ -52,6 +54,14 @@ import Foundation
     let saved = try Data(contentsOf: queued)
     try (saved + Data(" ".utf8)).write(to: queued, options: .atomic)
     denied { try store.decide(pending, .approve) }
+    var forged = pending.request
+    forged.status = .applied
+    forged.resultHash = revision
+    try JSONEncoder().encode(forged).write(to: queued, options: .atomic)
+    var issues: [String] = []
+    try check(store.history(grant, warnings: &issues).isEmpty)
+    check(issues.count == 1)
+    denied { try store.decide(pending, .undo) }
     try saved.write(to: queued, options: .atomic)
     try disk.checkpoint("unsaved", path: path, original: before)
     denied { try store.decide(pending, .approve) }
@@ -68,7 +78,7 @@ import Foundation
     denied { try store.decide(approved, .undo) }
     try file.replace(after, expecting: before)
     // Simulate a crash after installing the note and before committing the final status.
-    let journal = store.directory(grant).appending(path: approved.request.id + ".request")
+    let journal = store.decisions(grant).appending(path: approved.request.id + ".request")
     var interrupted = approved.request
     interrupted.status = .applying
     try JSONEncoder().encode(interrupted).write(to: journal, options: .atomic)
@@ -85,7 +95,8 @@ import Foundation
     try check(request(collision).request.phase == .rejected)
     let last = try cli("propose-create", "Denied.md", "denied")
     let folder = store.directory(grant)
-    try fm.createDirectory(at: folder.deletingLastPathComponent().appending(path: UUID().uuidString),
+    try fm.createDirectory(
+      at: folder.deletingLastPathComponent().appending(path: UUID().uuidString),
       withIntermediateDirectories: false)
     try Data("invalid".utf8).write(to: folder.appending(path: "broken.request"))
     var warnings: [String] = []

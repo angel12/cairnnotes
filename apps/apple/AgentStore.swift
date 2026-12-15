@@ -105,15 +105,23 @@
       guard fm.fileExists(atPath: base.path) else { return [] }
       return try fm.contentsOfDirectory(atPath: base.path)
         .filter { UUID(uuidString: $0) != nil }.compactMap { id in
-          do { return try load(id) }
-          catch {
+          do { return try load(id) } catch {
             warnings.append("Unreadable grant \(id) · \(error.localizedDescription)")
             return nil
           }
         }.sorted { $0.name < $1.name }
     }
 
-    private func entry(_ grant: AgentGrant, _ file: URL) throws -> AgentEntry {
+    // Incoming files are proposals only. Review decisions live outside the
+    // directory shared with the CLI and take precedence after an interruption.
+    func decisions(_ grant: AgentGrant) -> URL {
+      disk.state.appending(path: "AgentDecisions").appending(path: grant.id)
+    }
+
+    private func entry(_ grant: AgentGrant, _ name: String) throws -> AgentEntry {
+      let journal = decisions(grant).appending(path: name)
+      let reviewed = fm.fileExists(atPath: journal.path)
+      let file = reviewed ? journal : directory(grant).appending(path: name)
       let attrs = try fm.attributesOfItem(atPath: file.path)
       guard attrs[.type] as? FileAttributeType == .typeRegular,
         let size = attrs[.size] as? NSNumber, size.intValue < limit * 7
@@ -122,21 +130,28 @@
       let request = try JSONDecoder().decode(AgentRequest.self, from: data)
       guard UUID(uuidString: request.id) != nil, file.lastPathComponent == request.id + ".request"
       else { throw NoteError.unsafePath }
+      guard
+        reviewed
+          ? request.status != nil
+          : request.status == nil && request.updated == nil && request.resultHash == nil
+      else { throw VaultIssue("Unexpected review state in request.") }
       return AgentEntry(
         grant: grant, request: request, fingerprint: Data(SHA256.hash(data: data)),
         date: request.updated ?? attrs[.modificationDate] as? Date ?? .distantPast)
     }
 
     func history(_ grant: AgentGrant, warnings: inout [String]) throws -> [AgentEntry] {
-      try fm.contentsOfDirectory(at: directory(grant), includingPropertiesForKeys: nil)
-        .filter { $0.pathExtension == "request" }.compactMap { file in
-          do { return try entry(grant, file) }
-          catch {
-            warnings.append("Unreadable request \(file.lastPathComponent) · \(error.localizedDescription)")
-            return nil
-          }
+      var names = Set(try fm.contentsOfDirectory(atPath: directory(grant).path))
+      let journal = decisions(grant)
+      if fm.fileExists(atPath: journal.path) {
+        names.formUnion(try fm.contentsOfDirectory(atPath: journal.path))
+      }
+      return names.filter { $0.hasSuffix(".request") }.compactMap { name in
+        do { return try entry(grant, name) } catch {
+          warnings.append("Unreadable request \(name) · \(error.localizedDescription)")
+          return nil
         }
-        .sorted { $0.date > $1.date }
+      }.sorted { $0.date > $1.date }
     }
 
     private func hash(_ data: Data) -> String {
@@ -147,16 +162,24 @@
 
     func decide(_ reviewed: AgentEntry, _ decision: Decision) throws {
       let grant = try load(reviewed.grant.id)
-      let url = directory(grant).appending(path: reviewed.request.id + ".request")
-      let current = try entry(grant, url)
+      let name = reviewed.request.id + ".request"
+      let current = try entry(grant, name)
       guard current.fingerprint == reviewed.fingerprint, grant == reviewed.grant else {
         throw VaultIssue("The request or grant changed. Refresh and review it again.")
       }
       var request = current.request
       func save(_ status: AgentRequest.Status) throws {
+        let firstDecision = request.status == nil
         request.status = status
         request.updated = Date()
-        try JSONEncoder().encode(request).write(to: url, options: .atomic)
+        let folder = decisions(grant)
+        try fm.createDirectory(
+          at: folder, withIntermediateDirectories: true,
+          attributes: [.posixPermissions: 0o700])
+        try JSONEncoder().encode(request).write(to: folder.appending(path: name), options: .atomic)
+        if firstDecision {
+          _ = unlink(directory(grant).appending(path: name).path)
+        }
       }
       if decision == .reject, request.phase == .pending {
         try save(.rejected)
