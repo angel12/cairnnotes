@@ -378,7 +378,10 @@ proptest! {
                 prop_assert_eq!(&text, &link.target);
             }
         }
-        for pair in links.windows(2) {
+        prop_assert!(links.is_sorted_by_key(|link| link.start), "not in document order: {:?}", links);
+        let mut ordered: Vec<_> = links.iter().collect();
+        ordered.sort_by_key(|link| link.destination);
+        for pair in ordered.windows(2) {
             prop_assert!(
                 pair[0].destination + pair[0].destination_length <= pair[1].destination,
                 "overlapping destinations: {:?}", links

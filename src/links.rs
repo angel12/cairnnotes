@@ -25,8 +25,9 @@ pub struct NoteLink {
 
 /// Read inline and wiki destinations without matching code, YAML, or escaped brackets.
 ///
-/// Links are sorted by destination, and destination ranges never overlap, so
-/// callers can rewrite them in reverse order. Each destination range covers the
+/// Links are in document order, an outer link before an image nested in its
+/// text. Destination ranges never overlap, so a caller that sorts by
+/// destination can rewrite them in reverse order. Each destination range covers the
 /// link's own source text, which may contain escapes or entities that `target`
 /// has decoded. Reference-style links are not reported.
 #[uniffi::export]
@@ -188,8 +189,18 @@ fn locate(source: &str, link: OpenLink<'_>) -> Option<FoundLink> {
 /// syntax after the closing bracket and then checks it against the parser.
 fn inline_destination(raw: &str, text_end: usize, dest: &str) -> Option<Range<usize>> {
     // Text events cover escapes, code spans and nested links, so the first
-    // bracket after them closes the link text.
-    let close = text_end + raw.get(text_end..)?.find(']')?;
+    // `](` after them normally closes the link text. A wikilink-shaped text
+    // such as `[![[a.png]]](b.md)` leaves a stray bracket first, so try the
+    // next few as well. Each attempt reparses the tail, hence the cap.
+    raw.get(text_end..)?
+        .match_indices("](")
+        .take(4)
+        .find_map(|(at, _)| destination_after(raw, text_end + at, dest))
+}
+
+/// The destination that follows the `]` at `close`, if the rest of `raw` is
+/// exactly one destination and title for `dest`.
+fn destination_after(raw: &str, close: usize, dest: &str) -> Option<Range<usize>> {
     let tail = &raw[close + 1..];
     let body = tail.strip_prefix('(')?;
     let body = body.trim_start_matches([' ', '\t', '\n', '\r']);
@@ -283,9 +294,10 @@ fn bare_destination_len(body: &str) -> usize {
     body.len()
 }
 
-/// Sort links by destination and convert byte offsets to UTF-16 for Swift.
+/// Put links in document order, an outer link before the image inside it, and
+/// convert byte offsets to UTF-16 for Swift.
 fn to_utf16(source: &str, mut found: Vec<FoundLink>) -> Vec<NoteLink> {
-    found.sort_by_key(|link| link.destination.start);
+    found.sort_by_key(|link| link.range.start);
     let mut offsets: Vec<usize> = found
         .iter()
         .flat_map(|l| {

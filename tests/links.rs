@@ -82,10 +82,16 @@ fn destination_text(text: &str, link: &cairn::NoteLink) -> String {
 /// Destination ranges are what a rename rewrites positionally, so distinct
 /// links must never share or overlap one.
 fn assert_disjoint(links: &[cairn::NoteLink]) {
-    for pair in links.windows(2) {
+    assert!(
+        links.is_sorted_by_key(|link| link.start),
+        "not in document order: {links:?}"
+    );
+    let mut ordered: Vec<_> = links.iter().collect();
+    ordered.sort_by_key(|link| link.destination);
+    for pair in ordered.windows(2) {
         assert!(
             pair[0].destination + pair[0].destination_length <= pair[1].destination,
-            "overlapping or unsorted destinations: {links:?}"
+            "overlapping destinations: {links:?}"
         );
     }
 }
@@ -106,11 +112,29 @@ fn nested_image_destinations_are_distinct() {
         let links = note_links(text);
         assert_eq!(links.len(), 2, "{text}: {links:?}");
         assert_disjoint(&links);
-        assert!(links[0].embed && !links[1].embed);
-        assert_eq!(links[0].target, inner);
-        assert_eq!(links[1].target, outer);
-        assert_eq!(destination_text(text, &links[0]), inner);
-        assert_eq!(destination_text(text, &links[1]), outer);
+        // The outer link comes first, so a click on the image follows it.
+        assert!(!links[0].embed && links[1].embed);
+        assert_eq!(links[0].target, outer);
+        assert_eq!(links[1].target, inner);
+        assert_eq!(destination_text(text, &links[0]), outer);
+        assert_eq!(destination_text(text, &links[1]), inner);
+    }
+}
+
+#[test]
+fn wikilink_shaped_text_does_not_hide_the_destination() {
+    for (text, target) in [
+        ("[![[image.png]]](note.md)\n", "note.md"),
+        ("[![[Note|cap]]](note.md)\n", "note.md"),
+        ("[![[folder/Png.png]]](Note.md#H)\n", "Note.md#H"),
+    ] {
+        let links = note_links(text);
+        assert_disjoint(&links);
+        let link = links
+            .iter()
+            .find(|link| link.target == target)
+            .unwrap_or_else(|| panic!("{text}: {links:?}"));
+        assert_eq!(destination_text(text, link), target);
     }
 }
 
