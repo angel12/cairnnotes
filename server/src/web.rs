@@ -871,3 +871,21 @@ fn user(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "admin":r.get::<_,bool>(3)?,"blocked":r.get::<_,bool>(4)?,"created":r.get::<_,i64>(5)?}),
     )
 }
+
+#[cfg(test)]
+mod vendored {
+    use sha2::{Digest, Sha256};
+
+    /// SHA-256 of `server/web/qrcode.js`, recorded with its source in `server/web/VENDORED.md`.
+    const QRCODE_SHA256: &str = "79ec86f82856005b1c887905cfccfcfbec3821ca61c7fd5a952faa5f778f791c";
+
+    #[test]
+    fn qrcode_matches_the_recorded_upstream_release() {
+        let actual = crate::backup::hex(&Sha256::digest(include_str!("../web/qrcode.js")));
+        assert_eq!(
+            actual, QRCODE_SHA256,
+            "qrcode.js changed; update server/web/VENDORED.md and QRCODE_SHA256 together"
+        );
+        assert!(include_str!("../web/VENDORED.md").contains(QRCODE_SHA256));
+    }
+}
