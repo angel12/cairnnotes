@@ -328,6 +328,20 @@ pub fn add_owner(path: &Path, share: &str, token_hash: &str) -> Result<()> {
     Ok(())
 }
 
+/// Previous grants files kept beside the live one, newest first; older copies are pruned.
+const BACKUPS_KEPT: usize = 5;
+
+/// Removes a staged file unless it was put in place.
+struct Staged<'a>(Option<&'a Path>);
+
+impl Drop for Staged<'_> {
+    fn drop(&mut self) {
+        if let Some(path) = self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 fn replace_grants(grants_path: &Path, original: &[u8], remaining: &[Grant]) -> Result<String> {
     let mut bytes = serde_json::to_vec_pretty(remaining)?;
     bytes.push(b'\n');
@@ -347,18 +361,114 @@ fn replace_grants(grants_path: &Path, original: &[u8], remaining: &[Grant]) -> R
         file_stamp(now()),
         getrandom::u32().map_err(|e| anyhow::anyhow!("{e}"))?
     );
-    write_like(
-        &dir.join(format!("{name}.{stamp}.bak")),
-        original,
-        &metadata,
-    )?;
+    let backup_name = format!("{name}.{stamp}.bak");
+    let backup = dir.join(&backup_name);
     let temporary = dir.join(format!(".{name}.{stamp}.tmp"));
+    // Neither staged file outlives a failure; only a completed replacement keeps the backup.
+    let mut staged_temporary = Staged(Some(&temporary));
     write_like(&temporary, &bytes, &metadata)?;
     ensure!(fs::read(grants_path)? == original, "grants changed");
-    fs::rename(&temporary, grants_path).with_context(|| {
-        let _ = fs::remove_file(&temporary);
-        format!("replacing {}", grants_path.display())
-    })?;
+    let mut staged_backup = Staged(Some(&backup));
+    write_like(&backup, original, &metadata)?;
+    ensure!(fs::read(grants_path)? == original, "grants changed");
+    fs::rename(&temporary, grants_path)
+        .with_context(|| format!("replacing {}", grants_path.display()))?;
+    staged_temporary.0 = None;
+    staged_backup.0 = None;
     File::open(dir)?.sync_all()?;
-    Ok(format!("{name}.{stamp}.bak"))
+    prune_backups(dir, &name, &backup_name);
+    Ok(backup_name)
+}
+
+/// Keeps the newest `BACKUPS_KEPT` previous grants files, always including `keep`.
+/// Stamps sort chronologically, so name order is age order. Failures only leave extra copies.
+fn prune_backups(dir: &Path, name: &str, keep: &str) {
+    let prefix = format!("{name}.");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut older: Vec<String> = entries
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|file| {
+            file.as_str() != keep
+                && file.ends_with(".bak")
+                && file
+                    .strip_prefix(&prefix)
+                    .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+        })
+        .collect();
+    older.sort_unstable_by(|a, b| b.cmp(a));
+    for file in older.iter().skip(BACKUPS_KEPT - 1) {
+        let _ = fs::remove_file(dir.join(file));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn grant(share: char) -> Grant {
+        Grant {
+            share: share.to_string().repeat(32),
+            token_hash: share.to_string().repeat(64),
+            write: true,
+            folder_only: false,
+            owner: false,
+        }
+    }
+
+    fn files(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("cairn-access-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn rewrites_keep_a_bounded_number_of_backups() {
+        let dir = scratch("backups");
+        let path = dir.join("grants.json");
+        let mut grants = vec![grant('a')];
+        fs::write(&path, serde_json::to_vec(&grants).unwrap()).unwrap();
+        // An unrelated file that merely looks similar is never touched.
+        fs::write(dir.join("grants.json.notes.bak"), b"keep").unwrap();
+        let mut last = String::new();
+        for share in ['b', 'c', 'd', 'e', 'f', '0', '1', '2'] {
+            let original = fs::read(&path).unwrap();
+            grants.push(grant(share));
+            last = replace_grants(&path, &original, &grants).unwrap();
+        }
+        let names = files(&dir);
+        let backups: Vec<_> = names
+            .iter()
+            .filter(|n| n.ends_with(".bak") && n.as_str() != "grants.json.notes.bak")
+            .collect();
+        assert_eq!(backups.len(), BACKUPS_KEPT, "{names:?}");
+        assert!(names.contains(&last), "the newest backup is kept");
+        assert!(names.contains(&"grants.json.notes.bak".to_owned()));
+        assert!(!names.iter().any(|n| n.ends_with(".tmp")), "{names:?}");
+        assert_eq!(crate::load_grants(&path).unwrap(), grants);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_concurrent_change_leaves_no_staged_files() {
+        let dir = scratch("changed");
+        let path = dir.join("grants.json");
+        fs::write(&path, serde_json::to_vec(&vec![grant('a')]).unwrap()).unwrap();
+        let stale = serde_json::to_vec(&Vec::<Grant>::new()).unwrap();
+        let err = replace_grants(&path, &stale, &[grant('b')]).unwrap_err();
+        assert!(err.to_string().contains("grants changed"), "{err:#}");
+        assert_eq!(files(&dir), ["grants.json"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
