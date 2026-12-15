@@ -661,13 +661,28 @@ struct NoteView: View {
 
   func paste(_ bytes: Data) {
     guard !busy, !syncPending, original != nil else { return }
-    do {
-      let embed = try disk.paste(bytes, beside: path)
-      let name = String(embed.dropFirst(3).dropLast(2))
-      library.index.addAsset(
-        ((path as NSString).deletingLastPathComponent as NSString).appendingPathComponent(name))
-      editor.insert(embed)
-    } catch { status = error.localizedDescription }
+    status = "Adding image…"
+    let revision = library.editorRevision
+    Task { [disk, path, root] in
+      do {
+        // Converting and writing a large image must not block typing (#121).
+        let embed = try await Task.detached(priority: .userInitiated) {
+          guard let png = CairnTextView.pngData(bytes) else {
+            throw VaultIssue("This image format cannot be pasted.")
+          }
+          return try disk.paste(png, beside: path)
+        }.value
+        let name = String(embed.dropFirst(3).dropLast(2))
+        guard library.root == root else { return }
+        library.index.addAsset(
+          ((path as NSString).deletingLastPathComponent as NSString).appendingPathComponent(name))
+        guard library.selection == path, library.editorRevision == revision, !library.locked else {
+          status = "Image saved as " + name
+          return
+        }
+        editor.insert(embed)
+      } catch { status = error.localizedDescription }
+    }
   }
 
   func update(_ value: String) {

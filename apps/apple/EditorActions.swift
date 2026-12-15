@@ -1,4 +1,7 @@
 import SwiftUI
+import UniformTypeIdentifiers
+
+private let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
 
 #if os(macOS)
   final class CairnTextView: NSTextView {
@@ -20,11 +23,14 @@ import SwiftUI
       }
       super.paste(sender)
     }
+    /// PNG or TIFF bytes. `pngData` converts them off the main actor (#121).
     static func clipboardImage() -> Data? {
       let board = NSPasteboard.general
-      if let png = board.data(forType: .png) { return png }
-      guard let tiff = board.data(forType: .tiff) else { return nil }
-      return NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:])
+      return board.data(forType: .png) ?? board.data(forType: .tiff)
+    }
+    nonisolated static func pngData(_ bytes: Data) -> Data? {
+      if bytes.starts(with: pngSignature) { return bytes }
+      return NSBitmapImageRep(data: bytes)?.representation(using: .png, properties: [:])
     }
     override func mouseDown(with event: NSEvent) {
       let point = convert(event.locationInWindow, from: nil)
@@ -48,9 +54,21 @@ import SwiftUI
         textContainerInset = UIEdgeInsets(top: 20, left: side, bottom: 32, right: side)
       }
     }
+    /// PNG bytes, or another image format that `pngData` converts off the main
+    /// actor (#121).
     static func clipboardImage() -> Data? {
-      UIPasteboard.general.data(forPasteboardType: "public.png")
-        ?? UIPasteboard.general.image?.pngData()
+      let board = UIPasteboard.general
+      if let png = board.data(forPasteboardType: "public.png") { return png }
+      for type in board.types where UTType(type)?.conforms(to: .image) == true {
+        if let bytes = board.data(forPasteboardType: type), UIImage(data: bytes) != nil {
+          return bytes
+        }
+      }
+      return board.image?.pngData()
+    }
+    nonisolated static func pngData(_ bytes: Data) -> Data? {
+      if bytes.starts(with: pngSignature) { return bytes }
+      return UIImage(data: bytes)?.pngData()
     }
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
       if action == #selector(paste(_:)), isEditable, UIPasteboard.general.hasImages { return true }
