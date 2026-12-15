@@ -636,3 +636,31 @@ async fn health_needs_the_application_tables() {
     let reply = send(&app, Request::get("/healthz").body(Body::empty()).unwrap()).await;
     assert_eq!(reply.status, Status::SERVICE_UNAVAILABLE);
 }
+
+#[tokio::test]
+async fn invitation_labels_refuse_control_and_bidi_characters() {
+    let fixture = Fixture::new(&standard());
+    let app = fixture.router();
+    let mut version = 0;
+    for (label, status) in [
+        ("Phone", Status::NO_CONTENT),
+        ("Ana\u{202E}enohP", Status::BAD_REQUEST),
+        ("\u{2067}Laptop\u{2069}", Status::BAD_REQUEST),
+        ("Tab\there", Status::BAD_REQUEST),
+        ("Téléphone 山", Status::NO_CONTENT),
+    ] {
+        let id = format!("{:032x}", version + 1);
+        let change = json!({
+            "action": "invite", "id": id, "version": version, "label": label,
+            "role": "viewer", "ticket": hash(&format!("t{version}")), "wrapped": {id.clone(): bundle()},
+        });
+        assert_eq!(
+            send(&app, members("owner", Some(change))).await.status,
+            status,
+            "{label:?}"
+        );
+        if status == Status::NO_CONTENT {
+            version += 1;
+        }
+    }
+}

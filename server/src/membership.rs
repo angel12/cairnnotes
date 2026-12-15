@@ -116,6 +116,16 @@ pub struct Change {
     wrapped: Option<std::collections::BTreeMap<String, String>>,
 }
 
+/// Bidirectional embedding, override, isolate and mark characters. They are
+/// format characters, not controls, but let one member's label render like
+/// another's (for example in an owner's revoke dialog).
+fn bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 fn valid_hash(hash: &str) -> bool {
     hash.len() == 64
         && hash
@@ -208,7 +218,7 @@ fn handle(
                         .filter(|v| {
                             !v.trim().is_empty()
                                 && v.len() <= 100
-                                && !v.chars().any(char::is_control)
+                                && !v.chars().any(|c| c.is_control() || bidi_control(c))
                         })
                         .ok_or(Status::BAD_REQUEST)?;
                     let ticket = c
