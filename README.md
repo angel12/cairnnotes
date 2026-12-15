@@ -67,6 +67,8 @@ Refresh after external edits. The search index is rebuilt in memory and ignores 
 
 Run `./scripts/check.sh` for Rust checks, two-client convergence, fixture hashes and a forced-exit local recovery test. Use the recovery directory printed at the end with `python3 scripts/obsidian.py build/recovery.<id>/Vault --local` to verify the renamed link and pasted PNG in an isolated installation profile. This optional check expects Obsidian in /Applications.
 
+App-hosted tests use `@testable import`, so they run in the Debug configuration; the schemes pin it and Release keeps testability off. To exercise a Release build, add `ENABLE_TESTABILITY=YES` to that `xcodebuild` run rather than shipping it enabled.
+
 Run `./scripts/native.sh` for Mac tests or `./scripts/roundtrip.sh <simulator-UDID>` for paired Mac and mobile app-hosted tests. The latter starts the sample relay and a separate SQLite server, tests encrypted note and image exchange, and prints the output directory. Run `python3 scripts/obsidian.py build/roundtrip.<id>/Vault` to check the merged note. Add `--daily` to include seven generated daily notes from the same run.
 
 See the [roadmap](docs/roadmap.md), [architecture proposal](docs/architecture.md) and [Phase 0 experiments](docs/phase-zero.md).

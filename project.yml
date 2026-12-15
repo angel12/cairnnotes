@@ -74,6 +74,8 @@ schemes:
       targets:
         CairnMac: all
     test:
+      # App-hosted tests use @testable import, which needs testability; Release turns it off.
+      config: Debug
       environmentVariables:
         CAIRN_RELAY: "$(CAIRN_RELAY_URL)"
         CAIRN_TEST_PAIR: "$(CAIRN_PAIR_CONFIG)"
@@ -83,6 +85,8 @@ schemes:
       targets:
         CairnMobile: all
     test:
+      # App-hosted tests use @testable import, which needs testability; Release turns it off.
+      config: Debug
       environmentVariables:
         CAIRN_RELAY: "$(CAIRN_RELAY_URL)"
         CAIRN_TEST_PAIR: "$(CAIRN_PAIR_CONFIG)"
