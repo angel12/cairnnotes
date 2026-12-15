@@ -13,6 +13,8 @@ struct VaultIndex {
   var paths: [String] = []
   private var byName: [String: [String]] = [:]
   private var assetNames: [String: [String]] = [:]
+  private var tags: [String: Set<String>] = [:]
+  private var tasks: [String: Set<Bool>] = [:]
   private var incoming: [String: Set<String>] = [:]
   private var outgoing: [String: Set<String>] = [:]
   var restored: [String] = []
@@ -103,10 +105,66 @@ struct VaultIndex {
   }
 
   func search(_ query: String) -> [String] {
-    paths.filter {
-      $0.localizedCaseInsensitiveContains(query)
-        || text[$0]?.localizedCaseInsensitiveContains(query) == true
+    let terms = query.matches(of: #/(?:[^\s"]+|"[^"]*")+/#).map { match in
+      var token = String(match.output).replacingOccurrences(of: "\"", with: "")
+      let excluded = token.hasPrefix("-") && token.count > 1
+      if excluded { token.removeFirst() }
+      let parts = token.split(separator: ":", maxSplits: 1)
+      let key = parts.first?.lowercased() ?? ""
+      if parts.count == 2, ["file", "path", "content", "tag", "task"].contains(key) {
+        return (excluded, key, String(parts[1]))
+      }
+      return (excluded, "", token)
     }
+    return paths.filter { path in
+      terms.allSatisfy { excluded, key, value in
+        let body = text[path] ?? ""
+        let found: Bool
+        switch key {
+        case "file":
+          found = (path as NSString).lastPathComponent.localizedCaseInsensitiveContains(value)
+        case "path": found = path.localizedCaseInsensitiveContains(value)
+        case "content": found = body.localizedCaseInsensitiveContains(value)
+        case "tag":
+          let tag = value.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+          found = tags[path]?.contains { $0 == tag || $0.hasPrefix(tag + "/") } == true
+        case "task":
+          let checked = value.lowercased() == "done"
+          found =
+            (checked || value.lowercased() == "open")
+            && tasks[path]?.contains(checked) == true
+        default:
+          found =
+            path.localizedCaseInsensitiveContains(value)
+            || body.localizedCaseInsensitiveContains(value)
+        }
+        return found != excluded
+      }
+    }
+  }
+
+  private static func frontmatterTags(_ body: String) -> [String] {
+    guard body.hasPrefix("---\n") || body.hasPrefix("---\r\n") else { return [] }
+    var tags: [String] = []
+    var inList = false
+    for line in body.split(whereSeparator: \.isNewline).dropFirst() {
+      if line == "---" { return tags }
+      let values: Substring
+      if line.hasPrefix("tags:") {
+        values = line.dropFirst(5)
+        inList = true
+      } else if inList, line.trimmingCharacters(in: .whitespaces).hasPrefix("- ") {
+        values = line.drop(while: { $0.isWhitespace }).dropFirst()
+      } else {
+        inList = false
+        continue
+      }
+      let items = values.prefix(while: { $0 != "#" })
+      tags += items.split(separator: ",").map {
+        $0.trimmingCharacters(in: CharacterSet(charactersIn: " []\"'"))
+      }
+    }
+    return []
   }
 
   private static func nameKey(_ path: String) -> String {
@@ -134,6 +192,31 @@ struct VaultIndex {
 
   mutating func saved(path: String, body: String) {
     let parsed = noteLinks(source: body)
+    // Compute search metadata at index/save time, outside the search field's render loop.
+    var names = Set(Self.frontmatterTags(body).map { $0.lowercased() })
+    var states = Set<Bool>()
+    if body.contains("#") || body.contains("[ ]") || body.contains("[x]") || body.contains("[X]") {
+      let spans = markdownSpans(source: body)
+      var literals: [NSRange] = []
+      for span in spans {
+        switch span.style {
+        case .code, .metadata:
+          literals.append(NSRange(location: Int(span.start), length: Int(span.length)))
+        case .task(let checked): states.insert(checked)
+        default: break
+        }
+      }
+      var cursor = literals.startIndex
+      for match in body.matches(of: #/(?:^|\s)#([\p{L}\p{N}_/-]+)/#) {
+        let offset = NSRange(match.1.startIndex..<match.1.endIndex, in: body).location
+        while cursor < literals.count && NSMaxRange(literals[cursor]) <= offset { cursor += 1 }
+        if cursor == literals.count || literals[cursor].location > offset {
+          names.insert(match.1.lowercased())
+        }
+      }
+    }
+    tags[path] = names.isEmpty ? nil : names
+    tasks[path] = states.isEmpty ? nil : states
     text[path] = body
     links[path] = parsed
     let targets = Set(parsed.compactMap { target($0, from: path) }).subtracting([path])

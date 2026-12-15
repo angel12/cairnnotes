@@ -2,6 +2,9 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum VaultAction: String, Identifiable {
+  case reference = "Choose reference"
+  case quick = "Quick switcher"
+  case capture = "Daily notes and templates"
   case note = "New note"
   case folder = "New folder"
   case move = "Rename or move"
@@ -12,9 +15,17 @@ enum VaultAction: String, Identifiable {
 }
 
 @MainActor final class Library: ObservableObject {
+  @Published var capture = CaptureSettings() {
+    didSet { templates = capture.templates(in: index.paths) }
+  }
+  private(set) var templates: [String] = []
   @Published var index = VaultIndex()
   @Published var root: URL?
-  @Published var selection: String?
+  @Published var tabs: [String] = []
+  @Published var reference: String?
+  @Published var selection: String? {
+    didSet { trackTab(selection) }
+  }
   @Published var search = ""
   @Published var dirty = false
   @Published var loading = false
@@ -60,9 +71,17 @@ enum VaultAction: String, Identifiable {
         }.value
         scope?.stopAccessingSecurityScopedResource()
         scope = scoped ? url : nil
-        if root != url { syncMessage = nil }
+        if root != url {
+          syncMessage = nil
+          tabs = []
+          reference = nil
+        } else {
+          tabs.removeAll { !result.paths.contains($0) }
+          if let reference, !result.paths.contains(reference) { self.reference = nil }
+        }
         root = url
         index = result
+        capture = CaptureSettings.load(url)
         search = ""
         anchor = nil
         let choices = [preferred, result.restored.first, "Welcome.md", index.paths.first].compactMap
@@ -166,7 +185,9 @@ struct Workspace: View {
       .disabled(library.locked)
       .navigationTitle(library.root?.lastPathComponent ?? "Cairn")
       .navigationSplitViewColumnWidth(min: 240, ideal: 270, max: 400)
-      .searchable(text: $library.search, placement: .sidebar, prompt: "Search notes")
+      .searchable(
+        text: $library.search, placement: .sidebar, prompt: "Search notes, tag:, path:, task:"
+      )
       #if os(macOS)
         .safeAreaInset(edge: .bottom, spacing: 0) { sidebarBar }
       #else
@@ -185,11 +206,7 @@ struct Workspace: View {
       #endif
     } detail: {
       if let root = library.root, let path = library.selection, library.index.paths.contains(path) {
-        NoteView(
-          root: root, url: root.appending(path: path), path: path, library: library,
-          sample: root == library.demo && path == "Welcome.md", dirty: $library.dirty
-        )
-        .id(library.revision.uuidString + path)
+        NotePanes(library: library, root: root, path: path)
       } else {
         ContentUnavailableView {
           Label("No note selected", systemImage: "mountain.2")
@@ -204,6 +221,19 @@ struct Workspace: View {
         }
       }
     }
+    .background {
+      HStack {
+        Button("Next tab") { library.cycleTab(1) }.keyboardShortcut(
+          "]", modifiers: [.command, .shift])
+        Button("Previous tab") { library.cycleTab(-1) }.keyboardShortcut(
+          "[", modifiers: [.command, .shift])
+        Button("Quick switcher") { library.action = .quick }.keyboardShortcut("o")
+        Button("Open today’s note") { library.openToday() }.keyboardShortcut(
+          "d", modifiers: [.command, .shift])
+      }
+      .disabled(library.locked || library.root == nil || library.action != nil)
+      .frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
+    }
     .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
       do { library.open(try result.get(), report: true) } catch {
         library.error = error.localizedDescription
@@ -211,7 +241,11 @@ struct Workspace: View {
     }
     .task { if library.root == nil { library.open(library.demo) } }
     .sheet(item: $library.action, onDismiss: { prefix = "" }) { action in
-      if action == .sync, let root = library.root {
+      if action == .quick || action == .reference {
+        QuickSwitcher(library: library, reference: action == .reference)
+      } else if action == .capture {
+        CaptureSheet(library: library, settings: library.capture)
+      } else if action == .sync, let root = library.root {
         SyncSettings(library: library, root: root)
       } else {
         VaultSheet(
@@ -267,6 +301,12 @@ struct Workspace: View {
     Button("Open vault…", systemImage: "folder") { picking = true }
     Button("Sample vault", systemImage: "mountain.2") { library.open(library.demo) }
     if let root = library.root {
+      Divider()
+      Button("Quick switcher…", systemImage: "magnifyingglass") { library.action = .quick }
+      Button("Open today’s note", systemImage: "calendar") { library.openToday() }
+      Button("Daily notes and templates…", systemImage: "calendar.badge.clock") {
+        library.action = .capture
+      }
       Divider()
       Button("Private sync…", systemImage: "arrow.triangle.2.circlepath") { library.action = .sync }
       if let message = library.syncMessage { Text(message) }
@@ -327,6 +367,7 @@ struct VaultSheet: View {
   @ObservedObject var library: Library
   let action: VaultAction
   @State var name: String
+  @State private var template = ""
   @State private var plan: MovePlan?
   @Environment(\.dismiss) var dismiss
   var body: some View {
@@ -367,6 +408,14 @@ struct VaultSheet: View {
           TextField("Folder/Name", text: $name).onSubmit { submit() }
           Text("Use / for nested folders. Missing folders will be created.").foregroundStyle(
             .secondary)
+          if action == .note {
+            Picker("Template", selection: $template) {
+              Text("Blank note").tag("")
+              ForEach(library.templates, id: \.self) {
+                Text($0).tag($0)
+              }
+            }
+          }
           if let plan {
             Section {
               ForEach(plan.changes, id: \.path) { Label($0.path, systemImage: "link") }
@@ -412,7 +461,7 @@ struct VaultSheet: View {
       return
     }
     let selected = library.selection
-    library.perform { [plan, action, name] disk in
+    library.perform { [plan, action, name, template] disk in
       if let plan {
         try disk.move(plan)
         return plan.to
@@ -422,7 +471,7 @@ struct VaultSheet: View {
         return selected
       }
       let path = try VaultDisk.notePath(name)
-      try disk.create(path)
+      try disk.createNote(path, template: template, stamp: NoteStamp())
       return path
     }
   }

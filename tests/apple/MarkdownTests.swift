@@ -9,6 +9,34 @@ import XCTest
 #endif
 
 final class MarkdownTests: XCTestCase {
+  @MainActor func testFormattingCommandAndPropertyReplacement() throws {
+    let editor = EditorSession()
+    let source = "🌲 hello"
+    let selection = (source as NSString).range(of: "hello")
+    #if os(macOS)
+      editor.view.string = source
+      editor.view.setSelectedRange(selection)
+      let storage = try XCTUnwrap(editor.view.textStorage)
+    #else
+      editor.view.text = source
+      editor.view.selectedRange = selection
+      let storage = editor.view.textStorage
+    #endif
+    editor.wrap("==")
+    XCTAssertEqual(storage.string, "🌲 ==hello==")
+    let presentation = MarkdownPresentation()
+    presentation.render(storage, mode: .formatted, selection: nil)
+    let index = (storage.string as NSString).range(of: "hello").location
+    XCTAssertNotNil(storage.attribute(.backgroundColor, at: index, effectiveRange: nil))
+    presentation.render(storage, mode: .source, selection: nil)
+    XCTAssertNil(storage.attribute(.backgroundColor, at: index, effectiveRange: nil))
+    let header = "---\nstatus: done\n---\n"
+    editor.insert(header, at: NSRange(location: 0, length: 0))
+    XCTAssertEqual(storage.string, header + "🌲 ==hello==")
+    editor.insert("---\n---\n", at: NSRange(location: 0, length: header.utf16.count))
+    XCTAssertEqual(storage.string, "---\n---\n🌲 ==hello==")
+  }
+
   @MainActor func testEditAndSwitch() throws {
     let source = "# Heading\r\n\r\n🏔️ **bold** and *italic* [[North/Camp|Camp]]\r\n"
     let session = EditorSession()

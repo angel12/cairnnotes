@@ -180,6 +180,9 @@ enum EditorMode: String {
         #endif
         storage.addAttribute(.font, value: updated, range: subrange)
       }
+    case .highlight:
+      storage.addAttribute(
+        .backgroundColor, value: EditorColor.systemYellow.withAlphaComponent(0.38), range: range)
     case .strike:
       storage.addAttribute(
         .strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: range)

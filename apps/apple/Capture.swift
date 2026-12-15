@@ -1,0 +1,165 @@
+import Foundation
+import SwiftUI
+
+struct CaptureSettings: Equatable, Sendable {
+  var dailyFolder = "Daily"
+  var templateFolder = "Templates"
+  var dailyTemplate = ""
+
+  private static func key(_ root: URL) -> String {
+    "capture." + VaultDisk(root: root).state.lastPathComponent
+  }
+
+  static func load(_ root: URL, defaults: UserDefaults = .standard) -> Self {
+    guard let values = defaults.dictionary(forKey: key(root)) as? [String: String] else {
+      return Self()
+    }
+    return Self(
+      dailyFolder: values["daily"] ?? "Daily", templateFolder: values["templates"] ?? "Templates",
+      dailyTemplate: values["template"] ?? "")
+  }
+
+  func save(_ root: URL, defaults: UserDefaults = .standard) throws {
+    let disk = VaultDisk(root: root)
+    for folder in [dailyFolder, templateFolder] where !folder.isEmpty {
+      _ = try disk.file(folder + "/placeholder.md")
+    }
+    guard !templateFolder.isEmpty else { throw VaultIssue("Enter a templates folder.") }
+    defaults.set(
+      ["daily": dailyFolder, "templates": templateFolder, "template": dailyTemplate],
+      forKey: Self.key(root))
+  }
+
+  func templates(in paths: [String]) -> [String] {
+    let prefix = templateFolder + "/"
+    return paths.filter { $0.hasPrefix(prefix) }
+  }
+}
+
+struct NoteStamp: Sendable {
+  let day: String
+  let time: String
+
+  init(_ date: Date = Date(), zone: TimeZone = .current) {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = zone
+    let parts = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: date)
+    day = String(format: "%04d-%02d-%02d", parts.year!, parts.month!, parts.day!)
+    time = String(format: "%02d:%02d", parts.hour!, parts.minute!)
+  }
+
+  func path(in folder: String) -> String {
+    (folder.isEmpty ? "" : folder + "/") + day + ".md"
+  }
+
+  func render(_ source: String, for path: String) -> String {
+    let title = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
+    // One pass keeps placeholders in the title literal and leaves unknown syntax intact.
+    return source.replacing(#/\{\{(title|date|time)\}\}/#) { match in
+      switch match.1 {
+      case "title": title
+      case "date": day
+      default: time
+      }
+    }
+  }
+}
+
+extension VaultDisk {
+  func createNote(_ path: String, template: String, stamp: NoteStamp, fallback: String = "") throws
+  {
+    let text: String
+    if template.isEmpty {
+      text = fallback
+    } else {
+      guard let source = String(data: try file(template).read(), encoding: .utf8) else {
+        throw NoteError.invalidText
+      }
+      text = stamp.render(source, for: path)
+    }
+    try installNew(path, data: Data(text.utf8))
+  }
+
+  func dailyNote(_ settings: CaptureSettings, stamp: NoteStamp) throws -> String {
+    let path = stamp.path(in: settings.dailyFolder)
+    let note = try file(path)
+    if !FileManager.default.fileExists(atPath: note.url.path) {
+      do {
+        try createNote(
+          path, template: settings.dailyTemplate, stamp: stamp, fallback: "# " + stamp.day + "\n\n")
+      } catch CocoaError.fileWriteFileExists {
+        // Another window created today's note first. Read that file below.
+      }
+    }
+    guard String(data: try note.read(), encoding: .utf8) != nil else { throw NoteError.invalidText }
+    return path
+  }
+}
+
+extension Library {
+  func openToday() {
+    guard !locked, root != nil else { return }
+    let stamp = NoteStamp()
+    let settings = capture
+    let path = stamp.path(in: settings.dailyFolder)
+    let matches = index.paths.filter { $0.caseInsensitiveCompare(path) == .orderedSame }
+    if matches.contains(path) {
+      navigate(path)
+    } else if matches.count > 1 {
+      error = "Multiple notes match " + path
+    } else if let existing = matches.first {
+      navigate(existing)
+    } else {
+      perform { try $0.dailyNote(settings, stamp: stamp) }
+    }
+  }
+}
+
+struct CaptureSheet: View {
+  @ObservedObject var library: Library
+  @State var settings: CaptureSettings
+  @State private var error: String?
+  private var templates: [String] { settings.templates(in: library.index.paths) }
+
+  var body: some View {
+    NavigationStack {
+      Form {
+        Section("Daily notes") {
+          TextField("Daily folder", text: $settings.dailyFolder, prompt: Text("Vault root"))
+          Text("Today · " + NoteStamp().path(in: settings.dailyFolder)).foregroundStyle(.secondary)
+          Picker("Starting template", selection: $settings.dailyTemplate) {
+            Text("Date heading").tag("")
+            ForEach(templates, id: \.self) { Text($0).tag($0) }
+            if !settings.dailyTemplate.isEmpty && !templates.contains(settings.dailyTemplate) {
+              Text("Missing · " + settings.dailyTemplate).tag(settings.dailyTemplate)
+            }
+          }
+        }
+        Section("Templates") {
+          TextField("Templates folder", text: $settings.templateFolder)
+            .onChange(of: settings.templateFolder) { _, _ in settings.dailyTemplate = "" }
+          Text(
+            "Save a Markdown note in this folder. Use {{title}}, {{date}} and {{time}} for the note name, local date and time."
+          ).foregroundStyle(.secondary)
+        }
+        if let error { Text(error).foregroundStyle(.red) }
+      }
+      .formStyle(.grouped)
+      .navigationTitle("Daily notes and templates")
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) { Button("Cancel") { library.action = nil } }
+        ToolbarItem(placement: .confirmationAction) {
+          Button("Save") {
+            guard let root = library.root else { return }
+            do {
+              try settings.save(root)
+              library.capture = settings
+              library.action = nil
+            } catch { self.error = error.localizedDescription }
+          }
+        }
+      }
+    }
+    .frame(minWidth: 310, minHeight: 380)
+  }
+}

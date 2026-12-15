@@ -1,4 +1,5 @@
 """Open only a verified synthetic round-trip result under a disposable Obsidian profile."""
+import base64
 import json
 import re
 from pathlib import Path
@@ -37,6 +38,23 @@ with tempfile.TemporaryDirectory() as temp:
     vault = work / "Vault"
     shutil.copytree(fixture, vault)
     (vault / "Welcome.md").write_bytes(merged)
+    if "--daily" in sys.argv:
+        # Accept only the seven fixed test cases, never arbitrary vault content.
+        log = (source.parent / "mac.log").read_bytes()
+        daily = vault / "Daily"
+        daily.mkdir()
+        for n in range(1, 8):
+            day = f"2026-01-0{n}"
+            marker = f"CAIRN_DAILY {day} ".encode()
+            encoded, = [line[len(marker):] for line in log.splitlines() if line.startswith(marker)]
+            data = base64.b64decode(encoded, validate=True)
+            expected_note = (f"---\ntags: [cairn/trial]\nday: {day}\ndone: true\n---\n"
+                             f"# {day}\n\n- [x] ==Review== [[Welcome]]\n").encode()
+            if data != expected_note:
+                raise ValueError("Unexpected daily note")
+            (daily / f"{day}.md").write_bytes(data)
+            tokens.append(day.encode())
+        tokens.append(b"cairn/trial")
     if local:
         moved = Path("Routes/Base camp.md")
         assert (source / moved).read_bytes() == (fixture / "North/Camp.md").read_bytes().replace(
