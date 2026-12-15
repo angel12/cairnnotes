@@ -540,6 +540,30 @@ final class VaultTests: XCTestCase {
     XCTAssertEqual(try disk.file("Welcome.md").read(), Data("replacement".utf8))
   }
 
+  @MainActor func testCompositionEndingWithoutAnotherEditRetriesAutosave() async throws {
+    let disk = try fixture()
+    let library = Library()
+    let path = "Welcome.md"
+    let file = try disk.file(path)
+    let before = Data("first line\nsecond line".utf8)
+    let after = Data("peer line\nsecond line".utf8)
+    try file.replace(before, expecting: file.read())
+    library.root = disk.root
+    library.incomingNote = (path, before, after)
+    var composing = true
+    var saved: Data?
+    library.stageDraft(
+      DraftPipeline(), disk: disk, path: path, original: before, text: "first line\nlocal line",
+      canRebase: { !composing }
+    ) { data, _, _ in saved = data }
+    try file.replace(after, expecting: before)
+    XCTAssertFalse(library.autosave())
+    composing = false
+    for _ in 0..<50 where library.dirty { try await Task.sleep(for: .milliseconds(20)) }
+    XCTAssertEqual(saved, Data("peer line\nlocal line".utf8))
+    XCTAssertFalse(library.dirty)
+  }
+
   func testSyncIndexOnlyListsDraftsWithOutstandingEdits() throws {
     let disk = try fixture()
     let file = try disk.file("Welcome.md")

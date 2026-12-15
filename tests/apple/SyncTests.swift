@@ -339,6 +339,26 @@ final class SyncTests: XCTestCase {
     let settled = try await remote.preview()
     XCTAssertEqual(settled.plan.output["New.md"], merged)
     XCTAssertFalse(lockedDuringUpload)
+    // Publish both a local addition and an incoming change, then type again
+    // before installation. Reopening must recognize our own published file.
+    try await remote.apply(settled.plan)
+    try Data("incoming".utf8).write(to: remoteVault.appending(path: "Peer.md"))
+    try await remote.apply(remote.preview().plan)
+    let extra = vault.appending(path: "Added.md")
+    try Data("first".utf8).write(to: extra)
+    let publisher = try await VaultSync.connect(root: vault, scope: "", pair: pair)
+    let mixed = try await publisher.preview(automatic: true)
+    XCTAssertTrue(mixed.plan.uploads)
+    XCTAssertTrue(mixed.liveSafe)
+    let deferred = try await publisher.apply(mixed.plan) { false }
+    XCTAssertEqual(deferred, .deferred)
+    try Data("second".utf8).write(to: extra)
+    let restarted = try await VaultSync.connect(root: vault, scope: "", pair: pair)
+    let retry = try await restarted.preview(automatic: true)
+    XCTAssertTrue(retry.liveSafe)
+    XCTAssertEqual(retry.plan.output["Added.md"], Data("second".utf8))
+    XCTAssertEqual(retry.plan.output["Peer.md"], Data("incoming".utf8))
+    try await restarted.apply(retry.plan) { true }
     try FileManager.default.removeItem(at: vault.appending(path: "New.md"))
     await library.watchShares(vault, once: true)
     XCTAssertTrue(library.syncMessage?.hasPrefix("Review changes") == true)

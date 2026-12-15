@@ -256,7 +256,7 @@ struct SyncFolder: Sendable {
   }
 
   @discardableResult
-  func install(_ plan: SyncPlan, automatic: Bool = false) throws -> Bool {
+  func install(_ plan: SyncPlan, automatic: Bool = false, openPath: String? = nil) throws -> Bool {
     let output = plan.output
     guard try scan() == plan.local else {
       if automatic { return false }
@@ -264,14 +264,27 @@ struct SyncFolder: Sendable {
     }
     try checkDestinations(plan.result)
     var wroteFiles = false
+    var handled: String?
     do {
+      // Compare the open note before any other writes so a racing autosave
+      // can defer the whole install without leaving a partial transaction.
+      if let openPath, let before = plan.local[openPath], before != output[openPath] {
+        try validate()
+        if let after = output[openPath] {
+          try disk.file(openPath).replace(after, expecting: before)
+        } else {
+          try vault.trash(folder.isEmpty ? openPath : folder + "/" + openPath, expecting: before)
+        }
+        handled = openPath
+        wroteFiles = true
+      }
       // Retire old names before creating new ones, including case-only moves.
-      for (path, bytes) in plan.local where output[path] == nil {
+      for (path, bytes) in plan.local where path != handled && output[path] == nil {
         try validate()
         try vault.trash(folder.isEmpty ? path : folder + "/" + path, expecting: bytes)
         wroteFiles = true
       }
-      for (path, bytes) in output where plan.local[path] != bytes {
+      for (path, bytes) in output where path != handled && plan.local[path] != bytes {
         try validate()
         if let before = plan.local[path] {
           try disk.file(path).replace(bytes, expecting: before)
@@ -360,6 +373,12 @@ actor VaultSync {
   }
 
   private var baseline: URL { state.appending(path: "applied.json") }
+  private struct DeferredBase: Codable {
+    let applied: UUID
+    let published: UUID
+    let files: [SyncRevision]
+  }
+  private var deferredBase: URL { state.appending(path: "deferred-base.bin") }
   private var journal: URL { state.appending(path: "pending.bin") }
 
   /// Anchor collaboration to an installed revision, never a pending restore.
@@ -389,6 +408,24 @@ actor VaultSync {
       throw SyncFault.invalidConfiguration
     }
     try sealed.write(to: journal, options: VaultDisk.privateWrite)
+  }
+
+  private func deferInstall(_ plan: SyncPlan) throws -> ApplyResult {
+    if plan.uploads {
+      // The server accepted our own edits. Compare the next disk scan with
+      // the bytes we published from, retaining their IDs across app restarts.
+      let applied = try JSONDecoder().decode(UUID.self, from: Data(contentsOf: baseline))
+      let files = try plan.local.map { path, bytes in
+        guard let id = plan.localIDs?[path] else { throw SyncFault.invalidResponse }
+        return SyncRevision(fileID: id, path: path, bytes: bytes)
+      }
+      let base = DeferredBase(applied: applied, published: plan.target, files: files)
+      let sealed = try AES.GCM.seal(JSONEncoder().encode(base), using: key)
+      guard let data = sealed.combined else { throw SyncFault.invalidConfiguration }
+      try data.write(to: deferredBase, options: VaultDisk.privateWrite)
+    }
+    try FileManager.default.removeItem(at: journal)
+    return .deferred
   }
 
   private func refresh() async throws {
@@ -440,10 +477,22 @@ actor VaultSync {
       }
       plan = pending.recovery(local)
     } else {
-      let base = try await archive.files(applied)
+      var base = try await archive.files(applied)
       let remote = applied == latest ? base : try await archive.files(latest)
+      var deferred = false
+      if FileManager.default.fileExists(atPath: deferredBase.path) {
+        let box = try AES.GCM.SealedBox(combined: Data(contentsOf: deferredBase))
+        let saved = try JSONDecoder().decode(DeferredBase.self, from: AES.GCM.open(box, using: key))
+        if saved.applied == applied {
+          guard archive.history.contains(where: { $0.id == saved.published }) else {
+            throw SyncFault.historyChanged
+          }
+          base = saved.files
+          deferred = true
+        }
+      }
       var history: LiveHistory?
-      if coedit, let applied, let liveKey, access == .editor {
+      if coedit, !deferred, let applied, let liveKey, access == .editor {
         history = LiveHistory(share: share, key: liveKey, state: state, version: applied)
       }
       var actions: (Set<String>, [String: String]) = ([], [:])
@@ -502,7 +551,7 @@ actor VaultSync {
 
   @discardableResult
   func apply(
-    _ plan: SyncPlan, canInstallAutomatically: (@MainActor @Sendable () -> Bool)? = nil
+    _ plan: SyncPlan, openPath: String? = nil, canInstallAutomatically: (@MainActor @Sendable () -> Bool)? = nil
   ) async throws -> ApplyResult {
     let lock = try acquire()
     defer { Darwin.close(lock) }
@@ -524,15 +573,11 @@ actor VaultSync {
     }
     let writesFiles = plan.local != plan.output
     if writesFiles, let canInstallAutomatically, !(await canInstallAutomatically()) {
-      // No local install has started. Reconcile from the existing baseline on
-      // the next pass, including any snapshot we just published.
-      try FileManager.default.removeItem(at: journal)
-      return .deferred
+      return try deferInstall(plan)
     }
     if writesFiles || canInstallAutomatically == nil {
-      guard try folder.install(plan, automatic: canInstallAutomatically != nil) else {
-        try FileManager.default.removeItem(at: journal)
-        return .deferred
+      guard try folder.install(plan, automatic: canInstallAutomatically != nil, openPath: openPath) else {
+        return try deferInstall(plan)
       }
     } else {
       // The published snapshot describes the bytes captured at preview. An edit
@@ -541,6 +586,9 @@ actor VaultSync {
     }
     try JSONEncoder().encode(plan.target).write(to: baseline, options: VaultDisk.privateWrite)
     try FileManager.default.removeItem(at: journal)
+    if FileManager.default.fileExists(atPath: deferredBase.path) {
+      try FileManager.default.removeItem(at: deferredBase)
+    }
     return writesFiles ? .installed : .noLocalWrites
   }
 

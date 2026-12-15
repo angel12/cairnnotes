@@ -63,13 +63,13 @@ enum VaultAction: String, Identifiable {
   @Published var reference: String?
   @Published private(set) var selection: String? {
     didSet {
-      if oldValue != selection { inkJump = nil }
+      if oldValue != selection { inkJump = nil; incomingNote = nil }
       trackTab(selection)
     }
   }
   @Published var search = ""
   @Published var dirty = false {
-    didSet { if !dirty { activeDraft = nil } }
+    didSet { if !dirty { activeDraft = nil; rebaseRetry?.cancel(); rebaseRetry = nil } }
   }
   private struct PendingEdit {
     let pipeline: DraftPipeline
@@ -82,6 +82,7 @@ enum VaultAction: String, Identifiable {
   }
   // Only rebase an editor buffer across the exact replacement made by sync.
   var incomingNote: (path: String, before: Data, after: Data)?
+  private var rebaseRetry: Task<Void, Never>?
   private var activeDraft: PendingEdit?
   private(set) var resumeLiveSyncAt = ContinuousClock.now
 
@@ -94,6 +95,8 @@ enum VaultAction: String, Identifiable {
     canRebase: @escaping () -> Bool = { true },
     completion: @escaping (Data?, [NoteLink], String) -> Void
   ) {
+    rebaseRetry?.cancel()
+    rebaseRetry = nil
     resumeLiveSyncAt = .now.advanced(by: .seconds(5))
     activeDraft = PendingEdit(
       pipeline: pipeline, disk: disk, path: path, original: original, text: text,
@@ -127,6 +130,16 @@ enum VaultAction: String, Identifiable {
         else { throw NoteError.changed }
         guard edit.canRebase() else {
           try edit.pipeline.flush()
+          if rebaseRetry == nil {
+            rebaseRetry = Task { [weak self] in
+              while !edit.canRebase() {
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+              }
+              guard !Task.isCancelled else { return }
+              self?.rebaseRetry = nil
+              self?.autosave()
+            }
+          }
           return false
         }
         guard let merged = mergeMarkdown(base: base, local: text, remote: remote)

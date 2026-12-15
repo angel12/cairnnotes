@@ -158,6 +158,7 @@ struct NoteView: View {
         editor.applyLiveText(text)
       else { return }
       self.original = Data(text.utf8)
+      if library.incomingNote?.path == path { library.incomingNote = nil }
       bodyText = text
       links = library.index.links[path] ?? []
       recount()
@@ -659,12 +660,16 @@ struct NoteView: View {
     ) {
       [base = $original, parsed = $links, message = $status] saved, links, status in
       if let saved {
-        base.wrappedValue = saved
-        if !saved.elementsEqual(value.utf8), let merged = String(data: saved, encoding: .utf8),
-          editor.applyLiveText(merged) {
+        if !saved.elementsEqual(value.utf8), let merged = String(data: saved, encoding: .utf8) {
+          guard editor.applyLiveText(merged) else {
+            library.incomingNote = (path, original, saved)
+            pendingIndexRevision = UUID()
+            return
+          }
           bodyText = merged
           recount()
         }
+        base.wrappedValue = saved
       }
       parsed.wrappedValue = links
       message.wrappedValue = status

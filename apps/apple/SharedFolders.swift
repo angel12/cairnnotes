@@ -213,17 +213,22 @@ extension Library {
             try entry.checkFolder(vault)
             syncProgress = (Double(index) + 0.5) / Double(entries.count)
             syncMessage = "Syncing " + label + " · \(preview.plan.changes.count) changes"
-            let result = try await client.apply(preview.plan) {
-              guard allowed(), self.canSync(vault), self.revision == current,
+            let selectionAtPreview = selection
+            let prefix = entry.folder.isEmpty ? "" : entry.folder + "/"
+            let openPath = selectionAtPreview.flatMap {
+              $0.hasPrefix(prefix) ? String($0.dropFirst(prefix.count)) : nil
+            }
+            let result = try await client.apply(preview.plan, openPath: openPath) {
+              guard allowed(), self.canSync(vault), self.selection == selectionAtPreview, self.revision == current,
                 self.syncGeneration == generation, SavedPair.generation == snapshot
               else { return false }
-              let prefix = entry.folder.isEmpty ? "" : entry.folder + "/"
-              if let path = self.selection, path.hasPrefix(prefix) {
-                let name = String(path.dropFirst(prefix.count))
+              if let path = selectionAtPreview, let name = openPath {
                 if let before = preview.plan.local[name],
                   let after = preview.plan.result.first(where: { $0.path == name })?.bytes,
                   before != after {
-                  self.incomingNote = (path, before, after)
+                  let prior = self.incomingNote
+                  let original = prior?.path == path && prior?.after == before ? prior?.before : nil
+                  self.incomingNote = (path, original ?? before, after)
                 }
               }
               return true
@@ -235,7 +240,11 @@ extension Library {
               })
               didInstallSync(vault, moves: moves)
             }
-            guard root == vault, SavedPair.generation == snapshot else { return }
+            guard root == vault else { return }
+            guard SavedPair.generation == snapshot else {
+              awaitingSync = true
+              break
+            }
             guard result != .deferred else {
               automaticSyncResults[entry.folder] = "Awaiting sync"
               awaitingSync = true
