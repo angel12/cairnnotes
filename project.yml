@@ -5,7 +5,7 @@ options:
     printf '#include? "%s/.config/cairn/mac-signing.xcconfig"\n' "$HOME" > Generated/CairnMac.xcconfig
 settings:
   base:
-    PRODUCT_BUNDLE_IDENTIFIER: com.cairnnotes.phasezero
+    PRODUCT_BUNDLE_IDENTIFIER: com.cairnnotes.app
     PRODUCT_NAME: Cairn
     GENERATE_INFOPLIST_FILE: YES
     SWIFT_VERSION: "5.0"
@@ -55,7 +55,7 @@ targets:
       path: Generated/CairnMobile-Info.plist
       properties:
         UIBackgroundModes: [fetch]
-        BGTaskSchedulerPermittedIdentifiers: [com.cairnnotes.phasezero.refresh]
+        BGTaskSchedulerPermittedIdentifiers: [com.cairnnotes.app.refresh]
         NSLocalNetworkUsageDescription: Connect to your Cairn sync server on the local network.
         NSCameraUsageDescription: Scan a Cairn pairing code to connect this device.
     settings:
@@ -72,7 +72,7 @@ targets:
       - target: CairnMac
     settings:
       PRODUCT_NAME: MacTests
-      PRODUCT_BUNDLE_IDENTIFIER: com.cairnnotes.phasezero.mactests
+      PRODUCT_BUNDLE_IDENTIFIER: com.cairnnotes.app.mactests
       TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Cairn.app/Contents/MacOS/Cairn"
       BUNDLE_LOADER: "$(TEST_HOST)"
   MobileTests:
@@ -87,7 +87,7 @@ targets:
       - target: CairnMobile
     settings:
       PRODUCT_NAME: MobileTests
-      PRODUCT_BUNDLE_IDENTIFIER: com.cairnnotes.phasezero.mobiletests
+      PRODUCT_BUNDLE_IDENTIFIER: com.cairnnotes.app.mobiletests
       TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Cairn.app/Cairn"
       BUNDLE_LOADER: "$(TEST_HOST)"
 schemes:

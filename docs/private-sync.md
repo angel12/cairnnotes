@@ -16,6 +16,17 @@ The app uses the volume identifier, file number and creation time to recognize a
 
 The app stores multiple non-overlapping folder connections per vault. A whole-vault connection must stand alone. **Disconnect device** removes the selected connection from Keychain and leaves files and encrypted history in place. Server access continues until the administrator revokes that token. Keep a separate backup of any unshared edits.
 
+### Moving from the `com.cairnnotes.phasezero` builds
+
+Builds before this change used the bundle identifier `com.cairnnotes.phasezero`. The apps now use `com.cairnnotes.app`, and macOS and iOS treat that as a different app. The new app starts without the old app's settings, recent vaults, saved workspaces, sync connections or signed-in account. Notes and attachments in your vault folders are not affected.
+
+Before installing the new build:
+
+1. Sync every device and resolve any pending review.
+2. Open any recovered copies you still need and save them into the vault. On Mac the old ones remain in `~/Library/Containers/com.cairnnotes.phasezero/Data/Library/Application Support/Recovery` until you delete that folder. On iPhone and iPad they are removed with the old app.
+
+After installing it, open each vault again, pair each device again and sign in to the server again. Then delete the old app. The server keeps the old device tokens until an administrator revokes them.
+
 ### Conflicts, deletion and restore
 
 - A missing local file normally downloads again. To deliberately propagate a deletion, enable **Publish locally missing files as deletions** for that preview. Check each deletion before applying. Missing folders, unreadable entries, symlinks and detected cloud placeholders stop sync. A provider can still silently omit files.
