@@ -56,11 +56,19 @@ struct VaultIndex {
   var tree: [VaultNode] = []
 
   init() {}
-  init(_ disk: VaultDisk) throws {
+  init(_ disk: VaultDisk, recoverDrafts: Bool = true) throws {
     drawingDisk = disk
-    disk.finishMove(warnings: &warnings)
+    if recoverDrafts { disk.finishMove(warnings: &warnings) }
     var unreadable = Set<String>()
     for draft in disk.drafts(warnings: &warnings, unreadable: { unreadable.insert($0) }) {
+      if !recoverDrafts {
+        // A checkpoint can outlive the save it protected. Only outstanding
+        // bytes require review. Leave the recovery files to their owner.
+        if (try? disk.file(draft.path).read()) != Data(draft.body.utf8) {
+          drafts.append(draft)
+        }
+        continue
+      }
       do {
         let path = try disk.recover(draft)
         restored.append(path)

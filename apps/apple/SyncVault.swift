@@ -34,6 +34,12 @@ struct SyncFileAction: Codable, Sendable {
   let baseline: UUID
   let from: String
   let to: String?
+  var nextBaseline: UUID? = nil
+
+  struct Transition: Codable {
+    let from: UUID
+    let to: UUID
+  }
 
   static func directory(root: URL, scope: String, pair: SyncPair, storage: URL? = nil) throws -> URL {
     let location =
@@ -48,8 +54,13 @@ struct SyncFileAction: Codable, Sendable {
   }
 
   static func record(in state: URL, from: String, to: String?) throws {
+    // Read the upload marker first. If it has already been retired, the
+    // baseline read below sees the committed revision.
+    let transitionURL = state.appending(path: "upload-transition.json")
+    let transition = try? JSONDecoder().decode(Transition.self, from: Data(contentsOf: transitionURL))
     let version = try JSONDecoder().decode(UUID.self, from: Data(contentsOf: state.appending(path: "applied.json")))
-    let item = Self(baseline: version, from: digest(from), to: to.map(digest))
+    let item = Self(baseline: version, from: digest(from), to: to.map(digest),
+      nextBaseline: transition?.from == version ? transition?.to : nil)
     try JSONEncoder().encode(item).write(to: state.appending(path: "action-" + item.from), options: .atomic)
   }
 
@@ -67,7 +78,7 @@ struct SyncFileAction: Codable, Sendable {
         let url = state.appending(path: "action-" + path)
         guard FileManager.default.fileExists(atPath: url.path) else { break }
         let action = try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
-        guard action.from == path, action.baseline == baseline else { break }
+        guard action.from == path, action.baseline == baseline || action.nextBaseline == baseline else { break }
         guard let next = action.to else { trashed.insert(file.path); break }
         if let destination = destinations[next] {
           moved[file.path] = destination
@@ -255,24 +266,51 @@ struct SyncFolder: Sendable {
     }
   }
 
-  func install(_ plan: SyncPlan) throws {
+  @discardableResult
+  func install(_ plan: SyncPlan, automatic: Bool = false, openPath: String? = nil) throws -> Bool {
     let output = plan.output
-    guard try scan() == plan.local else { throw NoteError.changed }
+    guard try scan() == plan.local else {
+      if automatic { return false }
+      throw NoteError.changed
+    }
     try checkDestinations(plan.result)
-    // Retire old names before creating new ones, including case-only moves.
-    for (path, bytes) in plan.local where output[path] == nil {
-      try validate()
-      try vault.trash(folder.isEmpty ? path : folder + "/" + path, expecting: bytes)
-    }
-    for (path, bytes) in output where plan.local[path] != bytes {
-      try validate()
-      if let before = plan.local[path] {
-        try disk.file(path).replace(bytes, expecting: before)
-      } else {
-        try disk.installNew(path, data: bytes)
+    var wroteFiles = false
+    var handled: String?
+    do {
+      // Compare the open note before any other writes so a racing autosave
+      // can defer the whole install without leaving a partial transaction.
+      if let openPath, let before = plan.local[openPath], before != output[openPath] {
+        try validate()
+        if let after = output[openPath] {
+          try disk.file(openPath).replace(after, expecting: before)
+        } else {
+          try vault.trash(folder.isEmpty ? openPath : folder + "/" + openPath, expecting: before)
+        }
+        handled = openPath
+        wroteFiles = true
       }
+      // Retire old names before creating new ones, including case-only moves.
+      for (path, bytes) in plan.local where path != handled && output[path] == nil {
+        try validate()
+        try vault.trash(folder.isEmpty ? path : folder + "/" + path, expecting: bytes)
+        wroteFiles = true
+      }
+      for (path, bytes) in output where path != handled && plan.local[path] != bytes {
+        try validate()
+        if let before = plan.local[path] {
+          try disk.file(path).replace(bytes, expecting: before)
+        } else {
+          try disk.installNew(path, data: bytes)
+        }
+        wroteFiles = true
+      }
+    } catch NoteError.changed where automatic && !wroteFiles {
+      return false
     }
-    guard try scan() == output else { throw NoteError.changed }
+    // Every replacement checked its own original bytes. A later autosave is
+    // the next local revision and must not invalidate a completed install.
+    if !automatic, try scan() != output { throw NoteError.changed }
+    return true
   }
 }
 
@@ -346,6 +384,12 @@ actor VaultSync {
   }
 
   private var baseline: URL { state.appending(path: "applied.json") }
+  private struct DeferredBase: Codable {
+    let applied: UUID
+    let published: UUID
+    let files: [SyncRevision]
+  }
+  private var deferredBase: URL { state.appending(path: "deferred-base.bin") }
   private var journal: URL { state.appending(path: "pending.bin") }
 
   /// Anchor collaboration to an installed revision, never a pending restore.
@@ -375,6 +419,24 @@ actor VaultSync {
       throw SyncFault.invalidConfiguration
     }
     try sealed.write(to: journal, options: VaultDisk.privateWrite)
+  }
+
+  private func deferInstall(_ plan: SyncPlan) throws -> ApplyResult {
+    if plan.uploads {
+      // The server accepted our own edits. Compare the next disk scan with
+      // the bytes we published from, retaining their IDs across app restarts.
+      let applied = try JSONDecoder().decode(UUID.self, from: Data(contentsOf: baseline))
+      let files = try plan.local.map { path, bytes in
+        guard let id = plan.localIDs?[path] else { throw SyncFault.invalidResponse }
+        return SyncRevision(fileID: id, path: path, bytes: bytes)
+      }
+      let base = DeferredBase(applied: applied, published: plan.target, files: files)
+      let sealed = try AES.GCM.seal(JSONEncoder().encode(base), using: key)
+      guard let data = sealed.combined else { throw SyncFault.invalidConfiguration }
+      try data.write(to: deferredBase, options: VaultDisk.privateWrite)
+    }
+    try FileManager.default.removeItem(at: journal)
+    return .deferred
   }
 
   private func refresh() async throws {
@@ -426,10 +488,22 @@ actor VaultSync {
       }
       plan = pending.recovery(local)
     } else {
-      let base = try await archive.files(applied)
+      var base = try await archive.files(applied)
       let remote = applied == latest ? base : try await archive.files(latest)
+      var deferred = false
+      if FileManager.default.fileExists(atPath: deferredBase.path) {
+        let box = try AES.GCM.SealedBox(combined: Data(contentsOf: deferredBase))
+        let saved = try JSONDecoder().decode(DeferredBase.self, from: AES.GCM.open(box, using: key))
+        if saved.applied == applied {
+          guard archive.history.contains(where: { $0.id == saved.published }) else {
+            throw SyncFault.historyChanged
+          }
+          base = saved.files
+          deferred = true
+        }
+      }
       var history: LiveHistory?
-      if coedit, let applied, let liveKey, access == .editor {
+      if coedit, !deferred, let applied, let liveKey, access == .editor {
         history = LiveHistory(share: share, key: liveKey, state: state, version: applied)
       }
       var actions: (Set<String>, [String: String]) = ([], [:])
@@ -484,10 +558,27 @@ actor VaultSync {
       liveSafe: safe && notices.isEmpty, moves: moves)
   }
 
-  func apply(_ plan: SyncPlan) async throws {
+  enum ApplyResult { case installed, noLocalWrites, deferred }
+
+  @discardableResult
+  func apply(
+    _ plan: SyncPlan, openPath: String? = nil, canInstallAutomatically: (@MainActor @Sendable () -> Bool)? = nil
+  ) async throws -> ApplyResult {
     let lock = try acquire()
     defer { Darwin.close(lock) }
     try await archive.transport.checkOwnership()
+    if canInstallAutomatically != nil, hasPendingWork {
+      throw VaultIssue("Review the interrupted sync in Private sync.")
+    }
+    let writesFiles = plan.local != plan.output
+    let transitionURL = state.appending(path: "upload-transition.json")
+    let trackActions = canInstallAutomatically != nil && plan.uploads && !writesFiles
+    if trackActions {
+      let from = try JSONDecoder().decode(UUID.self, from: Data(contentsOf: baseline))
+      let transition = SyncFileAction.Transition(from: from, to: plan.target)
+      try JSONEncoder().encode(transition).write(to: transitionURL, options: VaultDisk.privateWrite)
+    }
+    defer { if trackActions { try? FileManager.default.removeItem(at: transitionURL) } }
     guard try folder.scan() == plan.local else { throw NoteError.changed }
     try await refresh()
     guard archive.history.last?.id == plan.parent else { throw SyncFault.historyChanged }
@@ -502,9 +593,24 @@ actor VaultSync {
     } else {
       try await archive.transport.stagePart(nil)
     }
-    try folder.install(plan)
+    if writesFiles, let canInstallAutomatically, !(await canInstallAutomatically()) {
+      return try deferInstall(plan)
+    }
+    if writesFiles || canInstallAutomatically == nil {
+      guard try folder.install(plan, automatic: canInstallAutomatically != nil, openPath: openPath) else {
+        return try deferInstall(plan)
+      }
+    } else {
+      // The published snapshot describes the bytes captured at preview. An edit
+      // saved during transfer is a new change relative to that snapshot.
+      try folder.validate()
+    }
     try JSONEncoder().encode(plan.target).write(to: baseline, options: VaultDisk.privateWrite)
     try FileManager.default.removeItem(at: journal)
+    if FileManager.default.fileExists(atPath: deferredBase.path) {
+      try FileManager.default.removeItem(at: deferredBase)
+    }
+    return writesFiles ? .installed : .noLocalWrites
   }
 
   func operation(for version: UUID) -> String? { archive.snapshotOperations[version] }

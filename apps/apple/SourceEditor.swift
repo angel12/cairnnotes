@@ -296,7 +296,7 @@ extension EditorSession {
   /// and the undo history outside that span survive. Neither the text binding nor the text
   /// delegate hears about it. Returns false, changing nothing, while an input method is composing.
   @discardableResult
-  func applyLiveText(_ text: String, selection: NSRange) -> Bool {
+  func applyLiveText(_ text: String, selection: NSRange? = nil) -> Bool {
     guard !liveComposing else { return false }
     #if os(macOS)
       guard let storage = view.textStorage else { return false }
@@ -317,6 +317,33 @@ extension EditorSession {
     if tail > 0 && UTF16.isTrailSurrogate(old[old.count - tail]) { tail -= 1 }
     let range = NSRange(location: head, length: old.count - head - tail)
     let inserted = new.count - head - tail
+    // Snapshot sync has no CRDT caret anchor. Map the existing selection
+    // through the replacement while it still refers to the old buffer.
+    let nextSelection = selection ?? {
+      let current = liveSelection
+      func mapped(_ offset: Int) -> Int {
+        if offset < head { return offset }
+        if offset >= NSMaxRange(range) { return offset + inserted - range.length }
+        // Separate changes above and below the caret can enclose an intact
+        // line. Follow that line when its location is unambiguous.
+        let source = storage.string as NSString
+        var start = 0, end = 0
+        source.getLineStart(&start, end: nil, contentsEnd: &end,
+          for: NSRange(location: offset, length: 0))
+        if end > start {
+          let line = source.substring(with: NSRange(location: start, length: end - start))
+          let destination = text as NSString
+          let first = destination.range(of: line, options: .literal)
+          if first.location != NSNotFound,
+            first == destination.range(of: line, options: [.backwards, .literal]) {
+            return first.location + min(offset - start, first.length)
+          }
+        }
+        return head + min(offset - head, inserted)
+      }
+      let start = mapped(current.location)
+      return NSRange(location: start, length: max(0, mapped(NSMaxRange(current)) - start))
+    }()
     var anchor: (offset: Int, top: CGFloat)?
     if range.length > 0 || inserted > 0 {
       if let offset = liveViewport?.lowerBound, let rect = liveRect(at: offset) {
@@ -349,7 +376,7 @@ extension EditorSession {
       #endif
       liveEdits.remote = false
     }
-    liveSelection = selection
+    liveSelection = nextSelection
     refresh()
     if let anchor {
       // Hold the first visible line still when a peer edits above it.

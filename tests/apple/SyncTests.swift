@@ -152,7 +152,8 @@ final class SyncTests: XCTestCase {
     let final = try await reopened.preview()
     XCTAssertTrue(final.plan.changes.isEmpty)
     XCTAssertGreaterThan(final.history.count, 4)
-    try await checkAutomaticVault(root.appending(path: "automatic"), pair: pair, remote: reopened)
+    try await checkAutomaticVault(
+      root.appending(path: "automatic"), pair: pair, remote: reopened, remoteVault: b)
     let placeholder = scope.appending(path: ".unavailable.md.icloud")
     try Data().write(to: placeholder)
     do {
@@ -247,8 +248,9 @@ final class SyncTests: XCTestCase {
     }
   }
 
-  @MainActor private func checkAutomaticVault(_ vault: URL, pair: SyncPair, remote: VaultSync)
-    async throws
+  @MainActor private func checkAutomaticVault(
+    _ vault: URL, pair: SyncPair, remote: VaultSync, remoteVault: URL
+  ) async throws
   {
     try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
     let client = try await VaultSync.connect(root: vault, scope: "", pair: pair)
@@ -265,14 +267,143 @@ final class SyncTests: XCTestCase {
     let skipped = try await remote.preview()
     XCTAssertNil(skipped.plan.output["New.md"])
     library.dirty = false
-    await library.watchShares(vault, once: true)
+    let foreground = Task { await library.watchShares(vault, interval: .seconds(300)) }
+    for _ in 0..<100 {
+      if library.automaticSyncResults[""]?.hasPrefix("Synced") == true { break }
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    foreground.cancel()
+    await foreground.value
     let published = try await remote.preview()
     XCTAssertEqual(published.plan.output["New.md"], added)
     XCTAssertNil(library.syncProgress)
     XCTAssertTrue(library.syncMessage?.hasPrefix("Synced") == true)
-    try FileManager.default.removeItem(at: vault.appending(path: "New.md"))
+    XCTAssertTrue(library.automaticSyncResults[""]?.hasPrefix("Synced") == true)
+    let edit = "updated by the editor"
+    library.stageDraft(
+      DraftPipeline(), disk: VaultDisk(root: vault), path: "New.md", original: added, text: edit
+    ) { _, _, _ in }
+    XCTAssertTrue(library.autosave())
+    XCTAssertEqual(library.automaticSyncResults[""], "Saved locally · awaiting sync")
+    let nextEdit = "typed during automatic upload"
+    var typed = false
+    var lockedDuringUpload = false
+    let busyObserver = library.$busy.sink { if $0 { lockedDuringUpload = true } }
+    let statusObserver = library.$syncMessage.sink { message in
+      guard !typed, message?.hasPrefix("Syncing ") == true else { return }
+      typed = true
+      library.stageDraft(
+        DraftPipeline(), disk: VaultDisk(root: vault), path: "New.md",
+        original: Data(edit.utf8), text: nextEdit
+      ) { _, _, _ in }
+    }
+    defer { busyObserver.cancel(); statusObserver.cancel() }
+    let poll = Task { await library.watchShares(vault, interval: .milliseconds(100)) }
+    defer { poll.cancel() }
+    for _ in 0..<250 {
+      if library.automaticSyncResults[""]?.hasPrefix("Synced") == true { break }
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    poll.cancel()
+    await poll.value
+    let uploaded = try await remote.preview()
+    XCTAssertTrue(typed)
+    XCTAssertFalse(lockedDuringUpload)
+    XCTAssertEqual(uploaded.plan.output["New.md"], Data(nextEdit.utf8))
+    // The peer inserts at the top. Type at the bottom while the editor still
+    // holds the previous snapshot and the incoming version is already on disk.
+    try await remote.apply(uploaded.plan)
+    let incoming = "peer edit\n" + nextEdit
+    try Data(incoming.utf8).write(to: remoteVault.appending(path: "New.md"))
+    try await remote.apply(remote.preview().plan)
+    XCTAssertTrue(library.select("New.md"))
+    await library.watchShares(vault, once: true)
+    XCTAssertEqual(try Data(contentsOf: vault.appending(path: "New.md")), Data(incoming.utf8))
+    let local = nextEdit + "\nphone edit"
+    var saved: Data?
+    library.stageDraft(
+      DraftPipeline(), disk: VaultDisk(root: vault), path: "New.md",
+      original: Data(nextEdit.utf8), text: local
+    ) { bytes, _, _ in saved = bytes }
+    XCTAssertTrue(library.autosave())
+    let merged = Data((incoming + "\nphone edit").utf8)
+    XCTAssertEqual(saved, merged)
+    let followup = Task { await library.watchShares(vault, interval: .milliseconds(100)) }
+    defer { followup.cancel() }
+    for _ in 0..<150 {
+      if library.automaticSyncResults[""]?.hasPrefix("Synced") == true { break }
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    followup.cancel()
+    await followup.value
+    let settled = try await remote.preview()
+    XCTAssertEqual(settled.plan.output["New.md"], merged)
+    XCTAssertFalse(lockedDuringUpload)
+    // Publish both a local addition and an incoming change, then type again
+    // before installation. Reopening must recognize our own published file.
+    try await remote.apply(settled.plan)
+    try Data("incoming".utf8).write(to: remoteVault.appending(path: "Peer.md"))
+    try await remote.apply(remote.preview().plan)
+    let extra = vault.appending(path: "Added.md")
+    try Data("first".utf8).write(to: extra)
+    let publisher = try await VaultSync.connect(root: vault, scope: "", pair: pair)
+    let mixed = try await publisher.preview(automatic: true)
+    XCTAssertTrue(mixed.plan.uploads)
+    XCTAssertTrue(mixed.liveSafe)
+    let deferred = try await publisher.apply(mixed.plan) { false }
+    XCTAssertEqual(deferred, .deferred)
+    try Data("second".utf8).write(to: extra)
+    let restarted = try await VaultSync.connect(root: vault, scope: "", pair: pair)
+    let retry = try await restarted.preview(automatic: true)
+    XCTAssertTrue(retry.liveSafe)
+    XCTAssertEqual(retry.plan.output["Added.md"], Data("second".utf8))
+    XCTAssertEqual(retry.plan.output["Peer.md"], Data("incoming".utf8))
+    try await restarted.apply(retry.plan) { true }
+    try await remote.apply(remote.preview().plan)
+    try FileManager.default.moveItem(
+      at: remoteVault.appending(path: "New.md"), to: remoteVault.appending(path: "Renamed.md"))
+    try await remote.apply(remote.preview().plan)
+    let renamedEdit = String(decoding: merged, as: UTF8.self) + "\nkept typing"
+    var typedAfterRename = false
+    let renameObserver = library.$liveRevision.dropFirst().sink { _ in
+      guard !typedAfterRename, library.selection == "New.md" else { return }
+      typedAfterRename = true
+      library.stageDraft(DraftPipeline(), disk: VaultDisk(root: vault), path: "New.md",
+        original: merged, text: renamedEdit) { _, _, _ in }
+    }
+    let renamePoll = Task { await library.watchShares(vault, interval: .milliseconds(100)) }
+    defer { renamePoll.cancel(); renameObserver.cancel() }
+    for _ in 0..<200 {
+      if typedAfterRename && library.selection == "Renamed.md"
+        && library.automaticSyncResults[""]?.hasPrefix("Synced") == true { break }
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    renamePoll.cancel()
+    await renamePoll.value
+    XCTAssertTrue(typedAfterRename)
+    XCTAssertEqual(library.selection, "Renamed.md")
+    XCTAssertFalse(FileManager.default.fileExists(atPath: vault.appending(path: "New.md").path))
+    let renamed = try await remote.preview()
+    XCTAssertEqual(renamed.plan.output["Renamed.md"], Data(renamedEdit.utf8))
+    try FileManager.default.removeItem(at: vault.appending(path: "Renamed.md"))
     await library.watchShares(vault, once: true)
     XCTAssertTrue(library.syncMessage?.hasPrefix("Review changes") == true)
+    XCTAssertEqual(library.automaticSyncResults[""], library.syncMessage)
+  }
+
+  func testTrashActionDuringUploadSurvivesBaselineAdvance() throws {
+    let state = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: state) }
+    let transition = SyncFileAction.Transition(from: UUID(), to: UUID())
+    try JSONEncoder().encode(transition.from).write(to: state.appending(path: "applied.json"))
+    try JSONEncoder().encode(transition).write(to: state.appending(path: "upload-transition.json"))
+    try SyncFileAction.record(in: state, from: "Note.md", to: nil)
+    let base = [SyncRevision(fileID: UUID(), path: "Note.md", bytes: Data())]
+    let afterUpload = try SyncFileAction.read(in: state, baseline: transition.to, base: base, local: [:])
+    XCTAssertEqual(afterUpload.0, ["Note.md"])
+    let later = try SyncFileAction.read(in: state, baseline: UUID(), base: base, local: [:])
+    XCTAssertTrue(later.0.isEmpty)
   }
 
   @MainActor func testPairingStorage() throws {
@@ -361,6 +492,13 @@ final class SyncTests: XCTestCase {
     defer { try? SavedPair.store(dest, replacing: [saved], with: []) }
     let library = Library()
     library.root = dest
+    library.index = try VaultIndex(VaultDisk(root: dest))
+    XCTAssertTrue(library.select("Share/Plan.md"))
+    let editor = library.editorRevision
+    var lockedDuringDownload = false
+    let busyObserver = library.$busy.sink { if $0 { lockedDuringDownload = true } }
+    let loadingObserver = library.$loading.sink { if $0 { lockedDuringDownload = true } }
+    defer { busyObserver.cancel(); loadingObserver.cancel() }
     let other = Library()
     other.root = dest
     other.index = try VaultIndex(VaultDisk(root: dest))
@@ -371,7 +509,16 @@ final class SyncTests: XCTestCase {
     let change = try await writer.preview()
     XCTAssertTrue(change.liveSafe)
     try await writer.apply(change.plan)
-    library.dirty = true
+    // A draft arriving after the preview must defer the incoming install.
+    let observer = library.$syncMessage.sink { message in
+      if message?.hasPrefix("Syncing ") == true { library.dirty = true }
+    }
+    await library.watchShares(dest, once: true)
+    observer.cancel()
+    XCTAssertTrue(library.dirty)
+    XCTAssertEqual(try Data(contentsOf: target), Data("one".utf8))
+    let pendingInstall = await reader.hasPendingWork
+    XCTAssertFalse(pendingInstall)
     let task = Task { await library.watchShares(dest, interval: .milliseconds(100)) }
     defer { task.cancel() }
     try await Task.sleep(for: .milliseconds(300))
@@ -390,6 +537,8 @@ final class SyncTests: XCTestCase {
       try await Task.sleep(for: .milliseconds(100))
     }
     XCTAssertEqual(other.index.text["Share/Plan.md"], "two")
+    XCTAssertEqual(library.editorRevision, editor)
+    XCTAssertFalse(lockedDuringDownload)
   }
 
   func testAbandonedUploadIsNotReplayed() async throws {

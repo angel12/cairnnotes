@@ -63,13 +63,17 @@ enum VaultAction: String, Identifiable {
   @Published var reference: String?
   @Published private(set) var selection: String? {
     didSet {
-      if oldValue != selection { inkJump = nil }
+      if oldValue != selection {
+        inkJump = nil
+        incomingNote = nil
+        renamedNote = nil
+      }
       trackTab(selection)
     }
   }
   @Published var search = ""
   @Published var dirty = false {
-    didSet { if !dirty { activeDraft = nil } }
+    didSet { if !dirty { activeDraft = nil; rebaseRetry?.cancel(); rebaseRetry = nil } }
   }
   private struct PendingEdit {
     let pipeline: DraftPipeline
@@ -77,8 +81,14 @@ enum VaultAction: String, Identifiable {
     let path: String
     let original: Data
     let text: String
+    let canRebase: () -> Bool
     let completion: (Data?, [NoteLink], String) -> Void
   }
+  // Only rebase an editor buffer across the exact replacement made by sync.
+  var incomingNote: (path: String, before: Data, after: Data)?
+  var installingRename: String?
+  var renamedNote: (from: String, to: String)?
+  private var rebaseRetry: Task<Void, Never>?
   private var activeDraft: PendingEdit?
   private(set) var resumeLiveSyncAt = ContinuousClock.now
 
@@ -88,12 +98,15 @@ enum VaultAction: String, Identifiable {
 
   func stageDraft(
     _ pipeline: DraftPipeline, disk: VaultDisk, path: String, original: Data, text: String,
+    canRebase: @escaping () -> Bool = { true },
     completion: @escaping (Data?, [NoteLink], String) -> Void
   ) {
+    rebaseRetry?.cancel()
+    rebaseRetry = nil
     resumeLiveSyncAt = .now.advanced(by: .seconds(5))
     activeDraft = PendingEdit(
       pipeline: pipeline, disk: disk, path: path, original: original, text: text,
-      completion: completion)
+      canRebase: canRebase, completion: completion)
     dirty = true
     pipeline.schedule(disk: disk, path: path, original: original, text: text) { [weak self] in
       self?.autosave()
@@ -104,14 +117,48 @@ enum VaultAction: String, Identifiable {
   @discardableResult
   func autosave() -> Bool {
     guard let edit = activeDraft else { return true }
-    let data = Data(edit.text.utf8)
+    var data = Data(edit.text.utf8)
+    var text = edit.text
+    let destination = renamedNote.flatMap { $0.from == edit.path ? $0.to : nil } ?? edit.path
     do {
-      let file = try edit.disk.file(edit.path)
-      if data == edit.original {
-        // Undo can restore the old buffer while the file has changed elsewhere.
-        guard try file.read() == data else { throw NoteError.changed }
-      } else {
-        try file.replace(data, expecting: edit.original)
+      if installingRename == edit.path {
+        // Keep the editor live while the old and new paths are exchanged.
+        try edit.pipeline.flush()
+        return false
+      }
+      let file = try edit.disk.file(destination)
+      do {
+        if data == edit.original {
+          // Undo can restore the old buffer while the file has changed elsewhere.
+          guard try file.read() == data else { throw NoteError.changed }
+        } else {
+          try file.replace(data, expecting: edit.original)
+        }
+      } catch NoteError.changed {
+        guard let incomingNote, incomingNote.path == edit.path,
+          incomingNote.before == edit.original, try file.read() == incomingNote.after,
+          let base = String(data: edit.original, encoding: .utf8),
+          let remote = String(data: incomingNote.after, encoding: .utf8)
+        else { throw NoteError.changed }
+        guard edit.canRebase() else {
+          try edit.pipeline.flush()
+          if rebaseRetry == nil {
+            rebaseRetry = Task { [weak self] in
+              while !edit.canRebase() {
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+              }
+              guard !Task.isCancelled else { return }
+              self?.rebaseRetry = nil
+              self?.autosave()
+            }
+          }
+          return false
+        }
+        guard let merged = mergeMarkdown(base: base, local: text, remote: remote)
+        else { throw NoteError.changed }
+        data = Data(merged.utf8)
+        try file.replace(data, expecting: incomingNote.after)
+        text = merged
       }
     } catch {
       let reason = error.localizedDescription
@@ -138,12 +185,16 @@ enum VaultAction: String, Identifiable {
       }
     }
     dirty = false
-    saved(path: edit.path, body: edit.text)
+    if incomingNote?.path == edit.path && incomingNote?.before != data {
+      incomingNote = nil
+    }
+    if destination != edit.path { index.drafts.removeAll { $0.path == edit.path } }
+    saved(path: destination, body: text)
     var status = "Saved locally"
     do { try edit.pipeline.clear(disk: edit.disk, path: edit.path) } catch {
       status = "Saved · could not clear recovery draft · " + error.localizedDescription
     }
-    edit.completion(data, index.links[edit.path] ?? [], status)
+    edit.completion(data, index.links[destination] ?? [], status)
     return true
   }
 
@@ -175,14 +226,27 @@ enum VaultAction: String, Identifiable {
   weak var liveSession: LiveSync?
   @Published var liveRevision = UUID()
   static var pollingVaults = Set<String>()
-  private static var installs: [String: UUID] = [:]
+  private struct InstalledSnapshot {
+    let id = UUID()
+    let moves: [String: String]
+  }
+  private static var installs: [String: InstalledSnapshot] = [:]
+  @Published private(set) var syncIndexRevision = UUID()
   private var indexedInstall: UUID?
 
-  func didInstallSync(_ url: URL) {
-    if let id = try? SyncIdentity.account(url) { Self.installs[id] = UUID() }
+  func didInstallSync(_ url: URL, moves: [String: String] = [:]) {
+    if let id = try? SyncIdentity.account(url) { Self.installs[id] = InstalledSnapshot(moves: moves) }
   }
 
-  func needsSyncReload(_ id: String) -> Bool { indexedInstall != Self.installs[id] }
+  func needsSyncReload(_ id: String) -> Bool { indexedInstall != Self.installs[id]?.id }
+
+  // Completed checks belong to a connection. A different folder in the
+  // same vault can still be local-only or waiting for its first check.
+  @Published var automaticSyncResults: [String: String] = [:]
+
+  func automaticSyncFolder(for path: String) -> String? {
+    automaticSyncResults.keys.first { $0.isEmpty || path.hasPrefix($0 + "/") }
+  }
 
   @Published var syncMessage: String?
   @Published var syncProgress: Double?
@@ -201,7 +265,7 @@ enum VaultAction: String, Identifiable {
     loading = true
     let scoped = url.startAccessingSecurityScopedResource()
     let isDemo = url == demo
-    let install = (try? SyncIdentity.account(url)).flatMap { Self.installs[$0] }
+    let install = (try? SyncIdentity.account(url)).flatMap { Self.installs[$0]?.id }
     Task {
       defer {
         loading = false
@@ -236,6 +300,9 @@ enum VaultAction: String, Identifiable {
         scope?.stopAccessingSecurityScopedResource()
         scope = scoped ? url : nil
         if root != url {
+          incomingNote = nil
+          renamedNote = nil
+          automaticSyncResults.removeAll()
           syncMessage = nil
           syncNeedsAttention = false
           tabs = []
@@ -281,10 +348,58 @@ enum VaultAction: String, Identifiable {
     }
   }
 
+  // Build the incoming index without entering the loading state. A new edit,
+  // navigation, or install during the scan takes precedence over this result.
+  func refreshSyncIndex(_ vault: URL, account: String) async throws {
+    guard canSync(vault) else { return }
+    guard let install = Self.installs[account] else { return }
+    let priorRevision = revision
+    let generation = syncGeneration
+    let before = selection
+    let result = try await Task.detached(priority: .utility) {
+      try VaultIndex(VaultDisk(root: vault), recoverDrafts: false)
+    }.value
+    guard canSync(vault), selection == before, generation == syncGeneration, revision == priorRevision,
+      install.id == Self.installs[account]?.id else { return }
+    func follow(_ path: String) -> String { install.moves[path] ?? path }
+    let documents = Set(result.documents)
+    tabs = tabs.map(follow).filter(documents.contains)
+    reference = reference.map(follow).flatMap { documents.contains($0) ? $0 : nil }
+    index = result
+    indexedInstall = install.id
+    if let before {
+      let path = follow(before)
+      selection = documents.contains(path) ? path : result.documents.first
+      if selection.map(VaultIndex.isInk) == true { editorRevision = UUID() }
+    } else {
+      selection = result.documents.first
+    }
+    revision = UUID()
+    syncIndexRevision = UUID()
+  }
+
   func saved(path: String, body: String) {
     syncGeneration = UUID()
+    if let folder = automaticSyncFolder(for: path) {
+      automaticSyncResults[folder] = "Saved locally · awaiting sync"
+    }
     index.saved(path: path, body: body)
     index.drafts.removeAll { $0.path == path }
+  }
+
+  func openDraft(_ path: String) {
+    guard !VaultIndex.isInk(path), index.text[path] == nil else {
+      navigate(path)
+      return
+    }
+    // The original can disappear or become unreadable between index refreshes.
+    // Recover the latest checkpoint when its owner opens the draft.
+    perform { disk in
+      var warnings: [String] = []
+      guard let draft = disk.drafts(warnings: &warnings).first(where: { $0.path == path })
+      else { throw NoteError.unavailable }
+      return try disk.recover(draft)
+    }
   }
 
   func navigate(_ path: String, fragment: String? = nil) {
@@ -353,7 +468,7 @@ struct Workspace: View {
             Section("Drafts") {
               ForEach(library.index.drafts, id: \.path) { draft in
                 Button {
-                  library.navigate(draft.path)
+                  library.openDraft(draft.path)
                 } label: {
                   pathLabel(draft.path, systemImage: "exclamationmark.arrow.circlepath")
                     .foregroundStyle(.orange)

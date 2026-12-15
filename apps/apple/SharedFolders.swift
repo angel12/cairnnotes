@@ -136,31 +136,40 @@ extension Library {
     return {}
   }
 
+  private var syncedMessage: String {
+    "Synced · " + Date().formatted(date: .omitted, time: .shortened)
+  }
+
   // A refresh task runs a single pass. Foreground polling also rescans disk
   // so external edits are detected without a change to the editor generation.
   func watchShares(
     _ vault: URL, interval: Duration = .seconds(5), once: Bool = false,
-    allowed: @MainActor () -> Bool = { true }
+    allowed: @escaping @MainActor () -> Bool = { true }
   ) async {
     var engines: [String: (SavedPair, VaultSync)] = [:]
+    var firstCheck = true
     repeat {
-      if !once {
+      if !firstCheck {
         do { try await Task.sleep(for: interval) } catch { return }
       }
+      firstCheck = false
       guard allowed(), canSync(vault) else { continue }
       do {
         let account = try SyncIdentity.account(vault)
         if !once && needsSyncReload(account) {
-          open(vault, select: selection, liveSync: true)
+          try await refreshSyncIndex(vault, account: account)
           continue
         }
         guard Self.pollingVaults.insert(account).inserted else { continue }
         defer { Self.pollingVaults.remove(account) }
         let entries = try SavedPair.read(vault).filter { $0.live == true && $0.pendingToken == nil }
         engines = engines.filter { entries.contains($0.value.0) }
+        let folders = Set(entries.map(\.folder))
+        automaticSyncResults = automaticSyncResults.filter { folders.contains($0.key) }
         guard !entries.isEmpty else { continue }
         defer { syncProgress = nil }
         var issues: [String] = []
+        var awaitingSync = false
         let snapshot = SavedPair.generation
         for (index, entry) in entries.enumerated() {
           guard allowed(), canSync(vault), snapshot == SavedPair.generation else {
@@ -191,16 +200,84 @@ extension Library {
               break
             }
             guard preview.liveSafe else {
-              issues.append("Review changes · " + label)
+              let detail = preview.plan.warnings.first ?? preview.notices.first
+              let message = ["Review changes", label, detail].compactMap { $0 }.joined(separator: " · ")
+              automaticSyncResults[entry.folder] = message
+              issues.append(message)
               continue
             }
-            if preview.plan.changes.isEmpty && !preview.needsBaseline { continue }
+            if preview.plan.changes.isEmpty && !preview.needsBaseline {
+              automaticSyncResults[entry.folder] = syncedMessage
+              continue
+            }
             try entry.checkFolder(vault)
             syncProgress = (Double(index) + 0.5) / Double(entries.count)
             syncMessage = "Syncing " + label + " · \(preview.plan.changes.count) changes"
-            busy = true
-            defer { busy = false }
-            try await client.apply(preview.plan)
+            let selectionAtPreview = selection
+            let prefix = entry.folder.isEmpty ? "" : entry.folder + "/"
+            let openPath = selectionAtPreview.flatMap {
+              $0.hasPrefix(prefix) ? String($0.dropFirst(prefix.count)) : nil
+            }
+            let previousIncoming = incomingNote
+            var stagedIncoming: Data?
+            var rename: (from: String, to: String)?
+            defer {
+              if let rename, installingRename == rename.from {
+                installingRename = nil
+                if root == vault && selection == rename.from && dirty { autosave() }
+              }
+            }
+            let result = try await client.apply(preview.plan, openPath: openPath) {
+              guard allowed(), self.canSync(vault), self.selection == selectionAtPreview, self.revision == current,
+                self.syncGeneration == generation, SavedPair.generation == snapshot
+              else { return false }
+              if let path = selectionAtPreview, let name = openPath {
+                let destination = preview.moves[name] ?? name
+                if destination != name {
+                  rename = (path, prefix + destination)
+                  self.installingRename = path
+                }
+                if let before = preview.plan.local[name],
+                  let after = preview.plan.result.first(where: { $0.path == destination })?.bytes,
+                  before != after {
+                  let prior = self.incomingNote
+                  let original = prior?.path == path && prior?.after == before ? prior?.before : nil
+                  self.incomingNote = (path, original ?? before, after)
+                  stagedIncoming = after
+                }
+              }
+              return true
+            }
+            if result == .deferred, let stagedIncoming, incomingNote?.after == stagedIncoming,
+              root == vault, selection == selectionAtPreview {
+              incomingNote = previousIncoming
+            }
+            if result == .installed {
+              if let rename, root == vault, selection == rename.from {
+                renamedNote = rename
+              }
+              let prefix = entry.folder.isEmpty ? "" : entry.folder + "/"
+              let moves = Dictionary(uniqueKeysWithValues: preview.moves.map {
+                (prefix + $0.key, prefix + $0.value)
+              })
+              didInstallSync(vault, moves: moves)
+            }
+            guard root == vault else { return }
+            guard SavedPair.generation == snapshot else {
+              awaitingSync = true
+              break
+            }
+            guard result != .deferred else {
+              automaticSyncResults[entry.folder] = "Awaiting sync"
+              awaitingSync = true
+              break
+            }
+            if syncGeneration == generation && !dirty {
+              automaticSyncResults[entry.folder] = syncedMessage
+            } else {
+              automaticSyncResults[entry.folder] = "Awaiting sync"
+              awaitingSync = true
+            }
             let session = liveSession
             liveRevision = UUID()
             if let session, let snapshot = await client.operation(for: preview.plan.target) {
@@ -210,37 +287,27 @@ extension Library {
                   snapshot: snapshot)
               }
             }
-            if preview.plan.local != preview.plan.output {
-              didInstallSync(vault)
-              if !once {
-                busy = false
-                let prefix = entry.folder.isEmpty ? "" : entry.folder + "/"
-                func follow(_ path: String) -> String {
-                  guard path.hasPrefix(prefix),
-                    let next = preview.moves[String(path.dropFirst(prefix.count))]
-                  else { return path }
-                  return prefix + next
-                }
-                tabs = tabs.map { follow($0) }
-                if let reference { self.reference = follow(reference) }
-                open(vault, select: selection.map { follow($0) }, liveSync: true)
-                break
-              }
+            if result == .installed, !once {
+              try await refreshSyncIndex(vault, account: account)
+              break
             }
           } catch {
             engines[entry.pair.share] = nil
-            issues.append(label + " · " + error.localizedDescription)
+            guard root == vault, !Task.isCancelled else { return }
+            let message = label + " · " + error.localizedDescription
+            automaticSyncResults[entry.folder] = message
+            issues.append(message)
           }
         }
         if root == vault && !Task.isCancelled {
           syncNeedsAttention = !issues.isEmpty
-          syncMessage =
-            issues.isEmpty
-            ? "Synced · " + Date().formatted(date: .omitted, time: .shortened)
+          syncMessage = issues.isEmpty
+            ? (awaitingSync ? "Awaiting sync" : syncedMessage)
             : issues.joined(separator: " · ")
         }
       } catch {
         if root == vault && !Task.isCancelled {
+          automaticSyncResults.removeAll()
           syncNeedsAttention = true
           syncMessage = error.localizedDescription
         }

@@ -10,6 +10,7 @@ struct SyncPlan: Codable, Sendable {
   // Only same-path content conflicts are swappable. A choice always keeps
   // both byte streams, including binary data, and preserves the original ID.
   var conflicts: [String: String]? = nil
+  var localIDs: [String: UUID]? = nil
   func choosingLocal(_ paths: Set<String>) -> SyncPlan {
     guard let conflicts, !paths.isEmpty else { return self }
     var files = result
@@ -96,6 +97,7 @@ struct SyncPlan: Codable, Sendable {
     trashed: Set<String> = [], moved: [String: String] = [:]
   ) throws -> SyncPlan {
     var remaining = local
+    var localIDs: [String: UUID] = [:]
     var result: [SyncRevision] = []
     var warnings: [String] = []
     var used = Set<String>()
@@ -131,6 +133,7 @@ struct SyncPlan: Codable, Sendable {
       guard let bytes = remaining.removeValue(forKey: path) else {
         if let other {
           if other.path != old.path, remaining[other.path] == other.bytes {
+            localIDs[other.path] = old.fileID
             remaining.removeValue(forKey: other.path)
             add(other)
           } else if !deleteMissing && !trashed.contains(path) {
@@ -142,6 +145,7 @@ struct SyncPlan: Codable, Sendable {
         }
         continue
       }
+      localIDs[path] = old.fileID
       guard let other else {
         if path != old.path || bytes != old.bytes { recover(path, bytes) }
         continue
@@ -181,6 +185,7 @@ struct SyncPlan: Codable, Sendable {
         document: merged == other.bytes ? other.document : nil))
     }
     for file in remote where previous[file.fileID] == nil {
+      if remaining[file.path] != nil { localIDs[file.path] = file.fileID }
       if let data = remaining.removeValue(forKey: file.path), data != file.bytes {
         samePath.insert(file.path)
         recover(file.path, data)
@@ -188,7 +193,9 @@ struct SyncPlan: Codable, Sendable {
       add(file)
     }
     for (path, bytes) in remaining.sorted(by: { $0.key < $1.key }) {
-      add(SyncRevision(fileID: UUID(), path: path, bytes: bytes))
+      let id = UUID()
+      localIDs[path] = id
+      add(SyncRevision(fileID: id, path: path, bytes: bytes))
     }
     for (path, data) in recovered {
       let name = recoveredName(path, used: &used, local: local)
@@ -217,6 +224,6 @@ struct SyncPlan: Codable, Sendable {
     }
     return SyncPlan(
       parent: parent, target: target, local: local, result: result,
-      changes: changes, warnings: warnings, conflicts: conflicts.isEmpty ? nil : conflicts)
+      changes: changes, warnings: warnings, conflicts: conflicts.isEmpty ? nil : conflicts, localIDs: localIDs)
   }
 }

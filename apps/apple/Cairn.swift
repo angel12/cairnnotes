@@ -53,6 +53,7 @@ struct NoteView: View {
   @State private var loadRevision = 0
   @State private var liveStatus = ""
   @State private var showingSyncStatus = false
+  @State private var pendingIndexRevision: UUID?
   @State private var liveSessionID = UUID()
   @AppStorage("collaborationName") private var collaborationName = ""
   @State private var status = "Opening…"
@@ -145,6 +146,22 @@ struct NoteView: View {
       if original == nil { read() }
       editor.view.pasteImage = paste
       editor.view.activate = activate
+    }
+    .onChange(of: library.syncIndexRevision) { pendingIndexRevision = library.syncIndexRevision }
+    .task(id: pendingIndexRevision) {
+      guard pendingIndexRevision != nil else { return }
+      while editor.liveComposing {
+        do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+      }
+      guard !Task.isCancelled, library.selection == path, !dirty, let text = library.index.text[path],
+        let original, original != Data(text.utf8),
+        editor.applyLiveText(text)
+      else { return }
+      self.original = Data(text.utf8)
+      if library.incomingNote?.path == path { library.incomingNote = nil }
+      bodyText = text
+      links = library.index.links[path] ?? []
+      recount()
     }
     .onChange(of: scenePhase) { _, phase in if phase != .active { flushAutosave() } }
     .onDisappear {
@@ -510,6 +527,18 @@ struct NoteView: View {
     return count
   }
 
+  private var footerStatus: String {
+    if library.syncProgress != nil { return library.syncMessage ?? status }
+    switch status {
+    case "Saved locally", "Local only", "Sample · saved locally":
+      if let folder = library.automaticSyncFolder(for: path),
+        let result = library.automaticSyncResults[folder] { return result }
+      return library.syncNeedsAttention ? library.syncMessage ?? status : status
+    default:
+      return status
+    }
+  }
+
   private var footer: some View {
     VStack(spacing: 0) {
       Divider()
@@ -544,7 +573,7 @@ struct NoteView: View {
         if !liveStatus.isEmpty {
           Text(liveStatus).foregroundStyle(.teal).lineLimit(1)
         }
-        Text(library.syncProgress == nil ? status : library.syncMessage ?? status).lineLimit(1)
+        Text(footerStatus).lineLimit(1)
           .truncationMode(.middle)
         Spacer(minLength: 12)
         Text("\(wordCount) words").monospacedDigit()
@@ -625,9 +654,23 @@ struct NoteView: View {
     status = "Saving…"
     // Stale offsets must never activate a link while typing.
     links = []
-    library.stageDraft(drafts, disk: disk, path: path, original: original, text: value) {
+    library.stageDraft(
+      drafts, disk: disk, path: path, original: original, text: value,
+      canRebase: { !editor.liveComposing }
+    ) {
       [base = $original, parsed = $links, message = $status] saved, links, status in
-      if let saved { base.wrappedValue = saved }
+      if let saved {
+        if !saved.elementsEqual(value.utf8), let merged = String(data: saved, encoding: .utf8) {
+          guard editor.applyLiveText(merged) else {
+            library.incomingNote = (path, original, saved)
+            pendingIndexRevision = UUID()
+            return
+          }
+          bodyText = merged
+          recount()
+        }
+        base.wrappedValue = saved
+      }
       parsed.wrappedValue = links
       message.wrappedValue = status
     }
@@ -676,6 +719,13 @@ struct NoteView: View {
 
   func save() {
     guard dirty, library.root == root, library.selection == path, !library.locked else { return }
+    if library.installingRename == path {
+      library.autosave()
+      return
+    }
+    if library.renamedNote?.from == path {
+      guard library.autosave(), dirty else { return }
+    }
     do {
       try replace(Data(bodyText.utf8))
       status = "Saved locally"
@@ -696,12 +746,13 @@ struct NoteView: View {
 
   func replace(_ data: Data) throws {
     guard let original else { throw NoteError.unavailable }
-    try file.replace(data, expecting: original)
+    let destination = library.renamedNote.flatMap { $0.from == path ? $0.to : nil } ?? path
+    try disk.file(destination).replace(data, expecting: original)
     self.original = data
     dirty = false
     let saved = String(decoding: data, as: UTF8.self)
-    library.saved(path: path, body: saved)
-    links = library.index.links[path] ?? []
+    library.saved(path: destination, body: saved)
+    links = library.index.links[destination] ?? []
     try drafts.clear(disk: disk, path: path)
   }
 

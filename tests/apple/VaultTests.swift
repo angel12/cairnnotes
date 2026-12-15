@@ -540,6 +540,62 @@ final class VaultTests: XCTestCase {
     XCTAssertEqual(try disk.file("Welcome.md").read(), Data("replacement".utf8))
   }
 
+  @MainActor func testCompositionEndingWithoutAnotherEditRetriesAutosave() async throws {
+    let disk = try fixture()
+    let library = Library()
+    let path = "Welcome.md"
+    let file = try disk.file(path)
+    let before = Data("first line\nsecond line".utf8)
+    let after = Data("peer line\nsecond line".utf8)
+    try file.replace(before, expecting: file.read())
+    library.root = disk.root
+    library.incomingNote = (path, before, after)
+    var composing = true
+    var saved: Data?
+    library.stageDraft(
+      DraftPipeline(), disk: disk, path: path, original: before, text: "first line\nlocal line",
+      canRebase: { !composing }
+    ) { data, _, _ in saved = data }
+    try file.replace(after, expecting: before)
+    XCTAssertFalse(library.autosave())
+    composing = false
+    for _ in 0..<50 where library.dirty { try await Task.sleep(for: .milliseconds(20)) }
+    XCTAssertEqual(saved, Data("peer line\nlocal line".utf8))
+    XCTAssertFalse(library.dirty)
+  }
+
+  @MainActor func testOpenDraftAfterSyncIndexFindsMissingOriginal() async throws {
+    let disk = try fixture()
+    // The workspace opens the standard vault recovery directory.
+    let vault = VaultDisk(root: disk.root)
+    let path = "Welcome.md"
+    let file = try vault.file(path)
+    try vault.checkpoint("unfinished note", path: path, original: file.read())
+    try FileManager.default.removeItem(at: file.url)
+    let library = Library()
+    library.root = disk.root
+    library.index = try VaultIndex(vault, recoverDrafts: false)
+    XCTAssertNil(library.index.text[path])
+    library.openDraft(path)
+    for _ in 0..<100 where library.selection == nil { try await Task.sleep(for: .milliseconds(25)) }
+    let recovered = try XCTUnwrap(library.selection)
+    XCTAssertNotEqual(recovered, path)
+    XCTAssertEqual(library.index.text[recovered], "unfinished note")
+    XCTAssertTrue(library.index.drafts.isEmpty)
+  }
+
+  func testSyncIndexOnlyListsDraftsWithOutstandingEdits() throws {
+    let disk = try fixture()
+    let file = try disk.file("Welcome.md")
+    let before = try file.read()
+    try disk.checkpoint("saved edit", path: "Welcome.md", original: before)
+    XCTAssertEqual(try VaultIndex(disk, recoverDrafts: false).drafts.map(\.path), ["Welcome.md"])
+    try file.replace(Data("saved edit".utf8), expecting: before)
+    XCTAssertTrue(try VaultIndex(disk, recoverDrafts: false).drafts.isEmpty)
+    var warnings: [String] = []
+    XCTAssertEqual(disk.drafts(warnings: &warnings).map(\.path), ["Welcome.md"])
+  }
+
   func testImageAndDraftConflict() throws {
     let disk = try fixture()
     let bytes = try disk.file("Flag.png").read()
