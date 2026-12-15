@@ -2,6 +2,8 @@
 
 Cairn is a local-first Markdown editor for Mac, iPhone and iPad. It opens an existing Obsidian vault as a folder and stores ordinary Markdown files and attachments. The shared Rust library handles parsing, link resolution and experimental sync. The Apple apps use SwiftUI and TextKit.
 
+**Phase 4 · Shared folders beta.** [Set up a shared folder](docs/shared-folders.md), invite viewers or editors from Cairn and enable live updates while the vault is open. Each folder has its own membership, revision history and keys.
+
 **Phase 3 · Daily use candidate.** The Apple apps now include daily notes, templates, properties, keyboard commands, tabs, a reference pane and search filters. The [daily-use trial](docs/phase-3.md) is still open.
 
 **Private sync remains in alpha.** Local editing still works without an account or server. Use **Private sync** in the vault or note menu to pair a device, review changes and sync a vault or folder. Start with a backed-up test vault. See the [setup and recovery guide](docs/private-sync.md).

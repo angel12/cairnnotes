@@ -13,7 +13,7 @@ enum SyncFault: Error, Equatable {
   case http(Int)
 }
 
-private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+final class NoRedirect: NSObject, URLSessionTaskDelegate {
   func urlSession(
     _ session: URLSession, task: URLSessionTask,
     willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
@@ -25,6 +25,10 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
 
 /// One owner per local share directory. The directory must be outside the vault.
 actor PrivateSync {
+  enum Access: String, Sendable { case viewer, editor }
+  private(set) var access: Access?
+  private let keys: [SymmetricKey]
+  private var epoch: Int? { keys.indices.last }
   private struct Envelope: Codable, Equatable {
     let id: String
     let data: Data
@@ -51,7 +55,10 @@ actor PrivateSync {
       key: key)
   }
 
-  init(root: URL, server: URL, share: String, token: String, key: SymmetricKey) throws {
+  init(
+    root: URL, server: URL, share: String, token: String, key: SymmetricKey,
+    keys: [Data] = []
+  ) throws {
     guard share.utf8.count == 32, share.utf8.allSatisfy({ "0123456789abcdef".utf8.contains($0) }),
       token.utf8.count == 64, token.utf8.allSatisfy({ "0123456789abcdefABCDEF".utf8.contains($0) }),
       key.bitCount == 256, server.host != nil, server.user == nil, server.password == nil,
@@ -59,6 +66,7 @@ actor PrivateSync {
       server.scheme == "https" || (server.scheme == "http" && server.host == "127.0.0.1")
     else { throw SyncFault.invalidConfiguration }
     self.base = server.appending(path: "v1/shares/\(share)")
+    self.keys = keys.map { SymmetricKey(data: $0) }
     self.share = share
     self.token = token
     self.key = key
@@ -91,8 +99,17 @@ actor PrivateSync {
   private func context(_ id: String) -> Data { Data("cairn/v1/\(share)/\(id)".utf8) }
 
   private func open(_ envelope: Envelope) throws -> SyncRevision {
-    let box = try AES.GCM.SealedBox(combined: envelope.data)
-    let plain = try AES.GCM.open(box, using: key, authenticating: context(envelope.id))
+    var data = envelope.data
+    var material = key
+    if epoch != nil {
+      guard data.count >= 4 else { throw SyncFault.invalidResponse }
+      let index = data.prefix(4).reduce(0) { $0 * 256 + Int($1) }
+      guard keys.indices.contains(index) else { throw SyncFault.invalidResponse }
+      material = keys[index]
+      data = Data(data.dropFirst(4))
+    }
+    let box = try AES.GCM.SealedBox(combined: data)
+    let plain = try AES.GCM.open(box, using: material, authenticating: context(envelope.id))
     return try JSONDecoder().decode(SyncRevision.self, from: plain)
   }
 
@@ -105,6 +122,11 @@ actor PrivateSync {
   var pending: Int { queue.count }
   var received: Int { cursor.sequence }
 
+  private var prefix: Data {
+    guard let epoch else { return Data() }
+    return withUnsafeBytes(of: UInt32(epoch).bigEndian) { Data($0) }
+  }
+
   private func seal(_ revision: SyncRevision) throws -> Envelope {
     guard revision.bytes.count <= 1_048_576 else { throw SyncFault.tooLarge }
     let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
@@ -112,10 +134,10 @@ actor PrivateSync {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.withoutEscapingSlashes]
     let plain = try encoder.encode(revision)
-    guard plain.count + 28 <= 1_048_576 else { throw SyncFault.tooLarge }
-    let box = try AES.GCM.seal(plain, using: key, authenticating: context(id))
+    guard plain.count + 28 + prefix.count <= 1_048_576 else { throw SyncFault.tooLarge }
+    let box = try AES.GCM.seal(plain, using: keys.last ?? key, authenticating: context(id))
     guard let data = box.combined else { throw SyncFault.invalidConfiguration }
-    return Envelope(id: id, data: data)
+    return Envelope(id: id, data: prefix + data)
   }
 
   func enqueue(_ revision: SyncRevision) throws {
@@ -129,7 +151,8 @@ actor PrivateSync {
     if let item = queue.first {
       let prior = try open(item)
       guard prior.path == ":part" else { throw SyncFault.invalidResponse }
-      if prior.bytes == bytes { return }  // Retry with the original operation ID.
+      // Reuse the operation ID only within the current key generation.
+      if prior.bytes == bytes && item.data.starts(with: prefix) { return }
     }
     if let bytes {
       try persist([seal(SyncRevision(fileID: UUID(), path: ":part", bytes: bytes))])
@@ -160,6 +183,10 @@ actor PrivateSync {
     var request = URLRequest(
       url: base.appending(path: path), cachePolicy: .reloadIgnoringLocalCacheData,
       timeoutInterval: 10)
+    if let epoch {
+      request.setValue("folder", forHTTPHeaderField: "X-Cairn-Scope")
+      request.setValue(String(epoch), forHTTPHeaderField: "X-Cairn-Epoch")
+    }
     request.httpMethod = data == nil ? "GET" : "PUT"
     request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
     request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
@@ -199,6 +226,14 @@ actor PrivateSync {
     running = true
     defer { running = false }
     let (data, response) = try await request("next/" + cursor.id)
+    if let role = response.value(forHTTPHeaderField: "X-Cairn-Role") {
+      guard let current = Access(rawValue: role) else { throw SyncFault.invalidResponse }
+      access = current
+    } else {
+      // Phase 2 servers omit the role header. Only private pairings can use them.
+      guard epoch == nil else { throw SyncFault.invalidResponse }
+      access = nil
+    }
     if response.statusCode == 204 { return nil }
     guard let id = response.value(forHTTPHeaderField: "x-cairn-id"), id.utf8.count == 32,
       let number = response.value(forHTTPHeaderField: "x-cairn-sequence"),

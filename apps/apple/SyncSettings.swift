@@ -2,9 +2,43 @@ import CryptoKit
 import Security
 import SwiftUI
 
-struct SavedPair: Codable {
+struct SavedPair: Codable, Equatable, Sendable {
   let pair: SyncPair
   let folder: String
+  var live: Bool?
+  var folderIdentity: String?
+  var pendingToken: String?
+
+  static func decode(_ data: Data) throws -> [SavedPair] {
+    let decoder = JSONDecoder()
+    if let entries = try? decoder.decode([Self].self, from: data) { return entries }
+    return [try decoder.decode(Self.self, from: data)]
+  }
+
+  static func validate(_ root: URL, entries: [Self]) throws {
+    var paths = Set<String>()
+    var shares = Set<String>()
+    for entry in entries {
+      try entry.pair.validate()
+      let scope = entry.folder.isEmpty ? "" : linkKey(path: entry.folder)
+      if !scope.isEmpty { _ = try VaultDisk(root: root).file(entry.folder) }
+      guard entry.pair.folderOnly != true || !scope.isEmpty,
+        shares.insert(entry.pair.share).inserted,
+        !paths.contains(where: {
+          scope.isEmpty || $0.isEmpty || $0 == scope || $0.hasPrefix(scope + "/")
+            || scope.hasPrefix($0 + "/")
+        })
+      else { throw VaultIssue("Use a separate, non-overlapping folder for each share.") }
+      paths.insert(scope)
+    }
+  }
+
+  func checkFolder(_ root: URL) throws {
+    if let folderIdentity, try SyncIdentity.account(root.appending(path: folder)) != folderIdentity
+    {
+      throw VaultIssue("Shared folder identity changed. Verify the files before pairing again.")
+    }
+  }
 
   private static func query(_ root: URL) throws -> [String: Any] {
     [
@@ -14,34 +48,30 @@ struct SavedPair: Codable {
     ]
   }
 
-  static func read(_ root: URL) throws -> SavedPair? {
+  @MainActor static func read(_ root: URL) throws -> [SavedPair] {
     var attributes = try query(root)
     attributes[kSecReturnData as String] = true
     var value: CFTypeRef?
     let status = SecItemCopyMatching(attributes as CFDictionary, &value)
-    if status == errSecItemNotFound { return nil }
+    if status == errSecItemNotFound { return [] }
     guard status == errSecSuccess, let data = value as? Data else {
       throw VaultIssue("Cannot read this device’s Keychain.")
     }
-    let saved = try JSONDecoder().decode(Self.self, from: data)
-    try updateScopes(root, saved.folder)
-    return saved
+    let entries = try decode(data)
+    try updateScopes(root, entries)
+    return entries
   }
 
-  private static var registry: URL {
-    URL.applicationSupportDirectory.appending(path: "SyncScopes.json")
-  }
-
-  private static func updateScopes(_ root: URL, _ folder: String?) throws {
-    let url = registry
-    var scopes =
+  private static func updateScopes(_ root: URL, _ entries: [Self], commit: Bool = true) throws {
+    let url = URL.applicationSupportDirectory.appending(path: "SyncScopes.json")
+    let prior =
       FileManager.default.fileExists(atPath: url.path)
       ? try JSONDecoder().decode([String: String].self, from: Data(contentsOf: url)) : [:]
     let account = try SyncIdentity.account(root)
-    let prior = scopes.removeValue(forKey: account)
-    if let folder {
+    var scopes = prior.filter { $0.key != account && !$0.key.hasPrefix(account + "/") }
+    for entry in entries {
       let path = linkKey(
-        path: root.appending(path: folder).resolvingSymlinksInPath().standardizedFileURL.path)
+        path: root.appending(path: entry.folder).resolvingSymlinksInPath().standardizedFileURL.path)
       guard
         !scopes.values.contains(where: {
           path == $0 || path.hasPrefix($0 + "/") || $0.hasPrefix(path + "/")
@@ -49,35 +79,48 @@ struct SavedPair: Codable {
       else {
         throw VaultIssue("This folder overlaps another connected vault. Disconnect it first.")
       }
-      if prior == path { return }
-      scopes[account] = path
+      scopes[account + "/" + entry.pair.share] = path
     }
+    if !commit || prior == scopes { return }
     try FileManager.default.createDirectory(
       at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
     try JSONEncoder().encode(scopes).write(to: url, options: .atomic)
   }
 
-  func save(_ root: URL) throws {
-    guard try Self.read(root) == nil else {
-      throw VaultIssue("This vault is already paired. Reopen Private sync.")
-    }
-    try Self.updateScopes(root, folder)
-    var attributes = try Self.query(root)
-    attributes[kSecValueData as String] = try JSONEncoder().encode(self)
-    attributes[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-    let status = SecItemAdd(attributes as CFDictionary, nil)
-    if status != errSecSuccess {
-      if status != errSecDuplicateItem { try? Self.updateScopes(root, nil) }
-      throw VaultIssue("Cannot save pairing in Keychain (\(status)).")
-    }
+  @MainActor static func preflight(_ root: URL, entries: [Self]) throws {
+    try validate(root, entries: entries)
+    try updateScopes(root, entries, commit: false)
   }
 
-  static func remove(_ root: URL) throws {
-    let status = SecItemDelete(try query(root) as CFDictionary)
-    guard status == errSecSuccess || status == errSecItemNotFound else {
-      throw VaultIssue("Could not disconnect Keychain credentials.")
+  // All windows share the main actor. No suspension between the prior-state
+  // check, scope registration and Keychain update, including rollback.
+  @MainActor private(set) static var generation = UUID()
+  @MainActor static func store(_ root: URL, replacing prior: [Self], with entries: [Self]) throws {
+    guard try read(root) == prior else {
+      throw VaultIssue("Connections changed in another window. Reopen sync.")
     }
-    try updateScopes(root, nil)
+    try validate(root, entries: entries)
+    try updateScopes(root, entries)
+    var attributes = try query(root)
+    let status: OSStatus
+    if entries.isEmpty {
+      status = SecItemDelete(attributes as CFDictionary)
+    } else {
+      let data = try JSONEncoder().encode(entries)
+      if prior.isEmpty {
+        attributes[kSecValueData as String] = data
+        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        status = SecItemAdd(attributes as CFDictionary, nil)
+      } else {
+        status = SecItemUpdate(
+          attributes as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+      }
+    }
+    guard status == errSecSuccess else {
+      try? updateScopes(root, prior)
+      throw VaultIssue("Cannot update Keychain (\(status)).")
+    }
+    generation = UUID()
   }
 }
 
@@ -87,6 +130,8 @@ struct SyncSettings: View {
   @State private var code = ""
   @State private var scope = ""
   @State private var saved: SavedPair?
+  @State private var connections: [SavedPair] = []
+  @State private var enableLive = false
   @State private var engine: VaultSync?
   @State private var preview: SyncPreview?
   @State private var selected: SyncPlan?
@@ -103,12 +148,30 @@ struct SyncSettings: View {
   var body: some View {
     NavigationStack {
       Form {
+        if !connections.isEmpty {
+          Section("Connections") {
+            Picker(
+              "Folder",
+              selection: Binding(
+                get: { saved?.pair.share ?? "" },
+                set: { id in
+                  select(connections.first { $0.pair.share == id })
+                })
+            ) {
+              ForEach(connections, id: \.pair.share) { connection in
+                Text(connection.folder.isEmpty ? "Entire vault" : connection.folder).tag(
+                  connection.pair.share)
+              }
+              Text("Add connection…").tag("")
+            }
+          }
+        }
         Section("Connection") {
           if saved == nil {
-            SecureField("Paste device pairing code", text: $code)
+            SecureField("Paste pairing or invitation code", text: $code)
               .autocorrectionDisabled()
             Picker("Share", selection: $scope) {
-              Text("Entire vault").tag("")
+              Text(configuration?.folderOnly == true ? "Choose a folder" : "Entire vault").tag("")
               ForEach(library.index.folders.sorted(), id: \.self) { Text($0).tag($0) }
             }
             Text(
@@ -117,27 +180,70 @@ struct SyncSettings: View {
             .font(.caption)
           } else {
             LabeledContent("Folder", value: scope.isEmpty ? "Entire vault" : scope)
+            if saved?.pendingToken != nil {
+              Text("Invitation pending. Choose Preview changes to finish connecting.")
+            } else if let saved, saved.pair.folderOnly == true {
+              if saved.pair.owner == true {
+                NavigationLink("Members and invitations") { MembersView(pair: saved.pair) }
+              }
+              Toggle(
+                "Live sync while open",
+                isOn: Binding(
+                  get: { saved.live == true },
+                  set: { on in
+                    if on { enableLive = true } else { setLive(false) }
+                  })
+              ).confirmationDialog(
+                "Automatically exchange saved files in this folder while Cairn is active?",
+                isPresented: $enableLive, titleVisibility: .visible
+              ) {
+                Button("Enable live sync") { setLive(true) }
+              } message: {
+                Text(
+                  "This includes new files and attachments. First sync, conflicts and deletions require review."
+                )
+              }
+            }
             Button("Disconnect device", role: .destructive) { disconnect = true }
           }
           if let configuration {
+            if configuration.folderOnly == true {
+              Label("Shared folder", systemImage: "person.2")
+              Text(
+                "Choose a dedicated folder. Editors can publish all visible files in it. Members can read its full history."
+              ).font(.caption)
+            }
+            if let access = preview?.access {
+              LabeledContent("Access at preview", value: access == .viewer ? "Viewer" : "Editor")
+            }
             LabeledContent("Server", value: configuration.server.absoluteString)
             LabeledContent("Share ID", value: configuration.share).font(.caption)
           }
         }
         Section("Manual sync") {
-          Toggle("Publish locally missing files as deletions", isOn: $deletes)
-            .onChange(of: deletes) { _, _ in
-              preview = nil
-              selected = nil
-            }
-          Text(
-            deletes
-              ? "Review every deletion. Unavailable files can look deleted."
-              : "Missing local files will be downloaded again."
-          )
-          .font(.caption)
+          if preview?.access == .viewer {
+            Text("Viewers can download changes. Local edits stay on this device.").font(.caption)
+          } else {
+            Toggle(
+              "Publish locally missing files as deletions",
+              isOn: Binding(
+                get: { deletes },
+                set: { value in
+                  deletes = value
+                  preview = nil
+                  selected = nil
+                }))
+            Text(
+              deletes
+                ? "Review every deletion. Unavailable files can look deleted."
+                : "Missing local files will be downloaded again."
+            )
+            .font(.caption)
+          }
           Button(saved == nil ? "Pair and preview" : "Preview changes") { inspect() }
-            .disabled(configuration == nil || !ready)
+            .disabled(
+              configuration == nil || !ready || (configuration?.folderOnly == true && scope.isEmpty)
+            )
           if library.busy { ProgressView(message) } else { Text(message) }
           if let error { Text(error).foregroundStyle(.red) }
           if canReset {
@@ -167,10 +273,18 @@ struct SyncSettings: View {
               Text($0.element).foregroundStyle(.orange)
             }
             ForEach(Array(selected.changes.enumerated()), id: \.offset) { Text($0.element) }
-            Button("Apply reviewed changes") { confirm = true }.buttonStyle(.borderedProminent)
+            if preview?.canApply == false {
+              Text(
+                preview?.history.isEmpty == true
+                  ? "Waiting for an editor to publish the first snapshot."
+                  : "This preview would upload local changes. Back up those edits outside the folder and restore the last synced files, or ask for editor access."
+              ).foregroundStyle(.orange)
+            } else {
+              Button("Apply reviewed changes") { confirm = true }.buttonStyle(.borderedProminent)
+            }
           }
         }
-        if let preview, !preview.history.isEmpty {
+        if let preview, preview.access != .viewer, !preview.history.isEmpty {
           Section("Revision history") {
             Text("Restore the whole shared folder as a new version. Sync local edits first.").font(
               .caption)
@@ -204,7 +318,10 @@ struct SyncSettings: View {
       ) {
         Button("Disconnect", role: .destructive) {
           do {
-            try SavedPair.remove(root)
+            guard let saved else { return }
+            try SavedPair.store(
+              root, replacing: connections, with: connections.filter { $0 != saved })
+            library.syncMessage = nil
             library.action = nil
           } catch { self.error = error.localizedDescription }
         }
@@ -214,15 +331,44 @@ struct SyncSettings: View {
     .frame(minWidth: 310, minHeight: 420)
     .task {
       do {
-        saved = try SavedPair.read(root)
-        scope = saved?.folder ?? ""
+        connections = try SavedPair.read(root)
+        select(connections.first)
         ready = true
       } catch { self.error = error.localizedDescription }
     }
   }
 
+  private func select(_ entry: SavedPair?) {
+    saved = entry
+    scope = entry?.folder ?? ""
+    code = ""
+    preview = nil
+    selected = nil
+    engine = nil
+    canReset = false
+    deletes = false
+    error = nil
+    message = "Preview to check access and changes"
+  }
+
+  private func setLive(_ on: Bool) {
+    guard var entry = saved, let i = connections.firstIndex(of: entry) else { return }
+    do {
+      try entry.checkFolder(root)
+      entry.live = on
+      var updated = connections
+      updated[i] = entry
+      try SavedPair.store(root, replacing: connections, with: updated)
+      connections = updated
+      saved = entry
+      library.syncGeneration = UUID()
+      library.syncMessage = on ? "Live sync enabled" : "Live sync paused"
+    } catch { self.error = error.localizedDescription }
+  }
+
   private func perform(_ progress: String, action: @escaping @MainActor () async throws -> Void) {
     guard !library.locked else { return }
+    let claiming = configuration?.invitation == true
     error = nil
     message = progress
     library.busy = true
@@ -230,7 +376,16 @@ struct SyncSettings: View {
       defer { library.busy = false }
       do { try await action() } catch {
         canReset = await engine?.hasPendingWork ?? false
-        message = "Needs attention · local changes retained"
+        if saved?.pendingToken != nil {
+          message = "Invitation pending. Retry Preview changes on this connection."
+        } else if claiming && saved != nil {
+          message = "Invitation claimed and saved. Retry Preview changes to finish connecting."
+        } else if canReset {
+          message =
+            "Sync interrupted. Local changes retained. Preview again to review pending work."
+        } else {
+          message = "Needs attention · local changes retained"
+        }
         self.error = error.localizedDescription
         selected = nil
         preview = nil
@@ -244,20 +399,61 @@ struct SyncSettings: View {
       guard library.index.drafts.isEmpty else {
         throw VaultIssue("Save or discard recovered drafts first.")
       }
-      let client = try VaultSync(root: root, scope: scope, pair: configuration)
+      var device = saved ?? SavedPair(pair: configuration, folder: scope)
+      if saved == nil {
+        try SavedPair.preflight(root, entries: connections + [device])
+        let folder = try SyncFolder(root: root, folder: scope)
+        if configuration.folderOnly == true {
+          device.folderIdentity = try SyncIdentity.account(folder.disk.root)
+        }
+        if configuration.invitation == true {
+          guard try SavedPair.read(root) == connections else {
+            throw VaultIssue("Connections changed. Reopen sync.")
+          }
+          guard try folder.scan().isEmpty else {
+            throw VaultIssue("Choose an empty folder to join this share.")
+          }
+          device.pendingToken = SyncPair.randomToken()
+          try remember(device)
+        }
+      }
+      try device.checkFolder(root)
+      if let token = device.pendingToken {
+        let claimed: SyncPair
+        do { claimed = try await configuration.claim(device: token) } catch SyncFault.http(403) {
+          throw VaultIssue(
+            "Invitation used, expired or revoked. Disconnect and ask the owner for a new code.")
+        }
+        let prior = try SavedPair.read(root)
+        guard let i = prior.firstIndex(of: device) else {
+          throw VaultIssue("Connection changed. Reopen sync.")
+        }
+        device = SavedPair(pair: claimed, folder: scope, folderIdentity: device.folderIdentity)
+        var updated = prior
+        updated[i] = device
+        try SavedPair.store(root, replacing: prior, with: updated)
+        connections = updated
+        saved = device
+        try device.checkFolder(root)
+      }
+      let client = try await VaultSync.connect(
+        root: root, scope: scope, pair: device.pair, expectedIdentity: device.folderIdentity)
       engine = client
       let report = try await client.preview(deleteMissing: deletes)
-      if saved == nil {
-        let device = SavedPair(pair: configuration, folder: scope)
-        try device.save(root)
-        saved = device
-        code = ""
-      }
+      if report.access == .viewer { deletes = false }
+      if saved == nil { try remember(device) }
       preview = report
       canReset = await client.hasPendingWork
       selected = report.plan
       message = "\(report.plan.changes.count) changes · \(report.queued) queued transfers"
     }
+  }
+
+  private func remember(_ device: SavedPair) throws {
+    try SavedPair.store(root, replacing: connections, with: connections + [device])
+    connections.append(device)
+    saved = device
+    code = ""
   }
 
   private func reviewRestore(_ id: UUID) {
@@ -271,7 +467,12 @@ struct SyncSettings: View {
   private func apply() {
     guard let engine, let selected else { return }
     perform("Syncing…") {
+      guard let saved, try SavedPair.read(root).contains(saved) else {
+        throw VaultIssue("Connection changed. Reopen sync.")
+      }
+      try saved.checkFolder(root)
       try await engine.apply(selected)
+      library.didInstallSync(root)
       library.busy = false
       library.action = nil
       library.syncMessage = "Sync completed · " + Date().formatted(date: .omitted, time: .shortened)

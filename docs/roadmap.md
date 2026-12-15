@@ -8,6 +8,8 @@ Phase 2 adds [manual private sync](private-sync.md) for whole vaults and selecte
 
 Phase 3 implements the daily-use workflows on Apple platforms. The [validation record](phase-3.md) covers the synthetic daily-note comparison in Obsidian 1.13.7 and remaining gaps. The week of real work on a backed-up vault is still pending.
 
+Phase 4 adds [shared folders](shared-folders.md) with one-time invitations, viewer and editor roles, in-app membership management, multiple non-overlapping connections and opt-in foreground polling. Revocation rotates keys for future changes. The automated suite checks offline access changes, stale updates, revocation, key rotation and folder isolation. Physical-device and independent protocol reviews remain open.
+
 ## What counts as a replacement
 
 A person can point Cairn at an existing vault, keep their folder structure and links, and switch back to Obsidian without exporting. Local use requires neither an account nor a server. Sync is a built-in option using a separate Cairn server. No particular community plugin is required for the first release.

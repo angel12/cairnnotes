@@ -27,23 +27,44 @@ enum SyncIdentity {
   }
 }
 
-struct SyncPair: Codable, Sendable {
+struct SyncPair: Codable, Sendable, Equatable {
   let server: URL
   let share: String
   let token: String
   let key: Data
+  let folderOnly: Bool?
+  let owner: Bool?
+  let memberID: String?
+  let invitation: Bool?
+
+  func validate() throws {
+    guard share.utf8.count == 32, share.utf8.allSatisfy({ "0123456789abcdef".utf8.contains($0) }),
+      token.utf8.count == 64, token.utf8.allSatisfy({ "0123456789abcdefABCDEF".utf8.contains($0) }),
+      key.count == 32, server.host != nil, server.user == nil, server.password == nil,
+      server.query == nil, server.fragment == nil, server.port != 0,
+      server.scheme == "https" || (server.scheme == "http" && server.host == "127.0.0.1")
+    else { throw SyncFault.invalidConfiguration }
+  }
 
   init(code: String) throws {
     guard let data = Data(base64Encoded: code.trimmingCharacters(in: .whitespacesAndNewlines))
     else { throw SyncFault.invalidConfiguration }
     self = try JSONDecoder().decode(Self.self, from: data)
+    try validate()
   }
 
-  init(server: URL, share: String, token: String, key: Data) {
+  init(
+    server: URL, share: String, token: String, key: Data, folderOnly: Bool? = nil,
+    memberID: String? = nil, invitation: Bool? = nil
+  ) {
     self.server = server
     self.share = share
     self.token = token
     self.key = key
+    self.folderOnly = folderOnly
+    self.memberID = memberID
+    self.invitation = invitation
+    owner = nil
   }
 }
 
@@ -56,7 +77,8 @@ extension SyncFault: LocalizedError {
     case .busy: "Another sync is in progress."
     case .historyChanged:
       "History changed. Preview again. If the server was restored, preserve local files and check the backup."
-    case .http(412): "Another device published changes. Preview again."
+    case .http(413): "The share or request is too large. Start a new share."
+    case .http(412): "Changes or permissions have moved ahead. Refresh and retry."
     case .http(401), .http(403): "Access denied. Check your device token and write permissions."
     case .http(let code): "Sync server returned HTTP \(code)."
     }
@@ -69,17 +91,22 @@ struct SyncFolder: Sendable {
   let vault: VaultDisk
   let disk: VaultDisk
   let folder: String
+  private let identity: String
 
-  init(root: URL, folder: String) throws {
+  init(root: URL, folder: String, expectedIdentity: String? = nil) throws {
     self.folder = folder
     vault = VaultDisk(root: root)
     let scoped = folder.isEmpty ? root : try vault.file(folder).url
     disk = VaultDisk(root: scoped)
+    identity = try expectedIdentity ?? SyncIdentity.account(scoped)
     try validate()
   }
 
-  private func validate() throws {
+  func validate() throws {
     if !folder.isEmpty { _ = try vault.file(folder) }
+    guard try SyncIdentity.account(disk.root) == identity else {
+      throw VaultIssue("Shared folder changed. Verify the files before pairing again.")
+    }
     let values = try URL(fileURLWithPath: disk.root.path).resourceValues(forKeys: [
       .isDirectoryKey, .isSymbolicLinkKey,
     ])
@@ -133,10 +160,12 @@ struct SyncFolder: Sendable {
       files[path] = try disk.file(path).read()
     }
     if let failure { throw failure }
+    try validate()
     return files
   }
 
   func checkDestinations(_ files: [SyncRevision]) throws {
+    try validate()
     let targets = Set(files.map { linkKey(path: $0.path) })
     guard targets.count == files.count else {
       throw VaultIssue("Resolve duplicate filenames before syncing.")
@@ -171,9 +200,11 @@ struct SyncFolder: Sendable {
     try checkDestinations(plan.result)
     // Retire old names before creating new ones, including case-only moves.
     for (path, bytes) in plan.local where output[path] == nil {
+      try validate()
       try disk.trash(path, expecting: bytes)
     }
     for (path, bytes) in output where plan.local[path] != bytes {
+      try validate()
       if let before = plan.local[path] {
         try disk.file(path).replace(bytes, expecting: before)
       } else {
@@ -189,6 +220,10 @@ struct SyncPreview: Sendable {
   let history: [SyncVersion]
   let queued: Int
   let notices: [String]
+  let access: PrivateSync.Access?
+  let needsBaseline: Bool
+  let liveSafe: Bool
+  var canApply: Bool { access != .viewer || !plan.uploads }
 }
 
 actor VaultSync {
@@ -208,8 +243,30 @@ actor VaultSync {
     return fd
   }
 
-  init(root: URL, scope: String, pair: SyncPair, storage: URL? = nil) throws {
-    folder = try SyncFolder(root: root, folder: scope)
+  static func connect(
+    root: URL, scope: String, pair: SyncPair, storage: URL? = nil, expectedIdentity: String? = nil
+  ) async throws
+    -> VaultSync
+  {
+    if pair.folderOnly != true {
+      return try VaultSync(root: root, scope: scope, pair: pair, storage: storage)
+    }
+    guard !scope.isEmpty, pair.invitation != true else { throw SyncFault.invalidConfiguration }
+    let report = try await pair.membership()
+    return try VaultSync(
+      root: root, scope: scope, pair: pair, storage: storage, keys: pair.keys(report),
+      expectedIdentity: expectedIdentity)
+  }
+
+  init(
+    root: URL, scope: String, pair: SyncPair, storage: URL? = nil, keys: [Data] = [],
+    expectedIdentity: String? = nil
+  ) throws {
+    guard pair.folderOnly != true || !scope.isEmpty else {
+      throw VaultIssue("Select a dedicated folder for this invitation.")
+    }
+    guard (pair.folderOnly == true) == !keys.isEmpty else { throw SyncFault.invalidConfiguration }
+    folder = try SyncFolder(root: root, folder: scope, expectedIdentity: expectedIdentity)
     let location =
       try storage
       ?? URL.applicationSupportDirectory.appending(path: "PrivateSync")
@@ -217,10 +274,10 @@ actor VaultSync {
     let binding = Data(SHA256.hash(data: Data((pair.server.absoluteString + "|" + scope).utf8)))
       .map { String(format: "%02x", $0) }.joined()
     let directory = location.appending(path: binding)
-    key = SymmetricKey(data: pair.key)
+    key = SymmetricKey(data: keys.first ?? pair.key)
     let transport = try PrivateSync(
       root: directory, server: pair.server, share: pair.share,
-      token: pair.token, key: key)
+      token: pair.token, key: key, keys: keys)
     archive = SyncArchive(transport)
     state = directory.appending(path: pair.share)
   }
@@ -268,6 +325,7 @@ actor VaultSync {
     try await archive.transport.checkOwnership()
     let local = try folder.scan()
     try await refresh()
+    let access = await archive.transport.access
     let applied =
       FileManager.default.fileExists(atPath: baseline.path)
       ? try JSONDecoder().decode(UUID.self, from: Data(contentsOf: baseline)) : nil
@@ -275,6 +333,7 @@ actor VaultSync {
     let pending = try loadPlan()
     var notices: [String] = []
     let plan: SyncPlan
+    var safe = false
     if let pending, archive.history.contains(where: { $0.id == pending.target }),
       applied != pending.target, pending.needsReplay(local)
     {
@@ -290,7 +349,14 @@ actor VaultSync {
       let base = try await archive.files(applied)
       let remote = try await archive.files(latest)
       plan = try SyncPlan.make(
-        base: base, remote: remote, local: local, parent: latest, deleteMissing: deleteMissing)
+        base: base, remote: remote, local: local, parent: latest,
+        deleteMissing: deleteMissing && access != .viewer)
+      let output = plan.output
+      safe =
+        applied != nil && pending == nil && plan.warnings.isEmpty
+        && (!plan.uploads || access == .editor)
+        && base.allSatisfy { local[$0.path] != nil && output[$0.path] != nil }
+        && remote.allSatisfy { output[$0.path] != nil }
     }
     try folder.checkDestinations(plan.result)
     for file in plan.result {
@@ -313,7 +379,8 @@ actor VaultSync {
     }
     return SyncPreview(
       plan: plan, history: archive.history, queued: await archive.transport.pending,
-      notices: notices)
+      notices: notices, access: access, needsBaseline: applied != latest,
+      liveSafe: safe && notices.isEmpty)
   }
 
   func apply(_ plan: SyncPlan) async throws {
@@ -323,6 +390,9 @@ actor VaultSync {
     guard try folder.scan() == plan.local else { throw NoteError.changed }
     try await refresh()
     guard archive.history.last?.id == plan.parent else { throw SyncFault.historyChanged }
+    // Refresh rechecks the role, including when the server has no new revisions.
+    if plan.uploads, await archive.transport.access == .viewer { throw SyncFault.http(403) }
+    try folder.validate()
     try record(plan)
     if plan.uploads {
       var updated = archive
@@ -342,6 +412,7 @@ actor VaultSync {
     try await archive.transport.checkOwnership()
     let local = try folder.scan()
     try await refresh()
+    guard await archive.transport.access != .viewer else { throw SyncFault.http(403) }
     guard let current = archive.history.last?.id else { throw SyncFault.historyChanged }
     let head = try await archive.files(current)
     guard Dictionary(uniqueKeysWithValues: head.map { ($0.path, $0.bytes) }) == local

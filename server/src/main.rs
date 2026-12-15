@@ -1,4 +1,5 @@
 //! Cairn v1 development server. The append-only log contains opaque client envelopes.
+mod membership;
 use axum::{
     Router,
     body::Bytes,
@@ -22,10 +23,14 @@ struct Grant {
     share: String,
     token_hash: String,
     write: bool,
+    #[serde(default)]
+    folder_only: bool,
+    #[serde(default)]
+    owner: bool,
 }
 
 struct Server {
-    grants: Vec<Grant>,
+    config: std::path::PathBuf,
     db: Mutex<Connection>,
 }
 
@@ -36,16 +41,68 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
+fn load_grants(config: &std::path::Path) -> Result<Vec<Grant>, Box<dyn std::error::Error>> {
+    let grants: Vec<Grant> = serde_json::from_slice(&std::fs::read(config)?)?;
+    let mut seen = HashSet::new();
+    if grants.iter().any(|g| {
+        (g.owner
+            && (!g.folder_only
+                || !g.write
+                || grants.iter().filter(|other| other.share == g.share).count() != 1))
+            || !valid_id(&g.share)
+            || g.token_hash.len() != 64
+            || !g
+                .token_hash
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || !seen.insert(&g.token_hash)
+    }) {
+        return Err(
+            "Expected 32 lowercase hex share IDs and unique 64 lowercase hex SHA-256 token hashes"
+                .into(),
+        );
+    }
+    Ok(grants)
+}
+
+fn credential(headers: &HeaderMap) -> Result<String, Status> {
+    let token = headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or(Status::UNAUTHORIZED)?;
+    Ok(format!("{:x}", Sha256::digest(token.as_bytes())))
+}
+
 impl Server {
-    fn authorize(&self, headers: &HeaderMap, share: &str, writing: bool) -> Result<(), Status> {
-        let token = headers
-            .get(AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .ok_or(Status::UNAUTHORIZED)?;
-        let digest = format!("{:x}", Sha256::digest(token.as_bytes()));
-        let grant = self
-            .grants
+    fn authorize(
+        &self,
+        db: &Connection,
+        headers: &HeaderMap,
+        share: &str,
+        writing: bool,
+    ) -> Result<&'static str, Status> {
+        let digest = credential(headers)?;
+        // Re-open the atomically replaced file for every operation. A malformed
+        // replacement must never leave a revoked credential working.
+        let grants = load_grants(&self.config).map_err(|_| Status::SERVICE_UNAVAILABLE)?;
+        if let Some(owner) = grants.iter().find(|g| g.share == share && g.owner) {
+            if headers.get("x-cairn-scope").and_then(|v| v.to_str().ok()) != Some("folder") {
+                return Err(Status::FORBIDDEN);
+            }
+            let role = membership::access(
+                db,
+                share,
+                &digest,
+                headers,
+                bool::from(owner.token_hash.as_bytes().ct_eq(digest.as_bytes())),
+            )?;
+            if writing && role != "editor" {
+                return Err(Status::FORBIDDEN);
+            }
+            return Ok(role);
+        }
+        let grant = grants
             .iter()
             .find(|g| {
                 g.share == share && bool::from(g.token_hash.as_bytes().ct_eq(digest.as_bytes()))
@@ -54,19 +111,32 @@ impl Server {
         if writing && !grant.write {
             return Err(Status::FORBIDDEN);
         }
-        Ok(())
+        if grant.folder_only
+            && headers.get("x-cairn-scope").and_then(|v| v.to_str().ok()) != Some("folder")
+        {
+            return Err(Status::FORBIDDEN);
+        }
+        Ok(if grant.write { "editor" } else { "viewer" })
     }
 
-    async fn run<T: Send + 'static>(
+    async fn run(
         self: Arc<Self>,
-        work: impl FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
-    ) -> Result<T, Status> {
+        headers: HeaderMap,
+        share: String,
+        writing: bool,
+        work: impl FnOnce(&mut Connection, String) -> rusqlite::Result<Response> + Send + 'static,
+    ) -> Result<Response, Status> {
         tokio::task::spawn_blocking(move || {
             let mut db = self.db.lock().map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
-            work(&mut db).map_err(|err| {
+            let role = self.authorize(&db, &headers, &share, writing)?;
+            let mut response = work(&mut db, share).map_err(|err| {
                 eprintln!("Storage error: {err}");
                 Status::INTERNAL_SERVER_ERROR
-            })
+            })?;
+            response
+                .headers_mut()
+                .insert("x-cairn-role", axum::http::HeaderValue::from_static(role));
+            Ok(response)
         })
         .await
         .map_err(|_| Status::INTERNAL_SERVER_ERROR)?
@@ -79,7 +149,16 @@ async fn append(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Status> {
-    server.authorize(&headers, &share, true)?;
+    if let Some(value) = headers.get("x-cairn-epoch") {
+        let epoch = value
+            .to_str()
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .ok_or(Status::BAD_REQUEST)?;
+        if body.len() < 32 || !body.starts_with(&epoch.to_be_bytes()) {
+            return Err(Status::BAD_REQUEST);
+        }
+    }
     if !valid_id(&id) || body.len() < 28 {
         return Err(Status::BAD_REQUEST);
     }
@@ -100,7 +179,7 @@ async fn append(
         })
         .transpose()?;
     server
-        .run(move |db| {
+        .run(headers, share, true, move |db, share| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if let Some(anchor) = anchor
                 && tx
@@ -160,11 +239,10 @@ async fn next(
     Path((share, cursor)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, Status> {
-    server.authorize(&headers, &share, false)?;
     if cursor != "start" && !valid_id(&cursor) {
         return Err(Status::BAD_REQUEST);
     }
-    server.run(move |db| {
+    server.run(headers, share, false, move |db, share| {
         let after = if cursor == "start" { 0_i64 } else {
             let Some(seq) = db.query_row("SELECT seq FROM ops WHERE share=?1 AND id=?2",
                 params![share,cursor], |row| row.get(0)).optional()? else {
@@ -188,24 +266,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .next()
         .ok_or("Expected database path and grants.json")?;
     let config = args.next().ok_or("Expected grants.json")?;
-    let grants: Vec<Grant> = serde_json::from_slice(&std::fs::read(config)?)?;
-    let mut seen = HashSet::new();
-    if grants.is_empty()
-        || grants.iter().any(|g| {
-            !valid_id(&g.share)
-                || g.token_hash.len() != 64
-                || !g
-                    .token_hash
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                || !seen.insert(&g.token_hash)
-        })
-    {
-        return Err(
-            "Expected 32 lowercase hex share IDs and unique 64 lowercase hex SHA-256 token hashes"
-                .into(),
-        );
-    }
+    let config = std::path::PathBuf::from(config);
+    load_grants(&config)?;
     let db = Connection::open(db_path)?;
     db.execute_batch(
         "PRAGMA synchronous=FULL;
@@ -214,12 +276,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
           envelope BLOB NOT NULL, PRIMARY KEY(share,seq), UNIQUE(share,id)
         ) STRICT;",
     )?;
+    membership::initialize(&db)?;
     let app = Router::new()
+        .route(
+            "/v1/shares/{share}/members",
+            get(membership::list).post(membership::modify),
+        )
         .route("/v1/shares/{share}/ops/{id}", put(append))
         .route("/v1/shares/{share}/next/{cursor}", get(next))
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .with_state(Arc::new(Server {
-            grants,
+            config,
             db: Mutex::new(db),
         }));
     let port = std::env::var("CAIRN_PORT")

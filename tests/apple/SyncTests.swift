@@ -7,7 +7,7 @@ final class SyncTests: XCTestCase {
   func testVaultSync() async throws {
     let config = (ProcessInfo.processInfo.environment["CAIRN_TEST_PAIR"] ?? "").components(
       separatedBy: ":")
-    guard config.count == 6 else { throw XCTSkip("Use scripts/roundtrip.sh") }
+    guard config.count >= 6 else { throw XCTSkip("Use scripts/roundtrip.sh") }
     let pair = SyncPair(
       server: URL(string: "http://127.0.0.1:" + config[0])!,
       share: config[4], token: config[5], key: Data(SHA256.hash(data: Data(config[3].utf8))))
@@ -34,6 +34,8 @@ final class SyncTests: XCTestCase {
     if config[1] == "restore" {
       let clean = try await two.preview()
       XCTAssertGreaterThan(clean.history.count, 4)
+      XCTAssertEqual(clean.access, .viewer)
+      XCTAssertTrue(clean.canApply)
       XCTAssertFalse(clean.plan.uploads)
       try await two.apply(clean.plan)
       XCTAssertEqual(try Data(contentsOf: b.appending(path: "Trail.md")), original)
@@ -44,19 +46,22 @@ final class SyncTests: XCTestCase {
         XCTFail("Viewer uploaded an edit")
       } catch SyncFault.http(403) {}
       let rejected = await two.hasPendingWork
-      XCTAssertTrue(rejected)
+      XCTAssertFalse(rejected)
       try await two.discardPendingWork()
       let cleared = await two.hasPendingWork
       XCTAssertFalse(cleared)
       let next = try await two.preview()
       XCTAssertEqual(next.queued, 0)
       XCTAssertTrue(next.plan.uploads)
+      XCTAssertFalse(next.canApply)
       XCTAssertEqual(try Data(contentsOf: b.appending(path: "Trail.md")), Data("private edit".utf8))
       return
     }
     let otherWindow = try VaultSync(
       root: a, scope: "Share", pair: pair, storage: root.appending(path: "sa"))
     let plan = try await one.preview()
+    XCTAssertFalse(plan.liveSafe)
+    XCTAssertEqual(plan.access, .editor)
     XCTAssertEqual(plan.plan.result.count, 2)
     XCTAssertFalse(plan.notices.isEmpty)
     try await one.apply(plan.plan)
@@ -99,11 +104,13 @@ final class SyncTests: XCTestCase {
     try await one.apply(one.preview().plan)
     try fm.removeItem(at: moved)
     let safe = try await one.preview()
+    XCTAssertFalse(safe.liveSafe)
     XCTAssertFalse(safe.plan.uploads)
     try await one.apply(one.preview(deleteMissing: true).plan)
     let retained = Data("saved while offline".utf8)
     try retained.write(to: b.appending(path: "Moved.md"))
     let conflict = try await two.preview()
+    XCTAssertFalse(conflict.liveSafe)
     XCTAssertFalse(conflict.plan.warnings.isEmpty)
     try await two.apply(conflict.plan)
     XCTAssertEqual(try Data(contentsOf: b.appending(path: "Moved recovered 1.md")), retained)
@@ -129,7 +136,7 @@ final class SyncTests: XCTestCase {
     } catch {}
   }
 
-  func testPairingStorage() throws {
+  @MainActor func testPairingStorage() throws {
     let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     let moved = root.appendingPathExtension("moved")
     let fm = FileManager.default
@@ -143,22 +150,107 @@ final class SyncTests: XCTestCase {
       server: URL(string: "https://example.invalid")!, share: String(repeating: "a", count: 32),
       token: String(repeating: "b", count: 64), key: Data(repeating: 5, count: 32))
     let saved = SavedPair(pair: pair, folder: "Notes")
-    try saved.save(root)
-    defer { try? SavedPair.remove(root) }
-    XCTAssertEqual(try SavedPair.read(root)?.pair.key, pair.key)
-    XCTAssertThrowsError(try SavedPair(pair: pair, folder: "Elsewhere").save(root))
+    XCTAssertEqual(try SavedPair.decode(JSONEncoder().encode(saved)), [saved])
+    try SavedPair.store(root, replacing: [], with: [saved])
     let child = root.appending(path: "Notes/Child")
-    defer { try? SavedPair.remove(child) }
-    XCTAssertThrowsError(try saved.save(child))
+    XCTAssertThrowsError(try SavedPair.store(child, replacing: [], with: [saved]))
+    let second = SyncPair(
+      server: pair.server, share: String(repeating: "c", count: 32), token: pair.token,
+      key: pair.key)
+    for name in ["NOTES/Child", ""] {
+      XCTAssertThrowsError(
+        try SavedPair.store(
+          root, replacing: [saved], with: [saved, SavedPair(pair: second, folder: name)]))
+    }
+    XCTAssertThrowsError(
+      try SavedPair.store(
+        root, replacing: [saved], with: [saved, SavedPair(pair: pair, folder: "Elsewhere")]))
+    let other = SavedPair(pair: second, folder: "Elsewhere")
+    try SavedPair.store(root, replacing: [saved], with: [saved, other])
+    XCTAssertThrowsError(try SavedPair.store(root, replacing: [saved], with: []))
     let original = try SyncIdentity.account(root)
     try fm.moveItem(at: root, to: moved)
-    defer { try? SavedPair.remove(moved) }
     XCTAssertEqual(try SyncIdentity.account(moved), original)
-    XCTAssertEqual(try SavedPair.read(moved)?.pair.key, pair.key)
+    XCTAssertEqual(try SavedPair.read(moved), [saved, other])
     try fm.createDirectory(at: root, withIntermediateDirectories: true)
-    XCTAssertNil(try SavedPair.read(root))
-    try SavedPair.remove(moved)
-    XCTAssertNil(try SavedPair.read(moved))
+    XCTAssertTrue(try SavedPair.read(root).isEmpty)
+    try SavedPair.store(moved, replacing: [saved, other], with: [other])
+    XCTAssertEqual(try SavedPair.read(moved), [other])
+    try SavedPair.store(moved, replacing: [other], with: [])
+    XCTAssertTrue(try SavedPair.read(moved).isEmpty)
+  }
+
+  @MainActor func testLiveFolder() async throws {
+    let config = (ProcessInfo.processInfo.environment["CAIRN_TEST_PAIR"] ?? "").components(
+      separatedBy: ":")
+    guard config.count == 8 else { throw XCTSkip("Use scripts/roundtrip.sh") }
+    let key = Data(SHA256.hash(data: Data(config[3].utf8)))
+    let raw: [String: Any] = [
+      "share": config[6], "token": config[7], "key": key.base64EncodedString(), "owner": true,
+      "folderOnly": true, "server": "http://127.0.0.1:" + config[0],
+    ]
+    let owner = try SyncPair(
+      code: JSONSerialization.data(withJSONObject: raw).base64EncodedString())
+    let invitation = try await owner.invite(owner.membership(), label: "Reader", role: "viewer")
+    let ticket = try SyncPair(code: invitation)
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appending(path: UUID().uuidString)
+    let source = root.appending(path: "Source")
+    let dest = root.appending(path: "Dest")
+    for folder in [source, dest] {
+      try fm.createDirectory(at: folder.appending(path: "Share"), withIntermediateDirectories: true)
+    }
+    defer { try? fm.removeItem(at: root) }
+    let file = source.appending(path: "Share/Plan.md")
+    let target = dest.appending(path: "Share/Plan.md")
+    try Data("one".utf8).write(to: file)
+    let writer = try await VaultSync.connect(
+      root: source, scope: "Share", pair: owner, storage: root.appending(path: "server-state"))
+    try await writer.apply(writer.preview().plan)
+    let pending = SavedPair(pair: ticket, folder: "Share", pendingToken: SyncPair.randomToken())
+    try SavedPair.store(dest, replacing: [], with: [pending])
+    // Simulate a lost response and reopen using only the saved credentials.
+    _ = try await ticket.claim(device: XCTUnwrap(pending.pendingToken))
+    let resumed = try XCTUnwrap(SavedPair.read(dest).first)
+    let guest = try await resumed.pair.claim(device: XCTUnwrap(resumed.pendingToken))
+    let reader = try await VaultSync.connect(root: dest, scope: "Share", pair: guest)
+    try await reader.apply(reader.preview().plan)
+    let saved = SavedPair(
+      pair: guest, folder: "Share", live: true,
+      folderIdentity: try SyncIdentity.account(dest.appending(path: "Share")))
+    try SavedPair.store(dest, replacing: [pending], with: [saved])
+    defer { try? SavedPair.store(dest, replacing: [saved], with: []) }
+    let library = Library()
+    library.root = dest
+    let other = Library()
+    other.root = dest
+    other.index = try VaultIndex(VaultDisk(root: dest))
+    other.dirty = true
+    let second = Task { await other.watchShares(dest, interval: .milliseconds(100)) }
+    defer { second.cancel() }
+    try Data("two".utf8).write(to: file)
+    let change = try await writer.preview()
+    XCTAssertTrue(change.liveSafe)
+    try await writer.apply(change.plan)
+    library.dirty = true
+    let task = Task { await library.watchShares(dest, interval: .milliseconds(100)) }
+    defer { task.cancel() }
+    try await Task.sleep(for: .milliseconds(300))
+    XCTAssertEqual(try Data(contentsOf: target), Data("one".utf8))
+    library.dirty = false
+    for _ in 0..<100 {
+      if library.index.text["Share/Plan.md"] == "two" { break }
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    XCTAssertEqual(try Data(contentsOf: target), Data("two".utf8))
+    XCTAssertEqual(library.index.text["Share/Plan.md"], "two")
+    XCTAssertEqual(other.index.text["Share/Plan.md"], "one")
+    other.dirty = false
+    for _ in 0..<100 {
+      if other.index.text["Share/Plan.md"] == "two" { break }
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    XCTAssertEqual(other.index.text["Share/Plan.md"], "two")
   }
 
   func testAbandonedUploadIsNotReplayed() async throws {
@@ -196,6 +288,29 @@ final class SyncTests: XCTestCase {
     XCTAssertEqual(recovery.output["Trips/Journal.md"], local["Trips/Journal.md"])
     XCTAssertEqual(recovery.output["Trips/Camp recovered 1.md"], local[path])
     XCTAssertEqual(recovery.output[path], remote.bytes)
+  }
+
+  func testMovedAndReplacedFolderCannotReceiveAnInstall() throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? fm.removeItem(at: root) }
+    let original = root.appending(path: "Trips")
+    let moved = root.appending(path: "Travel")
+    try fm.createDirectory(at: original, withIntermediateDirectories: true)
+    let identity = try SyncIdentity.account(original)
+    let folder = try SyncFolder(root: root, folder: "Trips", expectedIdentity: identity)
+    let file = SyncRevision(fileID: UUID(), path: "Plan.md", bytes: Data("remote".utf8))
+    let plan = try SyncPlan.make(
+      base: [], remote: [file], local: folder.scan(), parent: UUID(), deleteMissing: false)
+    try fm.moveItem(at: original, to: moved)
+    XCTAssertThrowsError(try folder.scan())
+    XCTAssertThrowsError(try folder.install(plan))
+    XCTAssertFalse(fm.fileExists(atPath: original.path))
+    try fm.createDirectory(at: original, withIntermediateDirectories: false)
+    XCTAssertThrowsError(try SyncFolder(root: root, folder: "Trips", expectedIdentity: identity))
+    XCTAssertThrowsError(try folder.install(plan))
+    XCTAssertTrue(try fm.contentsOfDirectory(atPath: original.path).isEmpty)
+    XCTAssertTrue(try fm.contentsOfDirectory(atPath: moved.path).isEmpty)
   }
 
   func testInvalidDestinations() throws {

@@ -24,11 +24,16 @@ def main():
     parser.add_argument("action", choices=["init", "issue", "revoke", "export"])
     parser.add_argument("device", nargs="?", help="unique device name")
     parser.add_argument("--server", help="HTTPS URL for the pairing code")
-    parser.add_argument("--viewer", action="store_true")
+    parser.add_argument("--viewer", action="store_true", help="read-only private device")
+    parser.add_argument("--shared-folder", action="store_true", help="init a new folder-only share")
     parser.add_argument("--directory", type=Path, default=Path.home()/".cairn-admin")
     args = parser.parse_args()
     if bool(args.device) != (args.action != "export"):
-        parser.error("Supply a device for init, issue or revoke. Export takes no device.")
+        parser.error("Supply a device except for export.")
+    if args.shared_folder and args.action != "init":
+        parser.error("Use --shared-folder only when initializing a new share.")
+    if args.viewer and (args.action not in ("init", "issue") or args.shared_folder):
+        parser.error("Use --viewer only for private devices.")
     os.umask(0o077)
     directory = args.directory
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -38,12 +43,15 @@ def main():
         if recovery.exists() or grants.exists():
             parser.error("Refusing to replace an existing share")
         data = dict(share=secrets.token_hex(16), key=base64.b64encode(secrets.token_bytes(32)).decode(),
-                    devices={})
+                    devices={}, folder_only=args.shared_folder)
     else:
         if not recovery.is_file():
             parser.error("Missing recovery.json. Run init for a new share or restore your offline recovery file.")
         data = json.loads(recovery.read_text())
     devices = data["devices"]
+    shared = data.get("folder_only", False)
+    if args.action == "issue" and shared:
+        parser.error("Use Members in the Apple app to issue a single-use invitation.")
     if args.action == "revoke":
         if args.device not in devices:
             parser.error("Unknown device")
@@ -59,11 +67,14 @@ def main():
     if args.action != "export":
         save(recovery, data)
     save(grants, [dict(share=g["share"], write=g["write"],
+                       **({"folder_only": True, "owner": True} if shared else {}),
                        token_hash=hashlib.sha256(g["token"].encode()).hexdigest())
                   for g in devices.values()])
     if args.action in ("init", "issue"):
         pair = dict(server=args.server, share=data["share"], key=data["key"],
                     token=devices[args.device]["token"])
+        if shared:
+            pair.update(folderOnly=True, owner=True)
         print(base64.b64encode(json.dumps(pair).encode()).decode())
 
 
