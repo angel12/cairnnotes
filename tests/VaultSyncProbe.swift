@@ -15,6 +15,13 @@ import Foundation
       } catch is VaultIssue { return }
     }
     let action = args[2]
+    if action == "blocked-scan" {
+      let folder = try SyncFolder(root: root.appending(path: "Vault"), folder: "")
+      do {
+        _ = try folder.scan()
+        fatalError("Accepted an unavailable file")
+      } catch NoteError.unavailable { return }
+    }
     if action == "claim" {
       let claimed = try await pair.claim()
       print(try JSONEncoder().encode(claimed).base64EncodedString())
@@ -185,6 +192,48 @@ import Foundation
       return
     }
     let preview = try await engine.preview()
+    if action == "stale-download" {
+      precondition(!preview.plan.uploads && preview.plan.local != preview.plan.output)
+      let note = root.appending(path: "Vault/Note.md")
+      let original = try Data(contentsOf: note)
+      try Data("racing edit".utf8).write(to: note)
+      do {
+        try await engine.apply(preview.plan)
+        fatalError("Overwrote a concurrent edit")
+      } catch NoteError.changed {}
+      let pending = await engine.hasPendingWork
+      let saved = try Data(contentsOf: note)
+      precondition(!pending && saved == Data("racing edit".utf8))
+      try original.write(to: note)
+      let outcome = try await engine.apply(preview.plan) { false }
+      let deferred = await engine.hasPendingWork
+      precondition(outcome == .deferred && !deferred)
+      return
+    }
+    if ["interrupt-upload", "interrupt-baseline", "interrupt-download"].contains(action) {
+      // Fail the final baseline write after publication or installation.
+      precondition(preview.plan.uploads == (action == "interrupt-upload"))
+      precondition((preview.plan.local != preview.plan.output) == (action == "interrupt-download"))
+      let state = try SyncFileAction.directory(
+        root: root.appending(path: "Vault"), scope: "", pair: pair, storage: root.appending(path: "State")
+      ).appending(path: pair.share)
+      let marker = state.appending(path: "applied.json")
+      let prior = try? Data(contentsOf: marker)
+      if prior != nil { try FileManager.default.removeItem(at: marker) }
+      try FileManager.default.createDirectory(at: marker, withIntermediateDirectories: false)
+      defer {
+        try? FileManager.default.removeItem(at: marker)
+        try? prior?.write(to: marker)
+      }
+      do {
+        try await engine.apply(preview.plan)
+        fatalError("Unexpectedly replaced baseline directory")
+      } catch is CocoaError {
+        let operation = await engine.operation(for: preview.plan.target)
+        precondition(operation != nil)
+      }
+      return
+    }
     if args[2] == "downgrade" {
       precondition(preview.access == .editor && preview.plan.uploads)
       FileHandle.standardOutput.write(Data("ready\n".utf8))

@@ -1,4 +1,5 @@
 // Typed projection. Vault writes restore opaque metadata through the Rust writer.
+import CoreGraphics
 import Foundation
 
 enum InkError: LocalizedError {

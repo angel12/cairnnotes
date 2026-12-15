@@ -41,7 +41,7 @@ pub fn classify(path: &str) -> (usize, Option<&str>) {
         ["v1", "shares", share, rest @ ..] => {
             let share = crate::valid_id(share).then_some(*share);
             let family = match rest {
-                ["ops", _] => "ops",
+                ["ops", _] | ["parts"] => "ops",
                 ["next", _] => "next",
                 ["members"] => "members",
                 ["live", _, "presence", _] => "presence",
