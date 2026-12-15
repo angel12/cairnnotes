@@ -33,7 +33,7 @@ pub fn access(
     digest: &str,
     headers: &HeaderMap,
     owner: bool,
-) -> Result<&'static str, Status> {
+) -> Result<&'static str, Failure> {
     let role = if owner {
         "editor"
     } else {
@@ -55,13 +55,28 @@ pub fn access(
         .and_then(|s| s.parse().ok())
         != Some(epoch)
     {
-        return Err(Status::PRECONDITION_FAILED);
+        // Folder shares always require the current epoch; tell the client which.
+        return Err(Failure::StaleEpoch(epoch));
     }
     Ok(role)
 }
 
-fn internal(_: rusqlite::Error) -> Status {
+fn internal(err: rusqlite::Error) -> Status {
+    eprintln!("Storage error: {err}");
     Status::INTERNAL_SERVER_ERROR
+}
+
+/// A uniqueness violation is a genuine conflict; any other storage failure is
+/// the server's fault and must not look like one to retrying clients.
+pub(crate) fn conflict(err: rusqlite::Error) -> Status {
+    match err {
+        rusqlite::Error::SqliteFailure(e, _)
+            if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            Status::CONFLICT
+        }
+        err => internal(err),
+    }
 }
 
 #[derive(Serialize)]
@@ -142,7 +157,7 @@ fn handle(
                 WHERE share=?2 AND id=?3 AND ticket=?4 AND expires>unixepoch() AND device IS NULL",
                     params![device, share, c.id, digest],
                 )
-                .map_err(|_| Status::CONFLICT)?;
+                .map_err(conflict)?;
             if changed == 0 {
                 return Err(Status::FORBIDDEN);
             }
@@ -198,7 +213,7 @@ fn handle(
                         .filter(|v| valid_hash(v))
                         .ok_or(Status::BAD_REQUEST)?;
                     tx.execute("INSERT INTO members_v1(share,id,label,role,ticket,expires,wrapped) VALUES(?1,?2,?3,?4,?5,unixepoch()+86400,?6)",
-                        params![share,c.id,label,role()?,ticket,bundle(&c,&c.id)?]).map_err(|_|Status::CONFLICT)?;
+                        params![share,c.id,label,role()?,ticket,bundle(&c,&c.id)?]).map_err(conflict)?;
                 }
                 "role" => {
                     if tx
@@ -287,19 +302,16 @@ fn handle(
         .optional()
         .map_err(internal)?
         .unwrap_or_else(|| "start".to_owned());
-    Ok((
-        [("cache-control", "no-store")],
-        Json(Report {
-            epoch,
-            version,
-            head,
-            members,
-            wrapped,
-            id,
-            role,
-        }),
-    )
-        .into_response())
+    Ok(Json(Report {
+        epoch,
+        version,
+        head,
+        members,
+        wrapped,
+        id,
+        role,
+    })
+    .into_response())
 }
 
 async fn request(
@@ -308,13 +320,16 @@ async fn request(
     headers: HeaderMap,
     change: Option<Change>,
 ) -> Result<Response, Status> {
+    if !valid_id(&share) {
+        return Err(Status::BAD_REQUEST);
+    }
     let digest = credential(&headers)?;
     tokio::task::spawn_blocking(move || {
+        let grants = server.grants()?;
         let mut db = server
             .db
             .lock()
             .map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
-        let grants = load_grants(&server.config).map_err(|_| Status::SERVICE_UNAVAILABLE)?;
         let root = grants
             .iter()
             .find(|g| g.share == share && g.owner)
