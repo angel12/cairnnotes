@@ -519,13 +519,19 @@ async fn claims_distinguish_conflicts_from_refusals() {
         claim(&app, MEMBER, "ticket-a", "laptop").await,
         Status::FORBIDDEN
     );
-    // One device cannot hold two memberships: a genuine conflict.
+    // One device cannot hold two memberships. The refusal looks like any other
+    // failed claim, so it does not reveal that the device is a member elsewhere.
     assert_eq!(
         claim(&app, SECOND, "ticket-b", "phone").await,
-        Status::CONFLICT
+        Status::FORBIDDEN
     );
-    // Duplicate invitations conflict too.
-    assert_eq!(invite(&app, MEMBER, "ticket-c", 3).await, Status::CONFLICT);
+    // The invitation is still open for a fresh device.
+    assert_eq!(
+        claim(&app, SECOND, "ticket-b", "tablet").await,
+        Status::NO_CONTENT
+    );
+    // Duplicate invitations are a genuine conflict.
+    assert_eq!(invite(&app, MEMBER, "ticket-c", 4).await, Status::CONFLICT);
 }
 
 #[test]
