@@ -72,8 +72,13 @@ final class VaultTests: XCTestCase {
     try FileManager.default.createSymbolicLink(
       at: disk.root.appending(path: "North/Shortcut"),
       withDestinationURL: disk.root.appending(path: "South"))
-    let parent = disk.root.appending(path: ".linked")
-    try FileManager.default.createSymbolicLink(at: parent, withDestinationURL: disk.root)
+    // Expand the link by two components independently of any /var alias.
+    let destination = disk.root.appending(path: "Storage/Vaults/Active")
+    try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+    try FileManager.default.moveItem(
+      at: disk.root.appending(path: "North"), to: destination.appending(path: "North"))
+    let parent = disk.root.appending(path: "Linked")
+    try FileManager.default.createSymbolicLink(at: parent, withDestinationURL: destination)
     let index = try VaultIndex(VaultDisk(root: parent.appending(path: "North")))
     XCTAssertEqual(index.paths, ["Camp.md", "Maps/2026/Trail.md"])
     XCTAssertEqual(index.folders.sorted(), ["Maps", "Maps/2026"])
