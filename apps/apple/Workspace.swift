@@ -54,7 +54,13 @@ enum VaultAction: String, Identifiable {
     didSet { templates = capture.templates(in: index.paths) }
   }
   private(set) var templates: [String] = []
-  @Published var index = VaultIndex()
+  @Published var index = VaultIndex() {
+    didSet {
+      indexRevision &+= 1
+      if !search.isEmpty { scheduleSearch() }
+    }
+  }
+  private var indexRevision = 0
   private(set) var currentPath: String?
   @Published var root: URL? {
     didSet { if root != oldValue { currentPath = root.map(RecentVault.path) } }
@@ -71,7 +77,36 @@ enum VaultAction: String, Identifiable {
       trackTab(selection)
     }
   }
-  @Published var search = ""
+  @Published var search = "" {
+    didSet { if search != oldValue { scheduleSearch() } }
+  }
+  // Sidebar results for `searchedQuery`, computed off the main actor after a
+  // short pause and again whenever the index changes (#124).
+  @Published private(set) var searchResults: [String] = []
+  @Published private(set) var searchedQuery = ""
+  private var searchTask: Task<Void, Never>?
+  private static let searchDelay = Duration.milliseconds(150)
+
+  private func scheduleSearch() {
+    searchTask?.cancel()
+    guard !search.isEmpty else {
+      searchTask = nil
+      searchResults = []
+      searchedQuery = ""
+      return
+    }
+    searchTask = Task { [weak self] in
+      do { try await Task.sleep(for: Self.searchDelay) } catch { return }
+      guard let self else { return }
+      let query = self.search
+      let revision = self.indexRevision
+      let snapshot = self.index
+      let results = await Task.detached(priority: .userInitiated) { snapshot.search(query) }.value
+      guard !Task.isCancelled, self.search == query, self.indexRevision == revision else { return }
+      self.searchResults = results
+      self.searchedQuery = query
+    }
+  }
   @Published var dirty = false {
     didSet { if !dirty { activeDraft = nil; rebaseRetry?.cancel(); rebaseRetry = nil } }
   }
@@ -107,7 +142,8 @@ enum VaultAction: String, Identifiable {
     activeDraft = PendingEdit(
       pipeline: pipeline, disk: disk, path: path, original: original, text: text,
       canRebase: canRebase, completion: completion)
-    dirty = true
+    // Publishing an unchanged value still re-renders every observer on each keystroke.
+    if !dirty { dirty = true }
     pipeline.schedule(disk: disk, path: path, original: original, text: text) { [weak self] in
       self?.autosave()
     }
@@ -505,8 +541,12 @@ struct Workspace: View {
             vaultHeader
           }
         } else {
-          let results = library.index.search(library.search)
-          Section(results.isEmpty ? "No matches" : "\(results.count) matches") {
+          let results = library.searchResults
+          let pending = library.searchedQuery != library.search
+          Section(
+            pending && results.isEmpty
+              ? "Searching…" : results.isEmpty ? "No matches" : "\(results.count) matches"
+          ) {
             ForEach(results, id: \.self) { path in
               NavigationLink(value: path) { pathLabel(path, systemImage: VaultIndex.icon(path)) }
             }
