@@ -119,6 +119,28 @@ fn over_budget_rewrites_stay_exact_and_converge() {
     assert!(ab.body.contains("appended"));
 }
 
+/// Issue #81: every `edit` call writes with a fresh yrs client ID, so each
+/// call adds a client entry to the replica even when the text barely grows.
+/// This pins the measured cost (about 16 bytes per call) so a change in
+/// either direction is noticed. Swift compacts replicas well before the
+/// 1 MB payload limit.
+#[test]
+fn replica_growth_per_edit_call_is_bounded() {
+    let mut body = String::from("# Note\n");
+    let mut state = edit(&[], &body, "Note.md").unwrap().bytes;
+    let start = state.len();
+    let calls = 1_000;
+    for i in 0..calls {
+        body.push(char::from(b'a' + (i % 26) as u8));
+        state = edit(&state, &body, "Note.md").unwrap().bytes;
+    }
+    let per_call = (state.len() - start - calls) / calls;
+    assert!(
+        (8..=24).contains(&per_call),
+        "{per_call} bytes of metadata per edit call"
+    );
+}
+
 /// Issue #85: the word diffs in `merge_markdown` used a 200 ms deadline, so a
 /// large note merged on a fast device and became a conflict copy on a slow
 /// one. With a work budget the outcome depends only on the three versions:
