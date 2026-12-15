@@ -38,6 +38,31 @@ with tempfile.TemporaryDirectory() as temp:
     vault = work / "Vault"
     shutil.copytree(fixture, vault)
     (vault / "Welcome.md").write_bytes(merged)
+    if "--parity" in sys.argv:
+        log = (source.parent / "mac.log").read_bytes().splitlines()
+
+        def sample(label):
+            encoded, = [line[len(label):] for line in log if line.startswith(label)]
+            return base64.b64decode(encoded, validate=True)
+
+        board = sample(b"CAIRN_BOARD ")
+        table = sample(b"CAIRN_BASE ")
+        node = json.loads(board)["nodes"][0]
+        if not re.fullmatch(r"[0-9a-f]{16}", node["id"]) or json.loads(board) != {
+            "nodes": [{"id": node["id"], "type": "text", "text": "Trailhead",
+                       "x": 0, "y": 0, "width": 250, "height": 160}], "edges": []}:
+            raise ValueError("Unexpected Canvas sample")
+        if table != b"views:\n  - type: table\n    name: Notes\n    order:\n      - file.name\n      - file.folder\n":
+            raise ValueError("Unexpected Bases sample")
+        (vault / "Route.canvas").write_bytes(board)
+        (vault / "Notes.base").write_bytes(table)
+        (vault / "Reading.md").write_text(
+            "# Weather\n> [!tip]- Wind\n> Pack layers\n\n![[North/Camp#Map]]\n"
+            "\n$$x^2$$\n\n```mermaid\nflowchart LR\nA --> B\n```\n"
+            "[[Route.canvas]] [[Notes.base]]\n")
+        # IndexedDB stores file keys as UTF-16BE. The other tokens appear in metadata.
+        tokens.extend([name.encode("utf-16-be") for name in ("Route.canvas", "Notes.base", "Reading.md")])
+        tokens.append(b"Weather")
     if "--daily" in sys.argv:
         # Accept only the seven fixed test cases, never arbitrary vault content.
         log = (source.parent / "mac.log").read_bytes()
@@ -85,11 +110,13 @@ with tempfile.TemporaryDirectory() as temp:
                     raise RuntimeError("Isolated Obsidian instance closed early")
                 # These are evidence of indexing, not a supported Obsidian API.
                 logs = b"".join(f.read_bytes() for f in (profile / "IndexedDB").rglob("*.log"))
-                if all(token in logs for token in tokens) and '"Welcome"' in workspace.read_text():
+                missing = [t for t in tokens if t not in logs]
+                active = '"Welcome"' in workspace.read_text()
+                if not missing and active:
                     break
                 time.sleep(0.25)
             else:
-                raise TimeoutError("Could not verify Obsidian's workspace and metadata cache")
+                raise TimeoutError(f"Workspace loaded {active}, missing cache entries {missing}")
         finally:
             app.terminate()
             app.wait(timeout=15)

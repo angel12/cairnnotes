@@ -1,0 +1,130 @@
+import XCTest
+
+@testable import Cairn
+
+final class ParityTests: XCTestCase {
+  private func vault() throws -> VaultDisk {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+    let disk = VaultDisk(root: root, recoveryRoot: root.appending(path: ".test"))
+    try disk.create("A.md", data: Data("[[B]] [[B]] ![[Flag.png]]".utf8))
+    try disk.create("B.md", data: Data("# Lake\n[[C]] #trips".utf8))
+    try disk.create("C.md", data: Data("![[B#Lake]]".utf8))
+    try disk.create("D.md")
+    try disk.create("Flag.png")
+    return disk
+  }
+
+  func testGraphAndSearch() throws {
+    var index = try VaultIndex(vault())
+    XCTAssertEqual(index.search("links:B"), ["A.md", "C.md"])
+    XCTAssertEqual(index.search("is:orphan OR tag:trips"), ["B.md", "D.md"])
+    XCTAssertEqual(index.search("linkedby:A -file:C"), ["B.md"])
+    let local = index.map(query: "", focus: "A.md", depth: 1, isolates: false)
+    XCTAssertEqual(local.nodes.map { index.paths[Int($0.index)] }, ["A.md", "B.md"])
+    XCTAssertEqual(local.edges.count, 1)
+    XCTAssertEqual(index.map(query: "", focus: "A.md", depth: 2, isolates: false).total, 3)
+    XCTAssertEqual(index.map(query: "tag:trips", focus: "A.md", depth: 2, isolates: false).total, 2)
+    XCTAssertEqual(index.map(query: "", focus: nil, depth: 1, isolates: true).edges.count, 2)
+    index.saved(path: "A.md", body: "No links")
+    XCTAssertEqual(index.map(query: "", focus: nil, depth: 1, isolates: false).total, 2)
+  }
+
+  func testReadingBlocksAndFolding() throws {
+    let index = try VaultIndex(vault())
+    let source = """
+      ---
+      title: hidden
+      ---
+      # First
+      > [!tip]- Weather
+      > Windy
+      ## Child
+      ![[B#Lake]]
+      ```text
+      # literal
+      ![[A]]
+      ```
+      # Second
+      $$x^2$$
+      """
+    let blocks = ReadingBlock.parse(
+      source.replacingOccurrences(of: "\n", with: "\r\n"), path: "A.md", index: index)
+    XCTAssertEqual(
+      blocks,
+      [
+        .heading(1, "First"), .callout("Weather", "Windy", false), .heading(2, "Child"),
+        .embed("B.md", "Lake"), .literal("# literal\n![[A]]"), .heading(1, "Second"),
+        .formula("x^2"),
+      ])
+    XCTAssertEqual(ReadingBlock.visible(blocks, folded: [0, 2]), [0, 5, 6])
+    XCTAssertEqual(ReadingBlock.visible(blocks, folded: [2]), [0, 1, 2, 5, 6])
+    XCTAssertEqual(ReadingBlock.section(blocks, anchor: "child"), Array(blocks[2...4]))
+    XCTAssertEqual(
+      ReadingBlock.section([.prose("Text ^ref")], anchor: "^ref"), [.prose("Text ^ref")])
+  }
+
+  func testNativeMathAndDiagrams() {
+    XCTAssertEqual(
+      ReadingMath.display(#"\pi r^2 + \sqrt{x} + \frac{a}{b} + x_{10}"#),
+      "π r² + √(x) + (a)⁄(b) + x₁₀")
+    XCTAssertEqual(ReadingMath.display(#"\pilot"#), #"\pilot"#)
+    XCTAssertEqual(
+      FlowStep.parse("flowchart LR\nA[Start] --> B --> C[Done]"),
+      [
+        FlowStep(from: "Start", to: "B", vertical: false),
+        FlowStep(from: "B", to: "Done", vertical: false),
+      ])
+    XCTAssertNil(FlowStep.parse("flowchart LR\nA --> B\nclick B callback"))
+  }
+
+  func testSavedWorkspaceSkipsMissingNotes() throws {
+    let disk = try vault()
+    let other = try vault()
+    XCTAssertNotEqual(WorkspaceSettings.key(disk.root), WorkspaceSettings.key(other.root))
+    let layout = SavedLayout(
+      name: "Research", tabs: ["Old.md", "A.md"], selection: "Old.md", reference: "Gone.md",
+      query: "tag:trips")
+    let prefs = WorkspaceSettings(bookmarks: ["A.md"], layouts: [layout], searches: ["tag:trips"])
+    let decoded = WorkspaceSettings.decode(try JSONEncoder().encode(prefs))
+    XCTAssertEqual(decoded.layouts, [layout])
+    let restored = layout.available(in: ["A.md"])
+    XCTAssertEqual(restored.tabs, ["A.md"])
+    XCTAssertEqual(restored.selection, "A.md")
+    XCTAssertNil(restored.reference)
+  }
+
+  func testCollectionCreationAndRoundTrip() throws {
+    let disk = try vault()
+    let path = try CollectionFile.canvas.create("Plans/Trail", in: disk.root)
+    XCTAssertEqual(path, "Plans/Trail.canvas")
+    let file = try disk.file(path)
+    var canvas = try CanvasBuffer(file: file)
+    let original = try file.read()
+    try canvas.save()
+    XCTAssertEqual(try file.read(), original)
+    try canvas.apply(
+      .insert(id: "0000000000000001", kind: "text", content: "Trailhead", x: 0, y: 0))
+    try canvas.save()
+    let saved = try file.read()
+    var stale = canvas
+    try stale.apply(.move(id: "0000000000000001", x: 10, y: 20))
+    try file.replace(original, expecting: saved)
+    XCTAssertThrowsError(try stale.save())
+    XCTAssertEqual(try file.read(), original)
+    try file.replace(saved, expecting: original)
+    XCTAssertThrowsError(try CollectionFile.canvas.create(path, in: disk.root))
+    XCTAssertEqual(try disk.file(path).read(), saved)
+    XCTAssertThrowsError(try CollectionFile.base.create("../escape", in: disk.root))
+    let base = try CollectionFile.base.create("Notes.base", in: disk.root)
+    let bytes = try disk.file(base).read()
+    let definition = try baseTable(
+      source: String(decoding: bytes, as: UTF8.self), inputs: VaultIndex(disk).baseInputs(),
+      selected: 0)
+    XCTAssertEqual(definition.titles.first, "Notes")
+    XCTAssertEqual(try disk.file(base).read(), bytes)
+    print("CAIRN_BOARD " + saved.base64EncodedString())
+    print("CAIRN_BASE " + bytes.base64EncodedString())
+  }
+}

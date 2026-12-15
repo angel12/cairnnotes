@@ -1,0 +1,276 @@
+import SwiftUI
+
+enum ReadingBlock: Equatable {
+  case heading(Int, String)
+  case prose(String)
+  case literal(String)
+  case callout(String, String, Bool?)
+  case diagram([FlowStep])
+  case formula(String)
+  case embed(String, String?)
+  case notice(String)
+
+  // Skip child sections while their parent is folded, retaining child fold
+  // choices when the parent is expanded again.
+  static func visible(_ blocks: [Self], folded: Set<Int>) -> [Int] {
+    var hidden = Int.max
+    return blocks.indices.filter { i in
+      if case .heading(let level, _) = blocks[i], level <= hidden {
+        hidden = folded.contains(i) ? level : Int.max
+        return true
+      }
+      return hidden == Int.max
+    }
+  }
+
+  static func parse(_ source: String, path: String, index: VaultIndex) -> [Self] {
+    let lines = source.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(
+      String.init)
+    var blocks = [Self]()
+    var i = 0
+    if lines.first == "---", let end = lines.dropFirst().firstIndex(of: "---") { i = end + 1 }
+    while i < lines.count {
+      let line = lines[i]
+      i += 1
+      if line.isEmpty { continue }
+      let trimmed = line.trimmingCharacters(in: .whitespaces)
+      if line.hasPrefix("    ") || line.hasPrefix("\t") {
+        blocks.append(.literal(line))
+        continue
+      }
+      if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+        let fence = trimmed.prefix(while: { $0 == trimmed.first })
+        let info = trimmed.dropFirst(fence.count).trimmingCharacters(in: .whitespaces)
+        let start = i
+        while i < lines.count {
+          let end = lines[i].trimmingCharacters(in: .whitespaces)
+          if end.hasPrefix(fence) && end.allSatisfy({ $0 == fence.first }) { break }
+          i += 1
+        }
+        let code = lines[start..<i].joined(separator: "\n")
+        if i < lines.count, info == "mermaid", let steps = FlowStep.parse(code) {
+          blocks.append(.diagram(steps))
+        } else {
+          blocks.append(.literal(code))
+        }
+        i += 1
+      } else if let match = line.wholeMatch(of: #/([#]{1,6}) (.+)/#) {
+        blocks.append(.heading(match.1.count, String(match.2)))
+      } else if let match = line.wholeMatch(of: #/>\s*\[!([\w-]+)\]([+-]?)\s*(.*)/#) {
+        let title = String(match.3.isEmpty ? match.1 : match.3)
+        var text = [String]()
+        while i < lines.count, lines[i].hasPrefix(">") {
+          text.append(String(lines[i].dropFirst()).trimmingCharacters(in: .whitespaces))
+          i += 1
+        }
+        blocks.append(
+          .callout(title, text.joined(separator: "\n"), match.2.isEmpty ? nil : match.2 == "+"))
+      } else if trimmed == "$$", let end = lines[i...].firstIndex(of: "$$") {
+        blocks.append(.formula(lines[i..<end].joined(separator: "\n")))
+        i = end + 1
+      } else if trimmed.hasPrefix("$$"), trimmed.hasSuffix("$$"), trimmed.count > 4 {
+        blocks.append(.formula(String(trimmed.dropFirst(2).dropLast(2))))
+      } else if trimmed.hasPrefix("!"), let link = noteLinks(source: trimmed).first,
+        link.embed, link.start == 0, link.length == trimmed.utf16.count
+      {
+        if let destination = index.target(link, from: path), index.text[destination] != nil {
+          let anchor = link.target.split(
+            separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
+          blocks.append(.embed(destination, anchor.count == 2 ? String(anchor[1]) : nil))
+        } else {
+          blocks.append(.literal(line))
+        }
+      } else {
+        blocks.append(.prose(line))
+      }
+    }
+    return blocks
+  }
+
+  static func section(_ blocks: [Self], anchor: String?) -> [Self] {
+    guard let anchor, !anchor.isEmpty else { return blocks }
+    let key = linkKey(path: anchor.removingPercentEncoding ?? anchor)
+    for (i, block) in blocks.enumerated() {
+      if case .heading(let level, let title) = block, linkKey(path: title) == key {
+        let end =
+          blocks[(i + 1)...].firstIndex {
+            if case .heading(let n, _) = $0 { return n <= level }
+            return false
+          } ?? blocks.endIndex
+        return Array(blocks[i..<end])
+      }
+      if key.hasPrefix("^"), case .prose(let value) = block,
+        linkKey(path: value).hasSuffix(" " + key)
+      {
+        return [block]
+      }
+    }
+    return [.notice("Section unavailable · " + anchor)]
+  }
+}
+
+struct FlowStep: Equatable {
+  let from: String
+  let to: String
+  let vertical: Bool
+  static func parse(_ source: String) -> [Self]? {
+    let lines = source.split(whereSeparator: { $0.isNewline || $0 == ";" }).map {
+      $0.trimmingCharacters(in: .whitespaces)
+    }
+    guard let header = lines.first?.wholeMatch(of: #/(?:flowchart|graph) (LR|TD|TB)/#),
+      lines.count > 1, lines.count <= 101
+    else { return nil }
+    var result = [Self]()
+    var labels = [String: String]()
+    for line in lines.dropFirst() {
+      let nodes = line.components(separatedBy: "-->")
+      guard nodes.count > 1, nodes.count <= 101 else { return nil }
+      var previous: String?
+      for node in nodes {
+        guard
+          let match = node.trimmingCharacters(in: .whitespaces).wholeMatch(
+            of: #/([\w-]+)(?:\[([^\]]+)\])?/#)
+        else { return nil }
+        let id = String(match.1)
+        if let label = match.2 { labels[id] = String(label) }
+        if let previous { result.append(Self(from: previous, to: id, vertical: header.1 != "LR")) }
+        previous = id
+      }
+    }
+    return result.map {
+      Self(from: labels[$0.from] ?? $0.from, to: labels[$0.to] ?? $0.to, vertical: $0.vertical)
+    }
+  }
+}
+
+// Only translate constructs with an unambiguous Unicode representation.
+enum ReadingMath {
+  static func display(_ source: String) -> String {
+    var text = source
+    let symbols = [
+      "pi": "π", "theta": "θ", "alpha": "α", "beta": "β", "gamma": "γ", "Delta": "Δ", "infty": "∞",
+      "sum": "∑", "int": "∫", "times": "×", "cdot": "·", "pm": "±", "leq": "≤", "geq": "≥",
+      "neq": "≠", "rightarrow": "→",
+    ]
+    for match in source.matches(of: #/\\([A-Za-z]+)/#).reversed() {
+      if let symbol = symbols[String(match.1)] {
+        text.replaceSubrange(match.range, with: symbol)
+      }
+    }
+    text = text.replacing(#/\\sqrt\{([^{}]+)\}/#) { "√(" + $0.1 + ")" }
+    text = text.replacing(#/\\frac\{([^{}]+)\}\{([^{}]+)\}/#) { "(" + $0.1 + ")⁄(" + $0.2 + ")" }
+    return text.replacing(#/([_^])(?:\{([0-9+-]+)\}|([0-9]))/#) { match in
+      let digits = Array(match.1 == "^" ? "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻" : "₀₁₂₃₄₅₆₇₈₉₊₋")
+      return String(
+        (match.2 ?? match.3 ?? "").map { digits[$0.wholeNumberValue ?? ($0 == "+" ? 10 : 11)] })
+    }
+  }
+}
+
+struct ReadingView: View {
+  @ObservedObject var library: Library
+  let path: String
+  var body: some View {
+    NavigationStack {
+      ScrollView {
+        ReadingContent(index: library.index, path: path, anchor: nil, parents: [])
+          .padding(22).frame(maxWidth: 720, alignment: .leading)
+      }.navigationTitle(path)
+        .toolbar { Button("Done") { library.action = nil } }
+    }.frame(minWidth: 310, idealWidth: 720, minHeight: 410, idealHeight: 650)
+      .environment(\.openURL, OpenURLAction { _ in .discarded })
+  }
+}
+
+private struct ReadingContent: View {
+  let index: VaultIndex
+  let path: String
+  let anchor: String?
+  let parents: [String]
+  @State private var blocks = [ReadingBlock]()
+  @State private var folded = Set<Int>()
+  @State private var toggled = Set<Int>()
+  var body: some View {
+    LazyVStack(alignment: .leading, spacing: 12) {
+      ForEach(ReadingBlock.visible(blocks, folded: folded), id: \.self) { i in
+        blockView(i)
+      }
+    }.task {
+      guard let text = index.text[path] else {
+        blocks = [.notice("Note unavailable")]
+        return
+      }
+      blocks = await Task.detached(priority: .userInitiated) { [path, index, anchor] in
+        ReadingBlock.section(ReadingBlock.parse(text, path: path, index: index), anchor: anchor)
+      }.value
+    }
+  }
+  private func prose(_ value: String) -> Text {
+    if value.contains("`") { return Text(verbatim: value) }
+    let translated = value.replacing(#/\$([^$]+)\$/#) { ReadingMath.display(String($0.1)) }
+    if translated != value || value.contains("$") { return Text(verbatim: translated) }
+    let parsed = try? AttributedString(
+      markdown: value, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
+    return Text(parsed ?? AttributedString(value))
+  }
+  @ViewBuilder private func blockView(_ i: Int) -> some View {
+    switch blocks[i] {
+    case .heading(let level, let title):
+      Button {
+        if !folded.insert(i).inserted { folded.remove(i) }
+      } label: {
+        Label(title, systemImage: folded.contains(i) ? "chevron.right" : "chevron.down")
+          .font(level == 1 ? .title : level == 2 ? .title2 : .headline).bold()
+      }.buttonStyle(.plain).padding(.top, 8)
+    case .literal(let value):
+      Text(verbatim: value).font(.system(.body, design: .monospaced)).padding(10).background(
+        .secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8)
+      ).textSelection(.enabled)
+    case .prose(let value): prose(value).textSelection(.enabled)
+    case .notice(let value): Label(value, systemImage: "info.circle").foregroundStyle(.secondary)
+    case .callout(let title, let text, let expanded):
+      VStack(alignment: .leading, spacing: 8) {
+        if let expanded {
+          DisclosureGroup(
+            isExpanded: Binding(
+              get: { expanded != toggled.contains(i) },
+              set: { if $0 == expanded { toggled.remove(i) } else { toggled.insert(i) } })
+          ) {
+            prose(text)
+          } label: {
+            Text(title).bold()
+          }
+        } else {
+          Label(title, systemImage: "info.circle.fill").bold().foregroundStyle(.teal)
+          prose(text)
+        }
+      }.padding().frame(maxWidth: .infinity, alignment: .leading).background(
+        .teal.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+    case .formula(let value):
+      Text(verbatim: ReadingMath.display(value)).font(.system(.title2, design: .serif)).frame(
+        maxWidth: .infinity
+      ).padding().textSelection(.enabled)
+    case .diagram(let steps):
+      ForEach(steps.indices, id: \.self) { j in
+        let step = steps[j]
+        let layout = step.vertical ? AnyLayout(VStackLayout()) : AnyLayout(HStackLayout())
+        layout {
+          Text(step.from).padding(10).background(
+            .teal.opacity(0.15), in: RoundedRectangle(cornerRadius: 7))
+          Image(systemName: step.vertical ? "arrow.down" : "arrow.right")
+          Text(step.to).padding(10).background(
+            .teal.opacity(0.15), in: RoundedRectangle(cornerRadius: 7))
+        }.frame(maxWidth: .infinity)
+      }
+    case .embed(let target, let fragment):
+      if parents.contains(target) || path == target || parents.count >= 4 {
+        Label("Embed cycle or depth limit · " + target, systemImage: "arrow.triangle.2.circlepath")
+      } else {
+        DisclosureGroup(target) {
+          AnyView(
+            ReadingContent(index: index, path: target, anchor: fragment, parents: parents + [path]))
+        }.padding().background(.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
+      }
+    }
+  }
+}

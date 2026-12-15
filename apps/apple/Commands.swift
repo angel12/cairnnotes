@@ -1,6 +1,10 @@
 import SwiftUI
 
 enum NoteCommand: String, CaseIterable {
+  case graph = "Open graph"
+  case collections = "Open Canvas and Bases"
+  case layouts = "Bookmarks and workspaces"
+  case reader = "Open reading view"
   case quick = "Quick switcher"
   case today = "Open today’s note"
   case newNote = "New note"
@@ -110,5 +114,23 @@ extension EditorSession {
     #else
       view.selectedRange = selection
     #endif
+  }
+}
+
+struct ExploreButtons: View {
+  @ObservedObject var library: Library
+  var body: some View {
+    Group {
+      if library.selection != nil {
+        Button("Reading view…", systemImage: "book") { library.action = .reader }
+      }
+      Button("Graph…", systemImage: "point.3.connected.trianglepath.dotted") {
+        library.action = .graph
+      }
+      Button("Canvas and Bases…", systemImage: "rectangle.3.group") {
+        library.action = .collections
+      }
+      Button("Bookmarks and workspaces…", systemImage: "bookmark") { library.action = .layouts }
+    }.disabled(library.locked)
   }
 }

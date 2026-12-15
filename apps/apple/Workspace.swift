@@ -2,6 +2,10 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum VaultAction: String, Identifiable {
+  case graph = "Graph"
+  case collections = "Canvas and Bases"
+  case layouts = "Workspaces"
+  case reader = "Reading view"
   case reference = "Choose reference"
   case quick = "Quick switcher"
   case capture = "Daily notes and templates"
@@ -156,6 +160,10 @@ enum VaultAction: String, Identifiable {
 
 struct Workspace: View {
   @StateObject private var library = Library()
+  @AppStorage("cairn.theme") private var theme = "System"
+  @AppStorage("cairn.graphKey") private var graphKey = "g"
+  @AppStorage("cairn.layoutKey") private var layoutKey = "l"
+  @AppStorage("cairn.boardKey") private var boardKey = "b"
   @State private var picking = false
   @Environment(\.scenePhase) private var scenePhase
   var body: some View {
@@ -248,6 +256,12 @@ struct Workspace: View {
     }
     .background {
       HStack {
+        Button("Graph") { library.navigationShortcut { library.action = .graph } }
+          .keyboardShortcut(KeyEquivalent(graphKey.first ?? "g"), modifiers: [.control, .command])
+        Button("Workspaces") { library.navigationShortcut { library.action = .layouts } }
+          .keyboardShortcut(KeyEquivalent(layoutKey.first ?? "l"), modifiers: [.control, .command])
+        Button("Canvas and Bases") { library.navigationShortcut { library.action = .collections } }
+          .keyboardShortcut(KeyEquivalent(boardKey.first ?? "b"), modifiers: [.control, .command])
         Button("Next tab") { library.navigationShortcut { library.cycleTab(1) } }.keyboardShortcut(
           "]", modifiers: [.command, .shift])
         Button("Previous tab") { library.navigationShortcut { library.cycleTab(-1) } }
@@ -265,6 +279,7 @@ struct Workspace: View {
       )
       .frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
     }
+    .preferredColorScheme(theme == "Light" ? .light : theme == "Dark" ? .dark : nil)
     .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
       do { library.open(try result.get(), report: true) } catch {
         library.error = error.localizedDescription
@@ -275,7 +290,15 @@ struct Workspace: View {
     }
     .task { if library.root == nil { library.open(library.demo) } }
     .sheet(item: $library.action, onDismiss: { prefix = "" }) { action in
-      if action == .quick || action == .reference {
+      if action == .graph {
+        GraphView(library: library)
+      } else if action == .collections, let root = library.root {
+        CollectionsView(library: library, root: root)
+      } else if action == .layouts, let root = library.root {
+        LayoutsView(library: library, root: root)
+      } else if action == .reader, let path = library.selection {
+        ReadingView(library: library, path: path)
+      } else if action == .quick || action == .reference {
         QuickSwitcher(library: library, reference: action == .reference)
       } else if action == .capture {
         CaptureSheet(library: library, settings: library.capture)
@@ -336,6 +359,7 @@ struct Workspace: View {
     Button("Sample vault", systemImage: "mountain.2") { library.open(library.demo) }
     if let root = library.root {
       Divider()
+      ExploreButtons(library: library)
       Button("Quick switcher…", systemImage: "magnifyingglass") { library.action = .quick }
       Button("Open today’s note", systemImage: "calendar") { library.openToday() }
       Button("Daily notes and templates…", systemImage: "calendar.badge.clock") {
@@ -414,7 +438,9 @@ struct VaultSheet: View {
             LabeledContent("Folders", value: "\(library.index.folders.count)")
             LabeledContent("Other files", value: "\(library.index.assets.count)")
           } footer: {
-            Text("Only Markdown notes are edited. Hidden settings and plugin files stay untouched.")
+            Text(
+              "Cairn can edit Markdown and supported Canvas documents. Hidden settings and plugin files stay untouched."
+            )
           }
           Section(library.index.warnings.isEmpty ? "No warnings" : "Warnings") {
             ForEach(library.index.warnings, id: \.self) { warning in
