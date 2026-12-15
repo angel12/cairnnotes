@@ -146,6 +146,10 @@ pub fn routes(path: PathBuf, grants: PathBuf) -> Result<Router, Box<dyn std::err
             "/app/app.js",
             get(|| async { asset("text/javascript", include_str!("../web/app.js")) }),
         )
+        .route(
+            "/app/qrcode.js",
+            get(|| async { asset("text/javascript", include_str!("../web/qrcode.js")) }),
+        )
         .route("/app/api", post(api))
         .route("/v1/account", post(account))
         .layer(DefaultBodyLimit::max(32 * 1024))

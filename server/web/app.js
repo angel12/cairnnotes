@@ -49,9 +49,9 @@ function notify(message, error = false) {
   notice.textContent = message;
   timer = setTimeout(() => (notice.hidden = true), 5500);
 }
-async function request(url, body, headers) {
+async function request(url, body, headers, method = body ? "POST" : "GET") {
   const r = await fetch(url, {
-    method: body ? "POST" : "GET",
+    method,
     cache: "no-store",
     redirect: "error",
     headers: { "Content-Type": "application/json", ...headers },
@@ -384,6 +384,10 @@ function shareDetail(s) {
       shareName(s),
       s.share,
       (data.me.admin ? btn("rename", "Rename") : "") +
+        (data.me.admin && s.kind === "private" &&
+        devices.some((d) => d.source === "grant" && d.role === "editor")
+          ? btn("privatePair", "Pair another device", "primary")
+          : "") +
         (inherited
           ? btn(
               "inherit",
@@ -730,11 +734,11 @@ async function wrap(p, ids, epoch) {
   }
   return wrapped;
 }
-function showCode(pair, message) {
+function showCode(pair, message, qr = "") {
   const code = encode(pair);
   dialog(
     pair.invitation ? "One-time invitation" : "Save your pairing code",
-    `<p>${esc(message)}</p><br><label>Pairing code<textarea readonly id="code">${esc(code)}</textarea></label><div class="actions">${btn("copy", "Copy code", "primary", "code")}</div>` +
+    `<p>${esc(message)}</p>${qr}<br><label>Pairing code<textarea readonly id="code">${esc(code)}</textarea></label><div class="actions">${btn("copy", "Copy code", "primary", "code")}</div>` +
       (pair.invitation
         ? `<br><label>Invitation link<textarea readonly id="url">${esc(location.origin + "/app/#invite=" + code)}</textarea></label><div class="actions">${btn("copy", "Copy link", "", "url")}</div>`
         : ""),
@@ -1215,6 +1219,28 @@ async function act(action, id, f, submit) {
       );
       await refresh();
       return navigate("Shares", p.share);
+    }
+    case "privatePair": {
+      if (!submit)
+        return dialog("Pair another device", form(action,
+          field("code", "Existing whole-vault editor pairing code", "password", "", "autocomplete=off")
+            .replace('maxlength="256"', 'maxlength="4096"') +
+            sub("Use an administrator-issued code for this vault. Its encryption key stays in this browser."),
+          "Generate pairing code"));
+      const parent = decode(f.code);
+      if (parent.share !== selected || parent.folderOnly || parent.owner || parent.invitation)
+        throw Error("Use the whole-vault editor code for the selected vault.");
+      const device = {
+        server: parent.server, share: parent.share, key: parent.key, token: hex(bytes(32)),
+      };
+      const qr = qrcode(0, "M");
+      qr.addData("cairn-pair:" + encode(device));
+      qr.make();
+      const graphic = qr.createSvgTag({cellSize: 4, title: "Whole-vault pairing QR code"});
+      await request("/v1/shares/" + device.share + "/private-devices/" + await digest(device.token),
+        null, {Authorization: "Bearer " + parent.token}, "PUT");
+      return showCode(device, "Scan in Cairn or transfer the code privately. It grants read and write access to this vault.",
+        '<div class="pairing-qr">' + graphic + '</div>');
     }
     case "pair":
     case "unlock": {

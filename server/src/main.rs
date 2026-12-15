@@ -246,12 +246,28 @@ impl Server {
             }
             return Ok(role);
         }
-        let grant = grants
-            .iter()
-            .find(|g| {
-                g.share == share && bool::from(g.token_hash.as_bytes().ct_eq(digest.as_bytes()))
+        let find = |hash: &str| {
+            grants.iter().find(|g| {
+                g.share == share && bool::from(g.token_hash.as_bytes().ct_eq(hash.as_bytes()))
             })
-            .ok_or(Status::FORBIDDEN)?;
+        };
+        let grant = if let Some(grant) = find(&digest) {
+            grant
+        } else {
+            let parent: String = db
+                .query_row(
+                    "SELECT parent FROM private_pairings WHERE share=? AND device=?",
+                    params![share, digest],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| Status::INTERNAL_SERVER_ERROR)?
+                .ok_or(Status::FORBIDDEN)?;
+            web::check_device(db, share, &parent)?;
+            find(&parent)
+                .filter(|g| g.write && !g.folder_only)
+                .ok_or(Status::FORBIDDEN)?
+        };
         if writing && !grant.write {
             return Err(Status::FORBIDDEN.into());
         }
@@ -546,11 +562,43 @@ fn router(server: Arc<Server>) -> Router {
     limited_router(server, Arc::new(tokio::sync::Semaphore::new(IN_FLIGHT)))
 }
 
+async fn pair_private_device(
+    State(server): State<Arc<Server>>,
+    Path((share, device)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Status, Failure> {
+    if !valid_id(&share) || !valid_hex(&device, 64) {
+        return Err(Status::BAD_REQUEST.into());
+    }
+    tokio::task::spawn_blocking(move || {
+        let (db, grants) = server.lock()?;
+        let parent = credential(&headers)?;
+        web::check_device(&db, &share, &parent)?;
+        if !grants.iter().any(|g| g.share == share && g.write && !g.folder_only && g.token_hash == parent) {
+            return Err(Status::FORBIDDEN.into());
+        }
+        if grants.iter().any(|g| g.token_hash == device) {
+            return Err(Status::CONFLICT.into());
+        }
+        let changed = db.execute(
+            "INSERT INTO private_pairings(share,device,parent) VALUES(?,?,?)
+             ON CONFLICT(share,device) DO UPDATE SET parent=excluded.parent WHERE parent=excluded.parent",
+            params![share, device, parent],
+        ).map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
+        if changed == 0 { return Err(Status::CONFLICT.into()); }
+        Ok(Status::NO_CONTENT)
+    }).await.map_err(|_| Status::INTERNAL_SERVER_ERROR)?
+}
+
 fn limited_router(server: Arc<Server>, slots: Arc<tokio::sync::Semaphore>) -> Router {
     Router::new()
         .route(
             "/v1/shares/{share}/members",
             get(membership::list).post(membership::modify),
+        )
+        .route(
+            "/v1/shares/{share}/private-devices/{device}",
+            put(pair_private_device),
         )
         .route("/v1/shares/{share}/ops/{id}", put(append))
         .route(
@@ -615,6 +663,7 @@ fn initialize(db: &Connection) -> rusqlite::Result<()> {
     live::initialize(db)?;
     storage::initialize(db)?;
     operations::initialize(db)?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS private_pairings(share TEXT NOT NULL, device TEXT NOT NULL, parent TEXT NOT NULL, PRIMARY KEY(share,device)) STRICT;")?;
     web::initialize(db)
 }
 

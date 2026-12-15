@@ -6,7 +6,7 @@ For other people, create a [dedicated shared folder](shared-folders.md) with sep
 
 ## Pair two devices
 
-1. Set up a server and create a separate pairing code for each device as described below. Keep the recovery file offline. Anyone with a code has that device’s credentials and the share key.
+1. On an existing device with an administrator-issued whole-vault editor connection, open **Private sync → Pair another device → Generate pairing code**. Scan the QR code on the new device or privately share the text code. Each generated code grants a separate device read and write access and depends on the issuing grant remaining active. The app and server must both support device pairing. For initial setup or a read-only device, use the administrator commands below. Keep the recovery file offline. Anyone with a code has that device’s credentials and the share key.
 2. Open a local vault. Save or discard edits and recovered drafts. Choose **Private sync** in Vault options or the note’s ☰ menu. Paste the code, verify the displayed server and share, then choose **Entire vault** or one folder. A folder becomes the root of the share. Avoid placing two sync services on the same files.
 3. Select **Pair and preview**. Review the upload, local write, Trash and conflict lists. A preview reads encrypted history and saves credentials in Keychain. Only **Apply reviewed changes** followed by confirmation changes the vault or publishes a snapshot.
 4. On the second device open an empty folder, use its own code, preview and apply. An already populated folder can produce recovered copies. Confirm the scope carefully. Matching names with different contents on first connection keep both versions.

@@ -210,6 +210,9 @@ struct SyncSettings: View {
               if saved.pair.owner == true {
                 NavigationLink("Members and invitations") { MembersView(pair: saved.pair) }
               }
+              if saved.folder.isEmpty && saved.pair.folderOnly != true {
+                NavigationLink("Pair another device") { PrivateDevicePairing(pair: saved.pair) }
+              }
               Toggle(
                 "Automatic sync",
                 isOn: Binding(
@@ -623,5 +626,37 @@ struct SyncSettings: View {
       library.syncMessage = message
       library.open(root, select: library.selection)
     }
+  }
+}
+
+private struct PrivateDevicePairing: View {
+  let pair: SyncPair
+  @State private var code: String?
+  @State private var busy = false
+  @State private var error: String?
+
+  var body: some View {
+    Form {
+      Text("This code gives another device read and write access to your entire synced vault.")
+      if let code {
+        PairingQR(code: code)
+        ShareLink("Share pairing code", item: code)
+        Button("Hide code") { self.code = nil }
+      } else {
+        Button("Generate pairing code") {
+          busy = true
+          error = nil
+          Task {
+            defer { busy = false }
+            do { code = try await pair.pairPrivateDevice() }
+            catch SyncFault.http(403) {
+              error = "Use a device with an administrator-issued private editor code."
+            } catch { self.error = error.localizedDescription }
+          }
+        }.disabled(busy)
+      }
+      if let error { Text(error) }
+    }
+    .navigationTitle("Pair another device")
   }
 }
