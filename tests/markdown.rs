@@ -58,7 +58,9 @@ fn literal_regions_and_tasks() {
 #[test]
 fn table_cells_preserve_escaped_pipes() {
     let source = "| Name | Task |\n|---|---|\n| **Camp** | a\\|b |\n\n```\na | b\n---|---\n```";
-    let tables = cairn::markdown_tables(source);
+    let result = cairn::markdown_tables(source);
+    assert!(result.notices.is_empty());
+    let tables = result.tables;
     assert_eq!(tables.len(), 1);
     assert_eq!(tables[0][0], ["Name", "Task"]);
     assert_eq!(tables[0][1], ["Camp", "a|b"]);
@@ -87,4 +89,57 @@ fn highlights_only_in_prose() {
         "---\ntitle: ==skip==\n---\n🌲 ==café== and ==二== `==code==`\n\n~~~\n==raw==\n~~~\n";
     assert_eq!(parts(note, Style::Highlight), ["café", "二"]);
     assert!(parts("===ignore=== or ==unfinished", Style::Highlight).is_empty());
+}
+
+#[test]
+fn table_floods_are_capped_with_notices() {
+    // A wide header pads every short row to its width.
+    let header = format!("|{}\n|{}\n", "h|".repeat(1_000), "-|".repeat(1_000));
+    let flood = format!("{header}{}", "x\n".repeat(5_000));
+    let result = cairn::markdown_tables(&flood);
+    let cells: usize = result.tables.iter().flatten().map(Vec::len).sum();
+    assert!(cells <= 10_000, "{cells} cells");
+    assert_eq!(result.tables.len(), 1);
+    assert!(result.notices.iter().any(|n| n.contains("cell limit")));
+    assert!(result.notices.iter().any(|n| n.contains("Stopped reading")));
+
+    // A table cut only by the global limit does not blame the per-table limit.
+    let small = "| a | b |\n|---|---|\n| 1 | 2 |\n\n";
+    let result = cairn::markdown_tables(&format!("{small}{flood}"));
+    assert_eq!(result.tables[0].len(), 2);
+    assert!(!result.notices.iter().any(|n| n.starts_with("Table 1 ")));
+
+    // A header wider than the per-table limit omits the table, never an empty one.
+    let wide = format!(
+        "|{}\n|{}\n| a |\n",
+        "h|".repeat(11_000),
+        "-|".repeat(11_000)
+    );
+    let result = cairn::markdown_tables(&wide);
+    assert!(result.tables.iter().all(|t| !t.is_empty()));
+    assert!(result.notices.iter().any(|n| n.contains("header cells")));
+
+    // Clipped cells stay within 4 KiB even when built from several fragments.
+    let fragments = format!(
+        "| h |\n|---|\n| {}`{}` |\n",
+        "a".repeat(4_095),
+        "b".repeat(10)
+    );
+    let cell = &cairn::markdown_tables(&fragments).tables[0][1][0];
+    assert!(cell.len() <= 4_096 && cell.ends_with('…'), "{}", cell.len());
+
+    let many = "| a |\n|---|\n| b |\n\n".repeat(150);
+    let result = cairn::markdown_tables(&many);
+    assert_eq!(result.tables.len(), 100);
+    assert!(result.notices.iter().any(|n| n.contains("50 more")));
+
+    let long = format!("| h |\n|---|\n| {} |\n", "山".repeat(5_000));
+    let result = cairn::markdown_tables(&long);
+    let cell = &result.tables[0][1][0];
+    assert!(cell.len() <= 4_096 && cell.ends_with('…'));
+    assert!(result.notices.iter().any(|n| n.contains("shortened")));
+
+    let endless = "| a | b |\n|---|---|\n".repeat(60_000);
+    let result = cairn::markdown_tables(&endless);
+    assert!(result.notices.iter().any(|n| n.contains("Stopped reading")));
 }

@@ -50,6 +50,8 @@ final class RoundTripTests: XCTestCase {
     XCTAssertEqual(pending, 0)
   }
 
+  // The sample relay exchange exists only in debug builds of the app.
+  #if DEBUG
   @MainActor func testLinkedNote() async throws {
     guard let address = ProcessInfo.processInfo.environment["CAIRN_RELAY"],
       address.hasPrefix("http://127.0.0.1:"), let server = URL(string: address)
@@ -102,4 +104,5 @@ final class RoundTripTests: XCTestCase {
       print("CAIRN_RESULT " + (try file.read()).base64EncodedString())
     #endif
   }
+  #endif
 }

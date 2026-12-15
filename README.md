@@ -27,6 +27,7 @@ Preparation generates the Swift bindings, Rust libraries and Xcode project. Repe
 ## Local workflows
 
 - **Vault options** in the sidebar opens a folder, switches back to the sample, refreshes the index, creates folders and opens Trash. Review the vault report for unavailable files, duplicate names and formats preserved without editing.
+- **Manage vaults** in Vault options shows the full path of each recent folder. Select a folder to switch vaults, or choose **Remove** to forget it without changing its files. Cairn reopens the last vault on launch. If that folder is unavailable, Cairn opens the sample and keeps the entry so you can try again.
 - **New note** or ⌘N accepts nested paths such as `Projects/Field trip`. Cairn creates missing directories. Search matches filenames and saved note text, including tags.
 - **Quick switcher** (⌘O) searches note names and folders. Type words in any order, such as `camp north`, to narrow the list. Use ↑ and ↓ then Return, or tap a result.
 - **Open today’s note** (⇧⌘D) opens `Daily/YYYY-MM-DD.md` using the device’s local date. Cairn creates the note with a date heading or your chosen template on first use. Opening it again leaves existing text intact.
@@ -61,7 +62,7 @@ Combine terms to require every match. Quote phrases and prefix a term with a min
 
 Refresh after external edits. The search index is rebuilt in memory and ignores hidden folders. Link rewrites cover resolved inline Markdown links and wikilinks. Check ambiguous names, reference-style links, plugin expressions and links inside structured files manually. Tables are edited as Markdown. No plugin code runs. Physical-device, real cloud-provider and assistive-technology validation remain open.
 
-**Sync sample** applies only to Welcome in the bundled sample. Interrupted updates are retried from a local journal when the sample opens. If Welcome changed externally, Cairn keeps both versions and reports the pending sync. Start `target/debug/relay` after running the checks below. The relay is loopback-only, in-memory, unencrypted and unauthenticated. It is unsuitable for personal data. Use **Private sync** for the separate encrypted service.
+**Sync sample** applies only to Welcome in the bundled sample. Interrupted updates are retried from a local journal when the sample opens. If Welcome changed externally, Cairn keeps both versions and reports the pending sync. Start `target/debug/relay` after running the checks below. The relay is loopback-only, in-memory, unencrypted and unauthenticated. It is unsuitable for personal data. The relay and the **Sync sample** button exist only in debug builds: `cargo build --release` refuses to build the relay (so use `cargo test --release --test <name>` rather than `--all-features` across the workspace in release), and release app builds omit the sample exchange. Use **Private sync** for the separate encrypted service.
 
 ## Verification
 

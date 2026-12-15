@@ -27,6 +27,9 @@ struct NoteView: View {
   private var file: NoteFile { NoteFile(root: root, url: url) }
   let sample: Bool
   @Binding var dirty: Bool
+  @EnvironmentObject private var sidebarInset: SidebarInset
+  /// False when a reference pane is stacked below, so the status bar is mid-window.
+  var atWindowBottom = true
   @Environment(\.scenePhase) private var scenePhase
   @StateObject private var drafts = DraftPipeline()
   @State private var syncPending = false
@@ -260,12 +263,14 @@ struct NoteView: View {
         .disabled(!dirty || busy)
       Button("Private sync…", systemImage: "lock.icloud") { library.action = .sync }
         .disabled(dirty || library.locked)
-      if sample {
-        Button("Sync sample", systemImage: "arrow.triangle.2.circlepath") {
-          Task { await sync() }
+      #if DEBUG
+        if sample {
+          Button("Sync sample", systemImage: "arrow.triangle.2.circlepath") {
+            Task { await sync() }
+          }
+          .disabled(original == nil || busy || dirty)
         }
-        .disabled(original == nil || busy || dirty)
-      }
+      #endif
       Divider()
       ExploreButtons(library: library)
       Button("Commands…", systemImage: "command") { showingCommands = true }.disabled(
@@ -305,10 +310,12 @@ struct NoteView: View {
       }.disabled(busy || syncPending || original == nil)
       if bodyText.contains("|") {
         Button("View tables", systemImage: "tablecells") {
-          tables = markdownTables(source: bodyText)
+          let result = markdownTables(source: bodyText)
+          tables = result.tables
           if tables.isEmpty {
-            status = "No Markdown tables found."
+            status = result.notices.first ?? "No Markdown tables found."
           } else {
+            if !result.notices.isEmpty { status = result.notices.joined(separator: " ") }
             showingTables = true
           }
         }
@@ -410,7 +417,12 @@ struct NoteView: View {
       .font(.caption)
       .foregroundStyle(.secondary)
       .padding(.horizontal, 16)
-      .padding(.vertical, 6)
+      #if os(macOS)
+        .frame(minHeight: BottomBar.height)
+        .padding(.bottom, atWindowBottom ? sidebarInset.bottom : 0)
+      #else
+        .padding(.vertical, 6)
+      #endif
     }
     .background(.bar)
     .accessibilityElement(children: .combine)
@@ -558,6 +570,8 @@ struct NoteView: View {
     try drafts.clear(disk: disk, path: path)
   }
 
+  #if DEBUG
+  /// Development-only: exchanges the sample note with the loopback fixture relay.
   func sync() async {
     guard let original, !dirty, !library.locked else { return }
     library.busy = true
@@ -596,6 +610,7 @@ struct NoteView: View {
         + error.localizedDescription
     }
   }
+  #endif
 
 }
 

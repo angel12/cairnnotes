@@ -1,0 +1,312 @@
+//! Property tests over everything that reads shared-folder input.
+//!
+//! Shared folders deliver files and sync updates from other people. None of
+//! these entry points may panic, hang or allocate without bound on hostile
+//! input. Raise PROPTEST_CASES to search harder (CI uses a larger value).
+use cairn::{
+    BaseInput, base_table, base_views, edit, index_note, markdown_spans, markdown_tables, merge,
+    merge_markdown, note_links, resolve, resolve_asset,
+};
+use proptest::prelude::*;
+
+/// Text weighted toward Markdown syntax, link brackets and multibyte characters.
+fn markdownish() -> impl Strategy<Value = String> {
+    let piece = prop_oneof![
+        Just("[[".to_owned()),
+        Just("]]".to_owned()),
+        Just("![[".to_owned()),
+        Just("|".to_owned()),
+        Just("#".to_owned()),
+        Just("*".to_owned()),
+        Just("**".to_owned()),
+        Just("`".to_owned()),
+        Just("```".to_owned()),
+        Just("==".to_owned()),
+        Just("~~".to_owned()),
+        Just("---\n".to_owned()),
+        Just("\n".to_owned()),
+        Just("- [ ] ".to_owned()),
+        Just("> ".to_owned()),
+        Just("\\".to_owned()),
+        Just("../".to_owned()),
+        Just("🌲".to_owned()),
+        Just("👩‍👩‍👧".to_owned()),
+        Just("山".to_owned()),
+        Just("e\u{301}".to_owned()),
+        Just("\u{200f}".to_owned()),
+        Just("\u{feff}".to_owned()),
+        "[a-z ]{0,6}",
+        any::<char>().prop_map(String::from),
+    ];
+    prop::collection::vec(piece, 0..64).prop_map(|parts| parts.concat())
+}
+
+/// Bodies built from a multibyte alphabet, so diffs land next to and between
+/// multibyte sequences.
+fn unicode_body() -> impl Strategy<Value = String> {
+    let alphabet = prop_oneof![
+        Just('a'),
+        Just(' '),
+        Just('\n'),
+        Just('é'),
+        Just('山'),
+        Just('🌲'),
+        Just('\u{301}'),
+        Just('\u{200d}'),
+        Just('👩'),
+    ];
+    prop::collection::vec(alphabet, 0..48).prop_map(|c| c.into_iter().collect())
+}
+
+fn utf16_len(s: &str) -> u64 {
+    s.encode_utf16().count() as u64
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(256),
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn edit_rounds_keep_multibyte_bodies_exact(rounds in prop::collection::vec(unicode_body(), 1..8)) {
+        let mut state = Vec::new();
+        for body in &rounds {
+            let replica = edit(&state, body, "Note.md").unwrap();
+            prop_assert_eq!(&replica.body, body);
+            // The encoded state alone reproduces the body.
+            prop_assert_eq!(&merge(&[], &replica.bytes).unwrap().body, body);
+            state = replica.bytes;
+        }
+    }
+
+    #[test]
+    fn concurrent_multibyte_edits_converge(
+        base in unicode_body(),
+        left in unicode_body(),
+        right in unicode_body(),
+    ) {
+        let origin = edit(&[], &base, "Note.md").unwrap();
+        let a = edit(&origin.bytes, &left, "Note.md").unwrap();
+        let b = edit(&origin.bytes, &right, "Note.md").unwrap();
+        let ab = merge(&a.bytes, &b.bytes).unwrap();
+        let ba = merge(&b.bytes, &a.bytes).unwrap();
+        prop_assert_eq!(&ab.body, &ba.body);
+        // Merged text is valid UTF-8 built only from the inputs' characters.
+        for c in ab.body.chars() {
+            prop_assert!(base.contains(c) || left.contains(c) || right.contains(c));
+        }
+    }
+
+    #[test]
+    fn merge_rejects_or_accepts_arbitrary_bytes(
+        bytes in prop::collection::vec(any::<u8>(), 0..512),
+    ) {
+        let seed = edit(&[], "seed 🌲", "Note.md").unwrap();
+        let _ = merge(&seed.bytes, &bytes);
+        let _ = merge(&[], &bytes);
+        let _ = edit(&bytes, "body", "Note.md");
+    }
+
+    #[test]
+    fn merge_survives_corrupted_real_updates(
+        flips in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..6),
+    ) {
+        let seed = edit(&[], "camp 山 🌲", "Note.md").unwrap();
+        let mut bytes = edit(&seed.bytes, "camp at the lake 山 🌲", "Lake.md").unwrap().bytes;
+        for (at, value) in flips {
+            let i = at.index(bytes.len());
+            bytes[i] = value;
+        }
+        let _ = merge(&seed.bytes, &bytes);
+    }
+
+    #[test]
+    fn markdown_spans_stay_inside_the_text(source in markdownish()) {
+        let total = utf16_len(&source);
+        for span in markdown_spans(&source) {
+            prop_assert!(span.start.checked_add(span.length).is_some_and(|end| end <= total));
+        }
+    }
+
+    #[test]
+    fn markdown_tables_are_bounded(source in markdownish()) {
+        let result = markdown_tables(&source);
+        prop_assert!(result.tables.len() <= 100);
+        for table in &result.tables {
+            prop_assert!(table.iter().map(Vec::len).sum::<usize>() <= 10_000);
+        }
+    }
+
+    #[test]
+    fn links_and_resolution_never_escape(source in markdownish(), link in markdownish()) {
+        let notes = vec!["A.md".to_owned(), "Folder/B.md".to_owned(), "Folder/Deep/C.md".to_owned()];
+        let _ = note_links(&source);
+        let _ = index_note(&source);
+        for found in [
+            resolve(&notes, "Folder/B.md", &link),
+            resolve_asset(&notes, "Folder/B.md", &link),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            prop_assert!(notes.contains(&found), "resolved outside the vault: {found}");
+        }
+    }
+
+    #[test]
+    fn three_way_merge_never_panics(base in markdownish(), local in markdownish(), remote in markdownish()) {
+        if let Some(merged) = merge_markdown(&base, &local, &remote) {
+            if local == base {
+                prop_assert_eq!(merged, remote);
+            } else if remote == base || local == remote {
+                prop_assert_eq!(merged, local);
+            }
+        }
+    }
+
+    #[test]
+    fn bases_reject_or_render_arbitrary_yaml(source in markdownish(), header in markdownish()) {
+        let _ = base_views(&source);
+        let inputs = vec![BaseInput { path: "A.md".into(), header, tags: vec![] }];
+        let _ = base_table(&source, inputs, 0);
+    }
+}
+
+/// Regressions found by the property tests above.
+#[test]
+fn found_by_fuzzing() {
+    // A code span inside a wikilink whose backtick runs differ in length.
+    let source = "![[`|```🌲`==]]";
+    let total = utf16_len(source);
+    assert!(
+        markdown_spans(source)
+            .iter()
+            .all(|s| s.start + s.length <= total)
+    );
+}
+
+/// One large anchored scalar replayed many times, near each input cap:
+/// small input, linear but large expansion.
+#[test]
+fn linear_alias_floods_are_refused() {
+    let flood = |total: usize, scalar: usize| {
+        let mut source = format!("a: &s {}\nb: [", "x".repeat(scalar));
+        let copies = (total - scalar - 16) / 4;
+        source.push_str(&vec!["*s"; copies].join(", "));
+        source.push_str("]\n");
+        source
+    };
+    // .base definitions are capped at 256 KiB.
+    let definition = flood(250_000, 128 * 1024);
+    assert!(base_views(&definition).is_err());
+    // Frontmatter headers are capped at 64 KiB; a refused header skips the row.
+    let header = flood(60_000, 32 * 1024);
+    let inputs = vec![BaseInput {
+        path: "A.md".into(),
+        header,
+        tags: vec![],
+    }];
+    let result = base_table("views:\n  - type: table\n", inputs, 0).unwrap();
+    assert!(result.rows.is_empty());
+    assert!(!result.notices.is_empty());
+}
+
+/// A few bytes declaring billions of clients made yrs reserve gigabytes.
+#[test]
+fn huge_declared_client_counts_are_refused_quickly() {
+    let started = std::time::Instant::now();
+    for count in [0x7fff_ffffu32, 0x00ff_ffff, 1 << 20] {
+        let mut bytes = Vec::new();
+        let mut n = count;
+        loop {
+            let byte = (n & 0x7f) as u8;
+            n >>= 7;
+            bytes.push(if n == 0 { byte } else { byte | 0x80 });
+            if n == 0 {
+                break;
+            }
+        }
+        bytes.extend_from_slice(&[1, 1, 0, 0]);
+        assert!(merge(&[], &bytes).is_err());
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+}
+
+/// Nested and unterminated wikilinks, deep emphasis and bracket floods.
+#[test]
+fn pathological_markdown_finishes() {
+    let cases = [
+        "[[".repeat(50_000),
+        "[[a|[[b|[[c]]]]]]".repeat(5_000),
+        "*".repeat(100_000),
+        "**a".repeat(30_000),
+        format!("{}{}", "> ".repeat(5_000), "deep"),
+        "![[🌲#^".repeat(20_000),
+        "|".repeat(100_000),
+        format!("---\n{}\n---\n", "k: v\n".repeat(20_000)),
+    ];
+    let started = std::time::Instant::now();
+    for source in &cases {
+        let total = utf16_len(source);
+        assert!(
+            markdown_spans(source)
+                .iter()
+                .all(|s| s.start + s.length <= total)
+        );
+        let _ = markdown_tables(source);
+        let _ = note_links(source);
+        let _ = index_note(source);
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+}
+
+/// The classic alias bomb, as a base definition and as note frontmatter.
+#[test]
+fn yaml_alias_bombs_are_refused() {
+    let mut bomb = String::from("a0: &a0 [lol, lol, lol, lol, lol, lol, lol, lol, lol]\n");
+    for i in 1..12 {
+        let refs = vec![format!("*a{}", i - 1); 9].join(", ");
+        bomb.push_str(&format!("a{i}: &a{i} [{refs}]\n"));
+    }
+    let started = std::time::Instant::now();
+    assert!(base_views(&bomb).is_err());
+    let inputs = vec![BaseInput {
+        path: "A.md".into(),
+        header: bomb.clone(),
+        tags: vec![],
+    }];
+    let result = base_table("views:\n  - type: table\n", inputs, 0).unwrap();
+    assert!(result.rows.is_empty() || !result.notices.is_empty());
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+/// Pinning test for issue #43: yrs Text offsets are UTF-8 bytes, matching edit().
+#[test]
+fn multibyte_edit_rounds_are_exact() {
+    let rounds = [
+        "Camp by the lake",
+        "Camp 🌲 by the lake",
+        "Camp 🌲🌲 by the 山 lake",
+        "Café 🌲🌲 by the 山 lake",
+        "Cafe\u{301} 👩‍👩‍👧 by the 山 lake",
+        "\u{200f}שלום Cafe\u{301} 👩‍👩‍👧 山",
+        "",
+        "🌲",
+        "a🌲b山c\u{301}d",
+    ];
+    let mut state = Vec::new();
+    for body in rounds {
+        let replica = edit(&state, body, "Camp.md").unwrap();
+        assert_eq!(replica.body, body);
+        assert_eq!(merge(&[], &replica.bytes).unwrap().body, body);
+        state = replica.bytes;
+    }
+    // Concurrent edits on either side of a multibyte character keep both.
+    let origin = edit(&[], "山🌲山", "Camp.md").unwrap();
+    let left = edit(&origin.bytes, "x山🌲山", "Camp.md").unwrap();
+    let right = edit(&origin.bytes, "山🌲山y", "Camp.md").unwrap();
+    assert_eq!(merge(&left.bytes, &right.bytes).unwrap().body, "x山🌲山y");
+    let inner = edit(&origin.bytes, "山🌲é山", "Camp.md").unwrap();
+    assert_eq!(merge(&left.bytes, &inner.bytes).unwrap().body, "x山🌲é山");
+}

@@ -22,7 +22,7 @@ cargo test --workspace --all-features
 cargo doc --workspace --no-deps
 scripts/private-sync.sh
 cargo build --features relay --bin relay
-swiftc -Xcc "-fmodule-map-file=$PWD/Generated/cairnFFI.modulemap" Generated/cairn.swift apps/apple/NoteFile.swift tests/Exchange.swift target/debug/libcairn.a -o target/exchange
+swiftc -D DEBUG -Xcc "-fmodule-map-file=$PWD/Generated/cairnFFI.modulemap" Generated/cairn.swift apps/apple/NoteFile.swift tests/Exchange.swift target/debug/libcairn.a -o target/exchange
 python3 tests/reconnect.py
 (cd tests/fixtures/Vault && shasum -a 256 -c ../hashes.txt)
 mkdir -p build

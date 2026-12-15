@@ -5,21 +5,50 @@ services:
       dockerfile: deploy/Dockerfile
     restart: unless-stopped
     read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 512m
+    pids_limit: 128
     volumes:
       - data:/data
+      # grants.json must be mode 0600 and owned by UID 10001; the server
+      # refuses to start if it is readable by group or others.
       - ./config:/run/cairn:ro
+    healthcheck:
+      test: ["CMD", "cairn-server", "--healthcheck"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
   https:
-    image: caddy:2-alpine
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     restart: unless-stopped
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 256m
+    pids_limit: 256
     environment:
       CAIRN_HOST: ${CAIRN_HOST:?Set CAIRN_HOST to your DNS name}
+    # Refuse wildcards, lists and anything but a plain DNS name, so Caddy never
+    # obtains certificates or proxies for hosts the operator did not intend.
+    command:
+      - sh
+      - -c
+      - >-
+        printf '%s' "$$CAIRN_HOST" |
+        grep -Eqx '([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?' ||
+        { echo "CAIRN_HOST must be a single DNS name such as notes.example.org" >&2; exit 64; };
+        exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
     ports:
       - "80:80"
       - "443:443"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - certificates:/data
-    depends_on: [cairn]
+    depends_on:
+      cairn:
+        condition: service_healthy
 volumes:
   data:
   certificates:
