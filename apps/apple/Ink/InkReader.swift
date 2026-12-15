@@ -51,6 +51,7 @@ struct InkReader: View {
   @State private var original: Data?
   @State private var session: InkSession?
   @State private var nextPath: String?
+  @State private var untouched = false
   @State private var recognize = false
   @State private var pdf: InkPDF?
   @State private var exporting = false
@@ -81,14 +82,20 @@ struct InkReader: View {
   private func closed() {
     library.dirty = false
     library.noteSheetOpen = false
+    defer {
+      nextPath = nil
+      untouched = false
+    }
+    // Done on an unchanged drawing wrote nothing, so the index is current (#125).
+    guard !untouched || (nextPath ?? path) != path else { return }
     library.syncGeneration = UUID()
     library.open(root, select: nextPath ?? path)
-    nextPath = nil
   }
 
   private func editor(_ editing: InkSession) -> some View {
     InkEditor(session: editing) { saved in
       nextPath = saved
+      untouched = !editing.recovered && !editing.edited && saved == path
       if saved != path {
         library.error = "Original changed. Saved your edits separately in " + saved
       }

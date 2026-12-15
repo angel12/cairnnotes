@@ -474,3 +474,98 @@ struct VaultIndex {
     return MovePlan(from: from, to: to, changes: changes, drawingDigest: drawingDigests[from])
   }
 }
+
+// Incremental updates for structural actions whose effect on the index is
+// fully known (#125). Each must leave the index equal to a full rebuild;
+// `matchesRebuild` lets tests compare the two.
+extension VaultIndex {
+  /// A note created on disk since this index was built. The note's name can
+  /// change how other notes' links resolve, so every link is resolved again
+  /// from the parsed links already in memory (no disk reads).
+  mutating func addNote(_ path: String, body: String) {
+    if !paths.contains(path) {
+      // Match the Rust scan's byte-wise sort.
+      let at = paths.firstIndex { !$0.utf8.lexicographicallyPrecedes(path.utf8) } ?? paths.endIndex
+      paths.insert(path, at: at)
+      byName[Self.nameKey(path), default: []].append(path)
+      byName[Self.nameKey(path)]?.sort { $0.utf8.lexicographicallyPrecedes($1.utf8) }
+      sharedNoteNames = byName.keys.sorted().compactMap { key in
+        guard let group = byName[key], group.count > 1 else { return nil }
+        return group.sorted()
+      }
+    }
+    addParents(of: path)
+    rebuildTree()
+    relinkAll()
+    saved(path: path, body: body)
+  }
+
+  /// A folder created on disk since this index was built.
+  mutating func addFolder(_ path: String) {
+    if !folders.contains(path) { folders.append(path) }
+    addParents(of: path)
+    rebuildTree()
+  }
+
+  private mutating func addParents(of path: String) {
+    var folder = (path as NSString).deletingLastPathComponent
+    while !folder.isEmpty && folder != "/" {
+      if !folders.contains(folder) { folders.append(folder) }
+      folder = (folder as NSString).deletingLastPathComponent
+    }
+  }
+
+  /// True when every component of `path` is stored on disk with exactly this
+  /// spelling. A case- or normalization-insensitive volume can put "notes/A.md"
+  /// inside an existing "Notes" folder; a rebuild would list the stored name.
+  static func storedExactly(_ path: String, root: URL) -> Bool {
+    var parent = root
+    for name in path.split(separator: "/", omittingEmptySubsequences: false).map(String.init) {
+      guard let entries = try? FileManager.default.contentsOfDirectory(atPath: parent.path),
+        entries.contains(where: { $0.utf8.elementsEqual(name.utf8) })
+      else { return false }
+      parent.append(path: name)
+    }
+    return true
+  }
+
+  private mutating func relinkAll() {
+    for (path, parsed) in links { recordLinks(parsed, path: path) }
+  }
+
+  /// Compares everything a rebuild derives from disk. Enumeration order of
+  /// folders and assets and empty link sets carry no meaning.
+  func matchesRebuild(_ other: VaultIndex) -> [String] {
+    func sets(_ value: [String: Set<String>]) -> [String: Set<String>] { value.filter { !$0.value.isEmpty } }
+    func sorted(_ value: [String: [String]]) -> [String: [String]] {
+      value.filter { !$0.value.isEmpty }.mapValues { $0.sorted() }
+    }
+    func shape(_ nodes: [VaultNode]) -> [String] {
+      nodes.flatMap { [$0.id + ($0.children == nil ? "" : "/")] + shape($0.children ?? []) }
+    }
+    var differences: [String] = []
+    func check(_ name: String, _ same: Bool) { if !same { differences.append(name) } }
+    // String equality ignores Unicode normalization; stored names do not.
+    func bytes(_ list: [String]) -> [[UInt8]] { list.map { Array($0.utf8) } }
+    check("paths", bytes(paths) == bytes(other.paths))
+    check("drawings", bytes(drawings) == bytes(other.drawings))
+    check("folders", Set(bytes(folders)) == Set(bytes(other.folders)))
+    check("assets", Set(bytes(assets)) == Set(bytes(other.assets)))
+    check("text", text == other.text)
+    check("links", links.mapValues { $0.map(\.target) } == other.links.mapValues { $0.map(\.target) })
+    check("tags", tags == other.tags)
+    check("tasks", tasks == other.tasks)
+    check("incoming", sets(incoming) == sets(other.incoming))
+    check("outgoing", sets(outgoing) == sets(other.outgoing))
+    check("byName", sorted(byName) == sorted(other.byName))
+    check("assetNames", sorted(assetNames) == sorted(other.assetNames))
+    check("sharedNoteNames", sharedNoteNames == other.sharedNoteNames)
+    check("tree", shape(tree) == shape(other.tree))
+    check("drafts", drafts.map(\.path) == other.drafts.map(\.path))
+    check("trash", trash.map(\.path) == other.trash.map(\.path))
+    check("warnings", warnings.sorted() == other.warnings.sorted())
+    check("drawingText", drawingText == other.drawingText)
+    check("drawingDigests", drawingDigests == other.drawingDigests)
+    return differences
+  }
+}

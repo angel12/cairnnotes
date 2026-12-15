@@ -358,7 +358,19 @@ enum VaultAction: String, Identifiable {
           revision = UUID()
           return
         }
-        editorRevision = UUID()
+        let chosen = [preferred, result.restored.first, "Welcome.md", result.documents.first]
+          .compactMap { $0 }.first(where: result.documents.contains)
+        // Keep the open editor, with its undo history and scroll position, when
+        // the reload leaves its note untouched (#125).
+        let keepEditor =
+          root == url && !dirty && chosen != nil && chosen == selection
+          && chosen.map { path in
+            guard !VaultIndex.isInk(path), let before = index.text[path], let after = result.text[path]
+            else { return false }
+            return before.utf8.elementsEqual(after.utf8)
+              && !index.drafts.contains { $0.path == path } && !result.drafts.contains { $0.path == path }
+          } == true
+        if !keepEditor { editorRevision = UUID() }
         dirty = false
         root = url
         indexedInstall = install
@@ -367,9 +379,7 @@ enum VaultAction: String, Identifiable {
         search = ""
         anchor = nil
         inkJump = nil
-        let choices = [preferred, result.restored.first, "Welcome.md", index.documents.first]
-          .compactMap { $0 }
-        selection = choices.first(where: index.documents.contains)
+        selection = chosen
         revision = UUID()
         await onOpened?()
         if report { action = .report }
@@ -414,6 +424,58 @@ enum VaultAction: String, Identifiable {
     syncIndexRevision = UUID()
   }
 
+  /// What a create action added, so the index can be updated without a rebuild (#125).
+  enum Created: Sendable {
+    case note(String, body: String)
+    case folder(String)
+    /// The stored name differs from the request; only a rebuild sees it.
+    case rescan(select: String?)
+  }
+
+  func create(_ work: @escaping @Sendable (VaultDisk) throws -> Created) {
+    guard let root, !locked, autosave() else { return }
+    busy = true
+    let snapshot = index
+    let before = indexRevision
+    Task {
+      do {
+        // Relinking a large vault takes a moment, so update a copy off the main actor.
+        let (created, updated) = try await Task.detached(priority: .userInitiated) {
+          let created = try work(VaultDisk(root: root))
+          var updated = snapshot
+          switch created {
+          case .note(let path, let body): updated.addNote(path, body: body)
+          case .folder(let path): updated.addFolder(path)
+          case .rescan: break
+          }
+          return (created, updated)
+        }.value
+        busy = false
+        action = nil
+        syncGeneration = UUID()
+        guard self.root == root else { return }
+        switch created {
+        case .note(let path, _) where indexRevision == before:
+          index = updated
+          templates = capture.templates(in: index.paths)
+          revision = UUID()
+          navigate(path)
+        case .folder where indexRevision == before:
+          index = updated
+          revision = UUID()
+        case .note(let path, _), .rescan(let path?):
+          // The index changed meanwhile, or the volume stored another spelling.
+          open(root, select: path)
+        case .folder, .rescan:
+          open(root, select: selection)
+        }
+      } catch {
+        busy = false
+        self.error = error.localizedDescription
+      }
+    }
+  }
+
   func saved(path: String, body: String) {
     syncGeneration = UUID()
     if let folder = automaticSyncFolder(for: path) {
@@ -436,6 +498,14 @@ enum VaultAction: String, Identifiable {
       else { throw NoteError.unavailable }
       return try disk.recover(draft)
     }
+  }
+
+  nonisolated static func createdNote(_ path: String, disk: VaultDisk) throws -> Created {
+    guard VaultIndex.storedExactly(path, root: disk.root) else { return .rescan(select: path) }
+    guard let body = String(data: try disk.file(path).read(), encoding: .utf8) else {
+      throw NoteError.invalidText
+    }
+    return .note(path, body: body)
   }
 
   func navigate(_ path: String, fragment: String? = nil) {
@@ -1058,20 +1128,23 @@ struct VaultSheet: View {
         return
       }
     }
-    let record = plan.map { library.syncAction(from: $0.from, to: $0.to) }
-    library.perform(moving: plan) { [plan, action, name, template] disk in
-      if let plan {
+    if let plan {
+      let record = library.syncAction(from: plan.from, to: plan.to)
+      library.perform(moving: plan) { disk in
         try disk.move(plan)
-        record?()
+        record()
         return plan.to
       }
+      return
+    }
+    library.create { [action, name, template] disk in
       if action == .folder {
         try disk.folder(name)
-        return selected
+        return VaultIndex.storedExactly(name, root: disk.root) ? .folder(name) : .rescan(select: selected)
       }
       let path = try VaultDisk.notePath(name)
       try disk.createNote(path, template: template, stamp: NoteStamp())
-      return path
+      return try Library.createdNote(path, disk: disk)
     }
   }
 }

@@ -110,7 +110,7 @@ extension Library {
     } else if let existing = matches.first {
       navigate(existing)
     } else {
-      perform { try $0.dailyNote(settings, stamp: stamp) }
+      create { disk in try Library.createdNote(disk.dailyNote(settings, stamp: stamp), disk: disk) }
     }
   }
 }

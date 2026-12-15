@@ -263,7 +263,11 @@ private final class InkCheckpoint: @unchecked Sendable {
     revision += 1
   }
 
+  /// Set by the first edit. An untouched session wrote nothing to disk.
+  private(set) var edited = false
+
   private func changed(_ reset: Bool) {
+    edited = true
     if reset { canvasRevision = UUID() }
     contentID = UUID()
     dirty = true
