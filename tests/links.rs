@@ -33,3 +33,26 @@ fn rooted_relative_and_ambiguous_links() {
     }
     assert_eq!(resolve(&notes, "Index.md", "Camp"), None);
 }
+
+#[test]
+fn folded_links_preserve_spelling_and_reject_ambiguity() {
+    let mut notes = vec!["Nord/Crête.MD".to_owned(), "Straße.md".to_owned()];
+    assert_eq!(
+        resolve(&notes, "Here.md", "CRE\u{302}TE#map").as_deref(),
+        Some("Nord/Crête.MD")
+    );
+    assert_eq!(
+        resolve(&notes, "Here.md", "STRASSE").as_deref(),
+        Some("Straße.md")
+    );
+    notes.push("Sud/crête.md".into());
+    assert_eq!(resolve(&notes, "Here.md", "Crête"), None);
+    assert_eq!(
+        resolve(&notes, "Sud/Here.md", "CRÊTE").as_deref(),
+        Some("Sud/crête.md")
+    );
+    assert_eq!(
+        resolve(&notes, "Here.md", "nord/crête.md").as_deref(),
+        Some("Nord/Crête.MD")
+    );
+}

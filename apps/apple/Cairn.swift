@@ -16,6 +16,9 @@ struct NoteView: View {
   private var file: NoteFile { NoteFile(root: root, url: url) }
   let sample: Bool
   @Binding var dirty: Bool
+  @Environment(\.scenePhase) private var scenePhase
+  @StateObject private var drafts = DraftPipeline()
+  @State private var syncPending = false
   @State private var original: Data?
   @State private var bodyText = ""
   @State private var status = "Opening…"
@@ -44,7 +47,7 @@ struct NoteView: View {
     VStack(alignment: .leading, spacing: 0) {
       SourceEditor(
         text: Binding(get: { bodyText }, set: update),
-        editable: !busy && !library.loading && original != nil,
+        editable: !busy && !syncPending && !library.loading && original != nil,
         session: editor, mode: mode
       )
       if mode == .formatted && !images.isEmpty { attachments }
@@ -94,7 +97,9 @@ struct NoteView: View {
       editor.view.pasteImage = paste
       editor.view.activate = activate
     }
+    .onChange(of: scenePhase) { _, phase in if phase != .active { flushDraft() } }
     .onDisappear {
+      flushDraft()
       editor.view.pasteImage = nil
       editor.view.activate = nil
     }
@@ -108,7 +113,7 @@ struct NoteView: View {
     }
     .confirmationDialog("Move this note to Trash?", isPresented: $confirmTrash) {
       Button("Move to Trash", role: .destructive) {
-        library.perform { disk in
+        library.perform { [path] disk in
           try disk.trash(path)
           return nil
         }
@@ -161,7 +166,7 @@ struct NoteView: View {
         } else {
           status = "Copy an image first."
         }
-      }.disabled(busy || original == nil)
+      }.disabled(busy || syncPending || original == nil)
       if bodyText.contains("|") {
         Button("View tables", systemImage: "tablecells") {
           tables = markdownTables(source: bodyText)
@@ -227,7 +232,7 @@ struct NoteView: View {
   private var statusIcon: (String, Color) {
     if busy || library.loading { return ("arrow.triangle.2.circlepath", .secondary) }
     if dirty { return ("circle.fill", .orange) }
-    if original == nil { return ("exclamationmark.triangle.fill", .yellow) }
+    if syncPending || original == nil { return ("exclamationmark.triangle.fill", .yellow) }
     return ("checkmark.circle.fill", .green)
   }
 
@@ -297,17 +302,21 @@ struct NoteView: View {
       previewImage = target
       return
     }
+    guard library.index.paths.contains(target) else {
+      status = "Attachment · " + target
+      return
+    }
     let fragment = link.target.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
       .dropFirst().first.map(String.init)
     library.navigate(target, fragment: fragment)
   }
 
   func paste(_ bytes: Data) {
-    guard !busy, original != nil else { return }
+    guard !busy, !syncPending, original != nil else { return }
     do {
       let embed = try disk.paste(bytes, beside: path)
       let name = String(embed.dropFirst(3).dropLast(2))
-      library.index.assets.append(
+      library.index.addAsset(
         ((path as NSString).deletingLastPathComponent as NSString).appendingPathComponent(name))
       editor.insert(embed)
     } catch { status = error.localizedDescription }
@@ -316,25 +325,40 @@ struct NoteView: View {
   func update(_ value: String) {
     guard let original else { return }
     bodyText = value
-    links = noteLinks(source: value)
-    dirty = Data(value.utf8) != original
-    do {
-      if dirty {
-        try disk.checkpoint(value, path: path, original: original)
-        status = "Unsaved · draft protected"
-      } else {
-        try disk.clear(path)
-        status = "Saved locally"
+    dirty = !value.utf8.elementsEqual(original)
+    if dirty {
+      status = "Unsaved changes"
+      // Stale offsets must never activate a link while typing.
+      links = []
+      drafts.schedule(disk: disk, path: path, original: original, text: value) { parsed, issue in
+        links = parsed
+        status = issue.map { "Draft recovery unavailable · " + $0 } ?? "Unsaved · draft protected"
       }
+    } else {
+      links = library.index.links[path] ?? []
+      do {
+        try drafts.clear(disk: disk, path: path)
+        status = "Saved locally"
+      } catch { status = error.localizedDescription }
+    }
+  }
+
+  func flushDraft() {
+    guard dirty else { return }
+    do {
+      try drafts.flush()
+      links = noteLinks(source: bodyText)
+      status = "Unsaved · draft protected"
     } catch { status = "Draft recovery unavailable · " + error.localizedDescription }
   }
 
   func read(discard: Bool = false) {
     do {
+      if sample { syncPending = SampleStore(file: file, state: stateFile).pending }
       let data = try file.read()
       guard let text = String(data: data, encoding: .utf8) else { throw NoteError.invalidText }
       if discard {
-        try disk.clear(path)
+        try drafts.clear(disk: disk, path: path)
         library.saved(path: path, body: text)
       }
       original = data
@@ -352,6 +376,7 @@ struct NoteView: View {
       status =
         dirty
         ? "Recovered draft · save or discard" : sample ? "Sample · saved locally" : "Local only"
+      if syncPending { status = "Interrupted sync · retry Sync sample to finish" }
     } catch { status = error.localizedDescription }
   }
 
@@ -365,7 +390,7 @@ struct NoteView: View {
           (path as NSString).deletingPathExtension + " recovered "
           + String(UUID().uuidString.prefix(8)) + ".md"
         try disk.create(copy, data: Data(bodyText.utf8))
-        try disk.clear(path)
+        try drafts.clear(disk: disk, path: path)
         dirty = false
         library.open(root, select: copy)
         library.error =
@@ -381,26 +406,42 @@ struct NoteView: View {
     dirty = false
     let saved = String(decoding: data, as: UTF8.self)
     library.saved(path: path, body: saved)
-    links = noteLinks(source: saved)
-    try disk.clear(path)
+    links = library.index.links[path] ?? []
+    try drafts.clear(disk: disk, path: path)
   }
 
   func sync() async {
+    guard let original, !library.locked else { return }
     library.busy = true
     defer { library.busy = false }
+    let store = SampleStore(file: file, state: stateFile)
     do {
-      let state =
-        FileManager.default.fileExists(atPath: stateFile.path)
-        ? stateFile : Bundle.main.url(forResource: "Welcome", withExtension: "yrs")!
-      let local = try edit(state: Data(contentsOf: state), body: bodyText, name: "Welcome.md")
-      let result = try await SampleSync.exchange(
-        local, server: URL(string: "http://127.0.0.1:47391")!)
-      try replace(Data(result.body.utf8))
-      bodyText = result.body
-      try result.bytes.write(to: stateFile, options: .atomic)
+      let data = try await Task.detached(priority: .userInitiated) {
+        if let recovered = try store.resume() { return recovered }
+        guard let seed = Bundle.main.url(forResource: "Welcome", withExtension: "yrs") else {
+          throw NoteError.unavailable
+        }
+        let local = try store.prepare(original: original, seed: seed)
+        let result = try await SampleSync.exchange(
+          local, server: URL(string: "http://127.0.0.1:47391")!)
+        try store.stage(result, expecting: original)
+        guard let merged = try store.resume() else { throw NoteError.changed }
+        return merged
+      }.value
+      syncPending = false
+      self.original = data
+      bodyText = String(decoding: data, as: UTF8.self)
+      library.saved(path: path, body: bodyText)
+      links = library.index.links[path] ?? []
+      try drafts.clear(disk: disk, path: path)
       status = "Sample synced"
-    } catch { status = error.localizedDescription }
+    } catch {
+      syncPending = store.pending
+      status =
+        (syncPending ? "Sync pending · retry before editing · " : "") + error.localizedDescription
+    }
   }
+
 }
 
 extension View {

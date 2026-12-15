@@ -43,17 +43,27 @@ enum VaultAction: String, Identifiable {
               at: Bundle.main.resourceURL!.appending(path: "Vault"), to: url)
           }
           let disk = VaultDisk(root: url)
-          var restored: [String] = []
-          for draft in try disk.drafts() { restored.append(try disk.recover(draft)) }
-          return (try VaultIndex(disk), restored)
+          var syncWarning: String?
+          if isDemo {
+            do {
+              let store = SampleStore(
+                file: try disk.file("Welcome.md"),
+                state: url.deletingLastPathComponent().appending(path: "Welcome.yrs"))
+              try store.resume()
+            } catch { syncWarning = "Sample sync pending · " + error.localizedDescription }
+          }
+          var result = try VaultIndex(disk)
+          if let syncWarning { result.warnings.append(syncWarning) }
+          return result
         }.value
         scope?.stopAccessingSecurityScopedResource()
         scope = scoped ? url : nil
         root = url
-        index = result.0
+        index = result
         search = ""
         anchor = nil
-        let choices = [preferred, result.1.first, "Welcome.md", index.paths.first].compactMap { $0 }
+        let choices = [preferred, result.restored.first, "Welcome.md", index.paths.first].compactMap
+        { $0 }
         selection = choices.first(where: index.paths.contains)
         revision = UUID()
         if report { action = .report }
@@ -65,8 +75,7 @@ enum VaultAction: String, Identifiable {
   }
 
   func saved(path: String, body: String) {
-    index.text[path] = body
-    index.links[path] = noteLinks(source: body)
+    index.saved(path: path, body: body)
     index.drafts.removeAll { $0.path == path }
   }
 
@@ -80,13 +89,22 @@ enum VaultAction: String, Identifiable {
     selection = path
   }
 
-  func perform(_ work: (VaultDisk) throws -> String?) {
+  func perform(_ work: @escaping @Sendable (VaultDisk) throws -> String?) {
     guard let root, !locked else { return }
-    do {
-      let next = try work(VaultDisk(root: root))
-      action = nil
-      open(root, select: next)
-    } catch { self.error = error.localizedDescription }
+    busy = true
+    Task {
+      do {
+        let next = try await Task.detached(priority: .userInitiated) {
+          try work(VaultDisk(root: root))
+        }.value
+        busy = false
+        action = nil
+        open(root, select: next)
+      } catch {
+        busy = false
+        self.error = error.localizedDescription
+      }
+    }
   }
 }
 
@@ -368,6 +386,8 @@ struct VaultSheet: View {
       }
     }
     .frame(minWidth: 300, minHeight: 320)
+    .disabled(library.busy)
+    .interactiveDismissDisabled(library.busy)
   }
   func submit() {
     if action == .move, plan == nil, let source = library.selection {
@@ -376,14 +396,15 @@ struct VaultSheet: View {
       }
       return
     }
-    library.perform { disk in
+    let selected = library.selection
+    library.perform { [plan, action, name] disk in
       if let plan {
         try disk.move(plan)
         return plan.to
       }
       if action == .folder {
         try disk.folder(name)
-        return library.selection
+        return selected
       }
       let path = try VaultDisk.notePath(name)
       try disk.create(path)

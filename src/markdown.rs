@@ -39,20 +39,35 @@ pub fn markdown_spans(source: &str) -> Vec<MarkdownSpan> {
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
         | Options::ENABLE_WIKILINKS;
-    // Nested tags revisit bytes. Map once to avoid rescanning every prefix.
-    let mut positions = vec![0u64; source.len() + 1];
-    let mut offset = 0;
-    for (byte, ch) in source.char_indices() {
-        positions[byte] = offset;
-        offset += ch.len_utf16() as u64;
+    // Nested spans can end out of order. Keep one UTF-16 prefix per 256
+    // bytes, then decode only the short tail at each boundary.
+    const STEP: usize = 256;
+    let mut prefixes = Vec::new();
+    if !source.is_ascii() {
+        let mut previous = 0;
+        let mut offset = 0;
+        for byte in (0..=source.len()).step_by(STEP) {
+            let end = source.floor_char_boundary(byte);
+            offset += source[previous..end].encode_utf16().count() as u64;
+            prefixes.push(offset);
+            previous = end;
+        }
     }
-    positions[source.len()] = offset;
+    let position = |byte: usize| {
+        if prefixes.is_empty() {
+            return byte as u64;
+        }
+        let block = byte / STEP;
+        let start = source.floor_char_boundary(block * STEP);
+        prefixes[block] + source[start..byte].encode_utf16().count() as u64
+    };
     let mut spans = Vec::new();
     let mut emit = |range: Range<usize>, style| {
         if !range.is_empty() {
+            let start = position(range.start);
             spans.push(MarkdownSpan {
-                start: positions[range.start],
-                length: positions[range.end] - positions[range.start],
+                start,
+                length: position(range.end) - start,
                 style,
             });
         }

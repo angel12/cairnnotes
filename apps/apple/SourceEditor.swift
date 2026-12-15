@@ -148,8 +148,13 @@ import SwiftUI
       defer { session.refresh() }
       if view.isEditable != editable { view.isEditable = editable }
       guard view.markedTextRange == nil, !view.text.utf8.elementsEqual(text.utf8) else { return }
+      Self.replaceExternalText(view, with: text)
+    }
+
+    static func replaceExternalText(_ view: UITextView, with text: String) {
       let caret = view.selectedRange.location
       view.text = text
+      view.undoManager?.removeAllActions()
       view.selectedRange = NSRange(location: min(caret, text.utf16.count), length: 0)
     }
   }

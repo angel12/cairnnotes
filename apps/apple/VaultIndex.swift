@@ -12,6 +12,10 @@ struct VaultNode: Identifiable {
 struct VaultIndex {
   var paths: [String] = []
   private var byName: [String: [String]] = [:]
+  private var assetNames: [String: [String]] = [:]
+  private var incoming: [String: Set<String>] = [:]
+  private var outgoing: [String: Set<String>] = [:]
+  var restored: [String] = []
   var folders: [String] = []
   var assets: [String] = []
   var text: [String: String] = [:]
@@ -23,14 +27,27 @@ struct VaultIndex {
 
   init() {}
   init(_ disk: VaultDisk) throws {
-    try disk.finishMove()
+    disk.finishMove(warnings: &warnings)
+    for draft in disk.drafts(warnings: &warnings) {
+      do {
+        let path = try disk.recover(draft)
+        restored.append(path)
+        if path == draft.path && (try? disk.file(path).read()) != Data(draft.body.utf8) {
+          drafts.append(draft)
+        }
+      } catch {
+        warnings.append("Draft retained for " + draft.path + " · " + error.localizedDescription)
+      }
+    }
     let fm = FileManager.default
-    paths = try scan(root: disk.root.path)
-    byName = Dictionary(grouping: paths, by: { ($0 as NSString).lastPathComponent })
+    let report = try scanReport(root: disk.root.path)
+    paths = report.paths
+    warnings.append(contentsOf: report.warnings)
+    byName = Dictionary(grouping: paths, by: Self.nameKey)
     let known = Set(paths)
     if let items = fm.enumerator(
       at: disk.root, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-      options: [.skipsHiddenFiles])
+      options: [.skipsHiddenFiles], errorHandler: { _, _ in true })
     {
       for case let url as URL in items {
         let relative = url.pathComponents.dropFirst(disk.root.pathComponents.count).joined(
@@ -56,18 +73,16 @@ struct VaultIndex {
       }.map { VaultNode(id: $0, children: dirs.contains($0) ? nodes($0) : nil) }
     }
     tree = nodes("")
+    assetNames = Dictionary(grouping: assets, by: Self.nameKey)
     for path in paths {
       guard let bytes = try? disk.file(path).read(), let body = String(data: bytes, encoding: .utf8)
       else {
         warnings.append("Unavailable or non-UTF-8 note · " + path)
         continue
       }
-      text[path] = body
-      links[path] = noteLinks(source: body)
+      saved(path: path, body: body)
     }
-    for group in Dictionary(
-      grouping: paths, by: { ($0 as NSString).lastPathComponent.lowercased() }
-    ).values where group.count > 1 {
+    for group in byName.values where group.count > 1 {
       warnings.append("Duplicate name · " + group.joined(separator: ", "))
     }
     for asset in assets where !Self.isImage(asset) {
@@ -77,8 +92,9 @@ struct VaultIndex {
     if fm.fileExists(atPath: plugins.path) {
       warnings.append("Obsidian plugins detected. Plugin code will not run.")
     }
-    trash = try disk.trashed()
-    drafts = try disk.drafts()
+    do { trash = try disk.trashed() } catch {
+      warnings.append("Trash unavailable · " + error.localizedDescription)
+    }
   }
 
   static func isImage(_ path: String) -> Bool {
@@ -93,29 +109,59 @@ struct VaultIndex {
     }
   }
 
+  private static func nameKey(_ path: String) -> String {
+    linkKey(path: (path as NSString).lastPathComponent)
+  }
+
+  mutating func addAsset(_ path: String) {
+    assets.append(path)
+    assetNames[Self.nameKey(path), default: []].append(path)
+  }
+
   func target(_ link: NoteLink, from path: String) -> String? {
-    let destination = link.target.components(separatedBy: "#")[0]
-    if link.embed && Self.isImage(destination) {
-      let decoded = destination.removingPercentEncoding ?? destination
-      let base = URL(fileURLWithPath: "/").appending(path: path).deletingLastPathComponent()
-      let local = base.appending(path: decoded).standardizedFileURL.pathComponents.dropFirst()
-        .joined(separator: "/")
-      if assets.contains(local) { return local }
-      if assets.contains(decoded) { return decoded }
-      let candidates = assets.filter { $0.hasSuffix("/" + decoded) }
-      return candidates.count == 1 ? candidates.first : nil
+    let raw = link.target.components(separatedBy: "#")[0].trimmingCharacters(in: .whitespaces)
+    if raw.isEmpty { return path }
+    var name = Self.nameKey(raw.removingPercentEncoding ?? raw)
+    if let candidates = assetNames[name],
+      let asset = resolveAsset(paths: candidates, source: path, link: link.target)
+    {
+      return asset
     }
-    if destination.isEmpty { return path }
-    var name = ((destination.removingPercentEncoding ?? destination) as NSString).lastPathComponent
-    if !name.lowercased().hasSuffix(".md") { name += ".md" }
+    if !name.hasSuffix(".md") { name += ".md" }
     guard let candidates = byName[name] else { return nil }
     return resolve(notes: candidates, source: path, link: link.target)
   }
 
+  mutating func saved(path: String, body: String) {
+    let parsed = noteLinks(source: body)
+    text[path] = body
+    links[path] = parsed
+    let targets = Set(parsed.compactMap { target($0, from: path) }).subtracting([path])
+    let old = outgoing[path] ?? []
+    for dest in old.subtracting(targets) { incoming[dest]?.remove(path) }
+    for dest in targets.subtracting(old) { incoming[dest, default: []].insert(path) }
+    outgoing[path] = targets
+  }
+
   func backlinks(_ path: String) -> [String] {
-    paths.filter { source in
-      source != path && links[source]?.contains(where: { target($0, from: source) == path }) == true
+    incoming[path]?.sorted() ?? []
+  }
+
+  private func shortest(_ dest: String, from source: String, includeExtension: Bool) -> String {
+    let key = Self.nameKey(dest)
+    let candidates = byName[key] ?? assetNames[key] ?? []
+    let parts = dest.split(separator: "/")
+    for count in 1...parts.count {
+      let suffix = parts.suffix(count).joined(separator: "/")
+      let folded = linkKey(path: suffix)
+      let matches = candidates.filter { path in
+        let value = linkKey(path: path)
+        return value == folded || value.hasSuffix("/" + folded)
+      }
+      guard matches.count == 1 else { continue }
+      return !includeExtension && key.hasSuffix(".md") ? String(suffix.dropLast(3)) : suffix
     }
+    return relative(dest, from: source)
   }
 
   private func relative(_ target: String, from path: String) -> String {
@@ -132,14 +178,20 @@ struct VaultIndex {
     guard paths.contains(from), text[from] != nil, !paths.contains(to), from != to else {
       throw VaultIssue("Choose an unused destination for this note.")
     }
+    var after = self
+    after.byName[Self.nameKey(from)]?.removeAll { $0 == from }
+    after.byName[Self.nameKey(to), default: []].append(to)
     var changes: [MovePlan.Change] = []
     for source in paths {
       guard let original = text[source] else { continue }
       let updated = NSMutableString(string: original)
       for link in (links[source] ?? []).reversed() {
-        guard let resolved = target(link, from: source), resolved == from || source == from else {
-          continue
-        }
+        guard let resolved = target(link, from: source) else { continue }
+        // Moving a namesake nearby can also redirect a previously unique wikilink.
+        guard
+          resolved == from || source == from
+            || (link.wiki && Self.nameKey(resolved) == Self.nameKey(to))
+        else { continue }
         let dest = resolved == from ? to : resolved
         let nextSource = source == from ? to : source
         let pieces = link.target.split(
@@ -148,10 +200,9 @@ struct VaultIndex {
         let suffix = pieces.count > 1 ? "#" + pieces[1] : ""
         var name = relative(dest, from: nextSource)
         if link.wiki {
-          name = dest
-          if !raw.lowercased().hasSuffix(".md") && name.lowercased().hasSuffix(".md") {
-            name = String(name.dropLast(3))
-          }
+          if after.target(link, from: nextSource) == dest { continue }
+          name = after.shortest(
+            dest, from: nextSource, includeExtension: raw.lowercased().hasSuffix(".md"))
         } else {
           name =
             name.addingPercentEncoding(

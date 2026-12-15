@@ -1,4 +1,6 @@
+import Combine
 import CryptoKit
+import Darwin
 import Foundation
 
 struct VaultIssue: LocalizedError {
@@ -31,14 +33,16 @@ struct MovePlan: Codable, Identifiable {
 }
 
 /// Disk mutations are scoped to visible relative paths. Only our trash has a hidden prefix.
-struct VaultDisk {
+struct VaultDisk: Sendable {
   let root: URL
-  private let fm = FileManager.default
+  private var fm: FileManager { .default }
   private static func digest(_ bytes: Data) -> String {
     SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
   }
-  private var state: URL {
-    URL.applicationSupportDirectory.appending(path: "Recovery").appending(
+  let state: URL
+  init(root: URL, recoveryRoot: URL = URL.applicationSupportDirectory.appending(path: "Recovery")) {
+    self.root = root
+    state = recoveryRoot.appending(
       path: Self.digest(Data(root.standardizedFileURL.path.utf8)))
   }
 
@@ -117,6 +121,12 @@ struct VaultDisk {
     let src = try location(entry.id, trash: true)
     let dest = try location(entry.path, createParents: true)
     try fm.moveItem(at: src, to: dest)
+    // rmdir never removes a sibling file, even if one appears during cleanup.
+    var directory = src.deletingLastPathComponent()
+    for _ in entry.id.split(separator: "/").dropLast() {
+      guard directory.path.withCString({ rmdir($0) }) == 0 else { break }
+      directory.deleteLastPathComponent()
+    }
   }
 
   private func draftURL(_ path: String) -> URL {
@@ -134,12 +144,27 @@ struct VaultDisk {
     if fm.fileExists(atPath: url.path) { try fm.removeItem(at: url) }
   }
 
-  func drafts() throws -> [Draft] {
+  func drafts(warnings: inout [String]) -> [Draft] {
     guard fm.fileExists(atPath: state.path) else { return [] }
-    return try fm.contentsOfDirectory(at: state, includingPropertiesForKeys: nil).filter {
-      $0.pathExtension == "draft"
-    }.map {
-      try JSONDecoder().decode(Draft.self, from: Data(contentsOf: $0))
+    do {
+      let files = try fm.contentsOfDirectory(at: state, includingPropertiesForKeys: nil)
+      var drafts: [Draft] = []
+      for url in files where url.pathExtension == "draft" {
+        do {
+          let draft = try JSONDecoder().decode(Draft.self, from: Data(contentsOf: url))
+          guard draftURL(draft.path).lastPathComponent == url.lastPathComponent else {
+            throw NoteError.unsafePath
+          }
+          drafts.append(draft)
+        } catch {
+          warnings.append(
+            "Unreadable draft retained at \(url.path) · \(error.localizedDescription)")
+        }
+      }
+      return drafts
+    } catch {
+      warnings.append("Could not list drafts in \(state.path) · \(error.localizedDescription)")
+      return []
     }
   }
 
@@ -181,24 +206,108 @@ struct VaultDisk {
       try? fm.removeItem(at: journal)
       throw error
     }
-    try finishMove()
+    var warnings: [String] = []
+    finishMove(warnings: &warnings)
   }
 
-  func finishMove() throws {
-    guard fm.fileExists(atPath: journal.path) else { return }
-    let plan = try JSONDecoder().decode(MovePlan.self, from: Data(contentsOf: journal))
-    if fm.fileExists(atPath: try location(plan.from).path) {
-      guard !fm.fileExists(atPath: try location(plan.to).path) else { throw NoteError.changed }
-      try fm.removeItem(at: journal)
-      return
-    }
-    guard fm.fileExists(atPath: try location(plan.to).path) else { throw NoteError.changed }
-    for change in plan.changes {
-      let note = try file(change.path == plan.from ? plan.to : change.path)
-      if try note.read() != change.after {
-        try note.replace(change.after, expecting: change.before)
+  /// Replay independent rewrites and retain unresolved evidence outside the active
+  /// journal. A conflict must neither overwrite an external edit nor lock out the vault.
+  func finishMove(warnings: inout [String]) {
+    if let files = try? fm.contentsOfDirectory(at: state, includingPropertiesForKeys: nil) {
+      for item in files where item.pathExtension == "unresolved" {
+        let detail = try? String(contentsOf: item.appendingPathExtension("txt"), encoding: .utf8)
+        warnings.append((detail ?? "Unresolved move") + " · " + item.path)
       }
     }
-    try fm.removeItem(at: journal)
+    guard fm.fileExists(atPath: journal.path) else { return }
+    var failures: [String] = []
+    do {
+      let plan = try JSONDecoder().decode(MovePlan.self, from: Data(contentsOf: journal))
+      let sourceExists = fm.fileExists(atPath: try location(plan.from).path)
+      let destExists = fm.fileExists(atPath: try location(plan.to).path)
+      guard sourceExists != destExists else {
+        throw VaultIssue("Cannot determine move state for " + plan.from + " → " + plan.to)
+      }
+      if destExists {
+        for change in plan.changes {
+          let path = change.path == plan.from ? plan.to : change.path
+          do {
+            let note = try file(path)
+            if try note.read() != change.after {
+              try note.replace(change.after, expecting: change.before)
+            }
+          } catch {
+            failures.append("Links not updated in " + path + " · " + error.localizedDescription)
+          }
+        }
+      }
+      if failures.isEmpty {
+        try fm.removeItem(at: journal)
+        return
+      }
+    } catch { failures.append("Interrupted move · " + error.localizedDescription) }
+    let archived = state.appending(path: UUID().uuidString + ".unresolved")
+    let detail = failures.joined(separator: "\n")
+    do {
+      try fm.moveItem(at: journal, to: archived)
+      warnings.append(detail + " · " + archived.path)
+      try? detail.write(
+        to: archived.appendingPathExtension("txt"), atomically: true, encoding: .utf8)
+    } catch { warnings.append(detail + " · journal retained at " + journal.path) }
+  }
+}
+
+/// Serialize checkpoint writes and explicit save/discard barriers. Pending
+/// callbacks cannot restore an older draft after the user has cleared it.
+@MainActor final class DraftPipeline: ObservableObject {
+  private let queue = DispatchQueue(label: "Cairn.draft", qos: .utility)
+  private var pending: Task<Void, Never>?
+  private var latest: (VaultDisk, String, Data, String)?
+  private var revision = 0
+
+  func schedule(
+    disk: VaultDisk, path: String, original: Data, text: String,
+    completion: @escaping ([NoteLink], String?) -> Void
+  ) {
+    cancel()
+    latest = (disk, path, original, text)
+    let token = revision
+    pending = Task { [weak self] in
+      try? await Task.sleep(for: .milliseconds(350))
+      guard !Task.isCancelled, let self, token == revision else { return }
+      let result: ([NoteLink], String?) = await withCheckedContinuation { continuation in
+        self.queue.async {
+          var issue: String?
+          do { try disk.checkpoint(text, path: path, original: original) } catch {
+            issue = error.localizedDescription
+          }
+          continuation.resume(returning: (noteLinks(source: text), issue))
+        }
+      }
+      guard !Task.isCancelled, token == revision else { return }
+      if result.1 == nil { latest = nil }
+      completion(result.0, result.1)
+    }
+  }
+
+  private func cancel() {
+    pending?.cancel()
+    pending = nil
+    latest = nil
+    revision += 1
+  }
+
+  func flush() throws {
+    guard let (disk, path, original, text) = latest else { return }
+    cancel()
+    do { try queue.sync { try disk.checkpoint(text, path: path, original: original) } } catch {
+      latest = (disk, path, original, text)
+      throw error
+    }
+  }
+
+  func clear(disk: VaultDisk, path: String) throws {
+    cancel()
+    try queue.sync { try disk.clear(path) }
   }
 }

@@ -1,6 +1,14 @@
 //! Source-aware links for navigation and conservative rename planning.
 use pulldown_cmark::{Event, LinkType, Options, Parser, Tag};
 use std::path::Path;
+use unicode_casefold::UnicodeCaseFold;
+use unicode_normalization::UnicodeNormalization;
+
+/// Shared comparison key. Always return the original disk spelling to callers.
+#[uniffi::export]
+pub fn link_key(path: &str) -> String {
+    path.nfd().case_fold().nfc().collect()
+}
 
 /// An inline link or embed, with UTF-16 ranges for both the link and destination.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -82,6 +90,16 @@ pub fn note_links(source: &str) -> Vec<NoteLink> {
 /// Resolve relative or vault paths and unique basenames. Never leave the vault.
 #[uniffi::export]
 pub fn resolve(notes: &[String], source: &str, link: &str) -> Option<String> {
+    resolve_path(notes, source, link, true)
+}
+
+/// Resolve attachments without adding a Markdown extension.
+#[uniffi::export]
+pub fn resolve_asset(paths: &[String], source: &str, link: &str) -> Option<String> {
+    resolve_path(paths, source, link, false)
+}
+
+fn resolve_path(notes: &[String], source: &str, link: &str, note: bool) -> Option<String> {
     let target = link.split(['#', '|']).next()?.trim();
     if target.is_empty() {
         return notes.iter().find(|p| p.as_str() == source).cloned();
@@ -92,7 +110,7 @@ pub fn resolve(notes: &[String], source: &str, link: &str) -> Option<String> {
     if decoded.contains(['\\', ':']) || decoded.starts_with("//") {
         return None;
     }
-    let name = if decoded.to_ascii_lowercase().ends_with(".md") {
+    let name = if !note || decoded.to_ascii_lowercase().ends_with(".md") {
         decoded.into_owned()
     } else {
         format!("{decoded}.md")
@@ -112,16 +130,33 @@ pub fn resolve(notes: &[String], source: &str, link: &str) -> Option<String> {
         }
     }
     let local = components.join("/");
-    if let Some(path) = notes.iter().find(|p| **p == local) {
-        return Some(path.clone());
+    let local_key = link_key(&local);
+    let name_key = link_key(&name);
+    let mut best = 0;
+    let mut found = None;
+    for path in notes {
+        let key = link_key(path);
+        let rank = if path == &local {
+            5
+        } else if key == local_key {
+            4
+        } else if name.starts_with(['.', '/']) {
+            continue;
+        } else if name.contains('/') && path == &name {
+            3
+        } else if name.contains('/') && key == name_key {
+            2
+        } else if Path::new(&key).ends_with(&name_key) {
+            1
+        } else {
+            continue;
+        };
+        if rank > best {
+            best = rank;
+            found = Some(path)
+        } else if rank == best {
+            found = None
+        }
     }
-    if name.starts_with(['.', '/']) {
-        return None;
-    }
-    if name.contains('/') && notes.contains(&name) {
-        return Some(name);
-    }
-    let mut candidates = notes.iter().filter(|p| Path::new(p).ends_with(&name));
-    let first = candidates.next()?;
-    candidates.next().is_none().then(|| first.clone())
+    found.cloned()
 }

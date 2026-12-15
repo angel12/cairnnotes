@@ -36,8 +36,8 @@ final class RoundTripTests: XCTestCase {
     let saved = Data(edited.utf8)
     XCTAssertNotEqual(saved, before)
     try file.replace(saved, expecting: before)
-    let seed = try Data(contentsOf: resources.appending(path: "Welcome.yrs"))
-    let local = try edit(state: seed, body: edited, name: "Welcome.md")
+    let store = SampleStore(file: file, state: dir.appending(path: ".state"))
+    let local = try store.prepare(original: saved, seed: resources.appending(path: "Welcome.yrs"))
     let expected = text.replacingOccurrences(of: "sunrise", with: "dawn").replacingOccurrences(
       of: "lake", with: "lake 🌲")
     let deadline = Date().addingTimeInterval(90)
@@ -47,7 +47,11 @@ final class RoundTripTests: XCTestCase {
       result = try await SampleSync.exchange(result, server: server)
     }
     XCTAssertEqual(result.body, expected)
-    try file.replace(Data(result.body.utf8), expecting: saved)
+    try store.stage(result, expecting: saved)
+    try store.resume()
+    XCTAssertFalse(store.pending)
+    XCTAssertEqual(
+      try merge(state: Data(contentsOf: store.state), remote: result.bytes).body, expected)
     XCTAssertEqual(try file.read(), Data(expected.utf8))
     XCTAssertEqual(
       resolve(

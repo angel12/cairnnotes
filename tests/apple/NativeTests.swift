@@ -90,6 +90,11 @@ final class NativeTests: XCTestCase {
       view.insertText("!")
       undo.undo()
       XCTAssertEqual(Data(view.text.utf8), Data(expected.utf8))
+      XCTAssertTrue(undo.canRedo)
+      SourceEditor.replaceExternalText(view, with: "remote")
+      XCTAssertFalse(undo.canUndo)
+      XCTAssertFalse(undo.canRedo)
+      XCTAssertEqual(view.text, "remote")
     #endif
     print("Native text test, \(text.utf8.count) bytes, \(Date().timeIntervalSince(start)) seconds")
   }

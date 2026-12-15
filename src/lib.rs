@@ -1,7 +1,7 @@
 //! Shared vault, Markdown and sync experiments.
 mod links;
 mod markdown;
-pub use links::{NoteLink, note_links, resolve};
+pub use links::{NoteLink, link_key, note_links, resolve, resolve_asset};
 pub use markdown::{MarkdownSpan, MarkdownStyle, markdown_spans, markdown_tables};
 use std::path::Path;
 use walkdir::WalkDir;
@@ -14,44 +14,78 @@ uniffi::setup_scaffolding!();
 /// Errors surfaced to the native shell.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum Failure {
-    #[error("Cannot enumerate this folder")]
-    Inaccessible,
-    #[error("Invalid replica")]
-    Invalid,
+    #[error("Cannot enumerate {path}: {reason}")]
+    Inaccessible { path: String, reason: String },
+    #[error("Invalid replica: {reason}")]
+    Invalid { reason: String },
 }
 
-/// List visible Markdown files without following symlinks or opening file bodies.
+/// Visible notes and any subtrees the caller must treat as unavailable.
+#[derive(Debug, Clone, Default, uniffi::Record)]
+pub struct ScanReport {
+    pub paths: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// List visible Markdown files. Use scan_report for partial-scan diagnostics.
 ///
 /// # Errors
-/// Returns an error for inaccessible directories or non-Unicode paths.
+/// Fails if the root itself cannot be enumerated.
 #[uniffi::export]
 pub fn scan(root: &str) -> Result<Vec<String>, Failure> {
+    Ok(scan_report(root)?.paths)
+}
+
+/// Collect recoverable entry errors without treating unavailable notes as deletions.
+///
+/// # Errors
+/// Returns the path and cause if the selected root is unavailable or unsafe.
+#[uniffi::export]
+pub fn scan_report(root: &str) -> Result<ScanReport, Failure> {
     let base = Path::new(root);
-    if !base.is_dir() || base.is_symlink() {
-        return Err(Failure::Inaccessible);
+    let inaccessible = |reason: String| Failure::Inaccessible {
+        path: root.to_owned(),
+        reason,
+    };
+    let metadata = base
+        .symlink_metadata()
+        .map_err(|e| inaccessible(e.to_string()))?;
+    if !metadata.is_dir() {
+        return Err(inaccessible(
+            "Expected a directory, not a file or symbolic link".into(),
+        ));
     }
-    let mut notes = Vec::new();
+    let mut report = ScanReport::default();
     for item in WalkDir::new(base)
         .follow_root_links(false)
         .into_iter()
         .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'))
     {
-        let entry = item.map_err(|_| Failure::Inaccessible)?;
+        let entry = match item {
+            Ok(entry) => entry,
+            Err(error) if error.depth() == 0 => return Err(inaccessible(error.to_string())),
+            Err(error) => {
+                report.warnings.push(error.to_string());
+                continue;
+            }
+        };
         if entry.file_type().is_file()
             && entry
                 .path()
                 .extension()
                 .is_some_and(|s| s.eq_ignore_ascii_case("md"))
         {
-            let path = entry
-                .path()
-                .strip_prefix(base)
-                .map_err(|_| Failure::Inaccessible)?;
-            notes.push(path.to_str().ok_or(Failure::Inaccessible)?.to_owned());
+            match entry.path().strip_prefix(base).ok().and_then(Path::to_str) {
+                Some(path) => report.paths.push(path.to_owned()),
+                None => report.warnings.push(format!(
+                    "Invalid relative or non-Unicode path: {}",
+                    entry.path().display()
+                )),
+            }
         }
     }
-    notes.sort();
-    Ok(notes)
+    report.paths.sort();
+    Ok(report)
 }
 
 /// Full state for a single stable fixture document.
@@ -71,10 +105,14 @@ fn restore(bytes: &[u8]) -> Result<Doc, Failure> {
 }
 
 fn apply(doc: &Doc, bytes: &[u8]) -> Result<(), Failure> {
-    let update = Update::decode_v1(bytes).map_err(|_| Failure::Invalid)?;
+    let update = Update::decode_v1(bytes).map_err(|e| Failure::Invalid {
+        reason: format!("decoding {} bytes: {e}", bytes.len()),
+    })?;
     doc.transact_mut()
         .apply_update(update)
-        .map_err(|_| Failure::Invalid)
+        .map_err(|e| Failure::Invalid {
+            reason: format!("applying update: {e}"),
+        })
 }
 
 fn snapshot(doc: &Doc) -> Replica {
@@ -111,7 +149,9 @@ pub fn edit(state: &[u8], body: &str, name: &str) -> Result<Replica, Failure> {
         for change in similar::TextDiff::from_chars(previous.body.as_str(), body).iter_all_changes()
         {
             let value = change.value();
-            let len = u32::try_from(value.len()).map_err(|_| Failure::Invalid)?;
+            let len = u32::try_from(value.len()).map_err(|e| Failure::Invalid {
+                reason: format!("edit length {}: {e}", value.len()),
+            })?;
             match change.tag() {
                 similar::ChangeTag::Delete => text.remove_range(&mut txn, offset, len),
                 similar::ChangeTag::Insert => {
