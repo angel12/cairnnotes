@@ -1,0 +1,407 @@
+import SwiftUI
+
+#if os(macOS)
+  private typealias InkFont = NSFont
+#else
+  private typealias InkFont = UIFont
+#endif
+
+private func copyInkLink(_ text: String) {
+  #if os(macOS)
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(text, forType: .string)
+  #else
+    UIPasteboard.general.string = text
+  #endif
+}
+
+struct InkEditor: View {
+  @ObservedObject var session: InkSession
+  let finish: (String) -> Void
+  @Environment(\.scenePhase) private var scene
+  @State private var mode = InkMode.pen
+  @State private var finger = false
+  @State private var textBox: InkDocument.Box?
+  @State private var pin: InkDocument.Pin?
+  @State private var failedPin: InkDocument.Pin?
+  @State private var coordinate: String?
+  @State private var lookingUp = false
+  @State private var discard = false
+  @State private var penColor: InkColor = .black
+  @State private var markerColor: InkColor = .systemYellow
+  private var page: InkDocument.Page { session.current.page }
+
+  var body: some View {
+    NavigationStack {
+      VStack(spacing: 0) {
+        tools
+        Divider()
+        InkCanvas(
+          session: session, mode: mode, color: mode == .marker ? markerColor : penColor,
+          finger: finger, revision: session.canvasRevision, tap: editText, pin: choosePin
+        )
+        .padding(8).background(Color.secondary.opacity(0.1))
+        Divider()
+        HStack {
+          Text(session.status).font(.caption).foregroundStyle(.secondary)
+          Spacer()
+          Button("Undo", systemImage: "arrow.uturn.backward") { session.undo() }
+            .disabled(!session.canUndo).keyboardShortcut("z", modifiers: .command)
+          Button("Redo", systemImage: "arrow.uturn.forward") { session.redo() }
+            .disabled(!session.canRedo).keyboardShortcut("z", modifiers: [.shift, .command])
+          Menu {
+            ForEach(session.current.document.pages.indices, id: \.self) { i in
+              Button("Page \(i+1)") { session.select(i) }
+            }
+            Divider()
+            Button("Extend paper", systemImage: "arrow.down.to.line") {
+              session.edit(resetCanvas: true) { $0.page.height = min(16384, $0.page.height + 1024) }
+            }.disabled(page.height >= 16384)
+            Button("Move page earlier") { session.movePage(-1) }.disabled(
+              session.current.index == 0)
+            Button("Move page later") { session.movePage(1) }
+              .disabled(session.current.index + 1 == session.current.document.pages.count)
+            Button("Add page", systemImage: "plus") {
+              session.edit(resetCanvas: true) {
+                $0.document.pages.append(.blank())
+                $0.index = $0.document.pages.count - 1
+              }
+            }.disabled(session.current.document.pages.count >= 256)
+          } label: {
+            Text("\(session.current.index+1) / \(session.current.document.pages.count)")
+              .monospacedDigit()
+          }
+          .accessibilityLabel("Pages")
+        }.labelStyle(.iconOnly).padding(12)
+      }
+      .navigationTitle(
+        ((session.path as NSString).lastPathComponent as NSString).deletingPathExtension
+      )
+
+      #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+      #endif
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button(session.dirty ? (session.recovered ? "Close" : "Discard") : "Done") {
+            if session.dirty { discard = true } else { finish(session.path) }
+          }
+        }
+        ToolbarItem(placement: .confirmationAction) {
+          Button("Save") { save() }.disabled(!session.dirty).keyboardShortcut("s")
+        }
+      }
+      .confirmationDialog(
+        session.recovered ? "Close recovered drawing?" : "Discard unsaved edits?",
+        isPresented: $discard, titleVisibility: .visible
+      ) {
+        if session.recovered {
+          Button("Keep draft and close") {
+            do {
+              try session.flush()
+              finish(session.path)
+            } catch { session.issue = error.localizedDescription }
+          }
+        }
+        Button(session.recovered ? "Delete recovered draft" : "Discard", role: .destructive) {
+          do {
+            try session.discard()
+            finish(session.path)
+          } catch { session.issue = error.localizedDescription }
+        }
+      }
+      .confirmationDialog(
+        "Link to this location",
+        isPresented: Binding(get: { pin != nil }, set: { if !$0 { pin = nil } }),
+        titleVisibility: .visible, presenting: pin
+      ) { item in
+        Button("Save and copy link to here") {
+          if !page.pins.contains(where: { $0.id == item.id }) {
+            guard session.edit({ $0.page.pins.append(item) }) else { return }
+          }
+          save(pin: item)
+        }
+        Button("Copy fixed coordinates") { copyCoordinate(item) }.disabled(coordinate == nil)
+      } message: { _ in
+        Text(
+          coordinate == nil
+            ? "Save the page first to link to this location."
+            : "A pin can be moved later. A coordinate link always opens the same spot.")
+      }
+      .alert(
+        "Pin was not saved",
+        isPresented: Binding(get: { failedPin != nil }, set: { if !$0 { failedPin = nil } }),
+        presenting: failedPin
+      ) { item in
+        Button("Retry save") {
+          session.issue = nil
+          save(pin: item)
+        }
+        if coordinate != nil {
+          Button("Copy fixed coordinates") {
+            session.issue = nil
+            copyCoordinate(item)
+          }
+        }
+        Button("Cancel", role: .cancel) { session.issue = nil }
+      } message: { _ in
+        Text(session.issue ?? "Try saving again.")
+      }
+      .sheet(item: $textBox) { box in
+        InkTextEditor(session: session, box: box).presentationDetents([.medium, .large])
+      }
+      .alert(
+        "Drawing",
+        isPresented: Binding(
+          get: { session.issue != nil && textBox == nil && failedPin == nil },
+          set: { if !$0 { session.issue = nil } })
+      ) {
+        Button("OK") {}
+      } message: {
+        Text(session.issue ?? "")
+      }
+    }
+    .interactiveDismissDisabled()
+    .disabled(session.saving || lookingUp)
+    .overlay {
+      if session.saving || lookingUp {
+        ProgressView(lookingUp ? "Checking location…" : "Saving…").padding().background(
+          .regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+      }
+    }
+    .onChange(of: scene) { previous, phase in
+      if previous == .active && phase != .active {
+        #if os(iOS)
+          let lease = DraftBackgroundTime()
+          Task {
+            await session.flushOnInactive()
+            lease.end()
+          }
+        #else
+          Task { await session.flushOnInactive() }
+        #endif
+      }
+    }
+    .onDisappear { flush() }
+  }
+
+  private var tools: some View {
+    ScrollView(.horizontal, showsIndicators: false) {
+      HStack(spacing: 4) {
+        ForEach(InkMode.allCases, id: \.self) { tool in
+          Button {
+            mode = tool
+          } label: {
+            VStack(spacing: 3) {
+              Image(systemName: tool.symbol).font(.title3)
+              Text(tool.rawValue).font(.caption)
+            }.frame(minWidth: 48, minHeight: 46)
+              .background(
+                mode == tool ? Color.teal.opacity(0.18) : .clear,
+                in: RoundedRectangle(cornerRadius: 9))
+          }.accessibilityAddTraits(mode == tool ? .isSelected : [])
+        }
+        Divider()
+        if mode == .pen || mode == .marker {
+          Menu {
+            ForEach(["Black", "Blue", "Red", "Green", "Yellow", "Purple"], id: \.self) { name in
+              Button(name) {
+                let choice: InkColor =
+                  [
+                    "Black": .black, "Blue": .systemBlue, "Red": .systemRed,
+                    "Green": .systemGreen, "Yellow": .systemYellow, "Purple": .systemPurple,
+                  ][name] ?? .black
+                if mode == .pen { penColor = choice } else { markerColor = choice }
+              }
+            }
+          } label: {
+            Circle().fill(Color(mode == .pen ? penColor : markerColor))
+              .overlay(Circle().stroke(.gray)).frame(width: 24, height: 24).padding(9)
+          }.accessibilityLabel("Ink color")
+        }
+        #if os(iOS)
+          Toggle(isOn: $finger) { Label("Finger drawing", systemImage: "hand.draw") }
+            .labelStyle(.iconOnly).toggleStyle(.button).help("Draw with a finger")
+        #endif
+      }.padding(.horizontal, 8).padding(.vertical, 4)
+    }.fixedSize(horizontal: false, vertical: true)
+  }
+
+  private func editText(_ p: CGPoint, _ id: String?) {
+    if let id {
+      textBox = page.boxes.first { $0.id == id }
+      return
+    }
+    let width = min(260, page.width)
+    let height = min(120, page.height)
+    let box = InkDocument.Box(
+      id: UUID().uuidString, text: "", x: min(page.width - width, max(0, p.x)),
+      y: min(page.height - height, max(0, p.y)), width: width, height: height, fontSize: 20)
+    textBox = box
+  }
+  private func choosePin(_ p: CGPoint, _ id: String?) {
+    let item =
+      page.pins.first(where: { $0.id == id })
+      ?? .init(
+        id: UUID().uuidString, x: min(page.width, max(0, p.x)), y: min(page.height, max(0, p.y)))
+    Task {
+      await checkCoordinate(item)
+      pin = item
+    }
+  }
+
+  private func checkCoordinate(_ item: InkDocument.Pin) async {
+    lookingUp = true
+    defer { lookingUp = false }
+    coordinate = await Task.detached(priority: .userInitiated) {
+      [disk = session.disk, path = session.path, id = page.id] in
+      try? disk.fixedLink(path: path, pageID: id, pin: item)
+    }.value
+  }
+
+  private func copyCoordinate(_ item: InkDocument.Pin) {
+    Task {
+      await checkCoordinate(item)
+      guard let coordinate else {
+        session.issue = "This location is no longer on the saved page."
+        return
+      }
+      copyInkLink(coordinate)
+      session.status = "Coordinate link copied"
+    }
+  }
+  private func flush() {
+    do { try session.flush() } catch { session.issue = error.localizedDescription }
+  }
+  private func save(pin: InkDocument.Pin? = nil) {
+    Task {
+      do {
+        let target = try await session.save()
+        if let pin { copyInkLink(InkLink.wiki(target, fragment: "^" + pin.id)) }
+        finish(target)
+      } catch {
+        if let pin {
+          await checkCoordinate(pin)
+          failedPin = pin
+        }
+        session.issue = error.localizedDescription
+      }
+    }
+  }
+}
+
+extension InkDocument.Box: Identifiable {}
+
+private struct InkTextEditor: View {
+  @ObservedObject var session: InkSession
+  @State var box: InkDocument.Box
+  @Environment(\.dismiss) private var dismiss
+  @FocusState private var focus: Bool
+  @State private var editing = false
+  @State private var removed = false
+  @State private var isNew: Bool
+  @State private var previouslyDirty: Bool
+
+  init(session: InkSession, box: InkDocument.Box) {
+    self.session = session
+    _box = State(initialValue: box)
+    _isNew = State(initialValue: !session.current.page.boxes.contains { $0.id == box.id })
+    _previouslyDirty = State(initialValue: session.dirty)
+  }
+
+  // Empty taps are ephemeral. Once inserted, a box may only be updated by
+  // its ID, so a late text event cannot recreate a deleted box.
+  private func apply(_ next: InkDocument.Box) {
+    guard !removed else { return }
+    if isNew && !editing {
+      if next.text.isEmpty {
+        box = next
+        return
+      }
+      guard session.edit({ $0.page.boxes.append(next) }) else { return }
+    } else {
+      guard session.updateBox(box.id, coalesce: editing, { $0 = next }) else { return }
+    }
+    editing = true
+    box = next
+  }
+
+  var body: some View {
+    NavigationStack {
+      VStack {
+        Toggle(
+          "Markdown",
+          isOn: Binding(
+            get: { box.markdown == true },
+            set: {
+              var next = box
+              next.markdown = $0
+              apply(next)
+            })
+        ).padding(.horizontal)
+        TextEditor(
+          text: Binding(
+            get: { box.text },
+            set: { text in
+              guard text.utf8.count <= 65536 else {
+                session.issue = "Each text box can hold up to 65,536 UTF-8 bytes."
+                return
+              }
+              var next = box
+              next.text = text
+              let height = session.current.page.height
+              let size = (text as NSString).boundingRect(
+                with: CGSize(width: box.width, height: height),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: [.font: InkFont.systemFont(ofSize: box.fontSize)], context: nil)
+              next.height = min(height, max(box.fontSize * 1.5, ceil(size.height) + 4))
+              next.y = min(box.y, height - next.height)
+              apply(next)
+            })
+        ).focused($focus).padding().frame(minWidth: 240, minHeight: 120)
+        Button("Delete text box", role: .destructive) {
+          removed = true
+          session.removeBox(box.id)
+          dismiss()
+        }.padding()
+      }.navigationTitle("Text box")
+        #if os(iOS)
+          .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .toolbar { Button("Done") { dismiss() } }
+        .onAppear { focus = true }
+        .onDisappear {
+          removed = true
+          if isNew && editing && box.text.isEmpty {
+            session.abandonEmptyBox(box.id, previouslyDirty: previouslyDirty)
+          }
+        }
+        .alert(
+          "Text box",
+          isPresented: Binding(
+            get: { session.issue != nil }, set: { if !$0 { session.issue = nil } })
+        ) {
+          Button("OK") {}
+        } message: {
+          Text(session.issue ?? "")
+        }
+    }
+  }
+}
+
+#if os(iOS)
+  @MainActor private final class DraftBackgroundTime {
+    private var identifier: UIBackgroundTaskIdentifier = .invalid
+    init() {
+      identifier = UIApplication.shared.beginBackgroundTask(withName: "Save drawing draft") {
+        [weak self] in
+        self?.end()
+      }
+    }
+    func end() {
+      guard identifier != .invalid else { return }
+      UIApplication.shared.endBackgroundTask(identifier)
+      identifier = .invalid
+    }
+  }
+#endif

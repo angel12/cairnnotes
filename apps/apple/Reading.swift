@@ -73,7 +73,9 @@ enum ReadingBlock: Equatable {
       } else if trimmed.hasPrefix("!"), let link = noteLinks(source: trimmed).first,
         link.embed, link.start == 0, link.length == trimmed.utf16.count
       {
-        if let destination = index.target(link, from: path), index.text[destination] != nil {
+        if let destination = index.target(link, from: path), VaultIndex.isInk(destination) {
+          blocks.append(.prose(line))
+        } else if let destination = index.target(link, from: path), index.text[destination] != nil {
           let anchor = link.target.split(
             separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
           blocks.append(.embed(destination, anchor.count == 2 ? String(anchor[1]) : nil))
@@ -211,8 +213,12 @@ struct ReadingView: View {
   var body: some View {
     NavigationStack {
       ScrollView {
-        ReadingContent(index: library.index, path: path, anchor: nil, parents: [], draft: library.draftText)
-          .padding(22).frame(maxWidth: 720, alignment: .leading)
+        ReadingContent(index: library.index, path: path, anchor: nil, parents: [], draft: library.draftText) {
+          target, fragment in
+          library.action = nil
+          library.navigate(target, fragment: fragment)
+        }
+        .padding(22).frame(maxWidth: 720, alignment: .leading)
       }.navigationTitle(path)
         .toolbar { Button("Done") { library.action = nil } }
     }.frame(minWidth: 310, idealWidth: 720, minHeight: 410, idealHeight: 650)
@@ -235,6 +241,7 @@ private struct ReadingContent: View {
   let anchor: String?
   let parents: [ReadingTarget]
   var draft: String? = nil
+  let openDrawing: (String, String?) -> Void
   @State private var blocks = [ReadingBlock]()
   @State private var folded = Set<Int>()
   @State private var toggled = Set<Int>()
@@ -253,13 +260,15 @@ private struct ReadingContent: View {
       }.value
     }
   }
-  private func prose(_ value: String) -> Text {
-    if value.contains("`") { return Text(verbatim: value) }
-    let translated = ReadingMath.inline(value)
-    if translated != value || value.contains("$") { return Text(verbatim: translated) }
-    let parsed = try? AttributedString(
-      markdown: value, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
-    return Text(parsed ?? AttributedString(value))
+  private func prose(_ value: String) -> some View {
+    let line = ReadingLine(value, index: index, path: path)
+    return Text(line.text).environment(
+      \.openURL,
+      OpenURLAction { url in
+        guard let destination = line.drawings[url] else { return .discarded }
+        openDrawing(destination.path, destination.fragment)
+        return .handled
+      })
   }
   @ViewBuilder private func blockView(_ i: Int) -> some View {
     switch blocks[i] {
@@ -317,9 +326,56 @@ private struct ReadingContent: View {
       } else {
         DisclosureGroup(target) {
           AnyView(
-            ReadingContent(index: index, path: target, anchor: fragment, parents: trail))
+            ReadingContent(
+              index: index, path: target, anchor: fragment, parents: trail, openDrawing: openDrawing
+            ))
         }.padding().background(.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
       }
     }
+  }
+}
+
+// Only links resolved inside this vault can leave the reading sheet.
+struct ReadingLine {
+  var text = AttributedString()
+  var drawings: [URL: (path: String, fragment: String?)] = [:]
+
+  init(_ value: String, index: VaultIndex, path: String, includeNotes: Bool = false) {
+    func inline(_ source: String) -> AttributedString {
+      if source.contains("`") { return AttributedString(source) }
+      if source.contains("$") { return AttributedString(ReadingMath.inline(source)) }
+      return
+        (try? AttributedString(
+          markdown: source, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
+        ?? AttributedString(source)
+    }
+    let raw = value as NSString
+    var cursor = 0
+    if includeNotes || value.lowercased().contains(".cairnink") {
+      for link in noteLinks(source: value) {
+        guard let target = index.target(link, from: path),
+          VaultIndex.isInk(target) || (includeNotes && !link.embed && index.text[target] != nil),
+          let url = URL(string: "cairn-reading://drawing/\(link.start)")
+        else { continue }
+        let range = NSRange(location: Int(link.start), length: Int(link.length))
+        guard range.location >= cursor, NSMaxRange(range) <= raw.length else { continue }
+        text += inline(
+          raw.substring(with: NSRange(location: cursor, length: range.location - cursor)))
+        let markup = String(raw.substring(with: range).dropFirst(link.embed ? 1 : 0))
+        let label: String
+        if link.wiki {
+          label = String(
+            markup.dropFirst(2).dropLast(2).split(separator: "|", maxSplits: 1).last ?? "")
+        } else {
+          label = String(markup.dropFirst().components(separatedBy: "](").first ?? "")
+        }
+        var title = AttributedString(label.isEmpty ? target : label)
+        title.link = url
+        text += title
+        drawings[url] = (target, link.fragment)
+        cursor = NSMaxRange(range)
+      }
+    }
+    text += inline(raw.substring(from: cursor))
   }
 }

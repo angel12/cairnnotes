@@ -43,6 +43,7 @@ struct NoteTabs: View {
               Button {
                 library.navigate(path)
               } label: {
+                if VaultIndex.isInk(path) { Image(systemName: VaultIndex.icon(path)) }
                 Text(title).lineLimit(1).truncationMode(.middle).frame(maxWidth: 210)
               }.help(path)
               Button {
@@ -110,7 +111,10 @@ struct ReferencePane: View {
         }
       }.labelStyle(.iconOnly).font(.callout).buttonStyle(.borderless).padding(12)
       Divider()
-      if let text = library.index.text[path] {
+      if VaultIndex.isInk(path), let root = library.root {
+        InkReader(library: library, root: root, path: path, reference: true)
+          .id(library.revision.uuidString + path)
+      } else if let text = library.index.text[path] {
         ReferenceText(text: text).equatable()
       } else {
         ContentUnavailableView("Note unavailable", systemImage: "doc.badge.ellipsis")
@@ -136,11 +140,17 @@ struct NotePanes: View {
           sideBySide
           ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
         layout {
-          NoteView(
-            root: root, url: root.appending(path: path), path: path, library: library,
-            sample: root == library.demo && path == "Welcome.md", dirty: $library.dirty,
-            atWindowBottom: sideBySide || library.reference == nil
-          )
+          Group {
+            if VaultIndex.isInk(path) {
+              InkReader(library: library, root: root, path: path, reference: false)
+            } else {
+              NoteView(
+                root: root, url: root.appending(path: path), path: path, library: library,
+                sample: root == library.demo && path == "Welcome.md", dirty: $library.dirty,
+                atWindowBottom: sideBySide || library.reference == nil
+              )
+            }
+          }
           .id(library.editorRevision.uuidString + path)
           .frame(maxWidth: .infinity, maxHeight: .infinity)
           if let reference = library.reference {

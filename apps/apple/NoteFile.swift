@@ -1,13 +1,14 @@
 import Foundation
 
 enum NoteError: LocalizedError {
-  case unavailable, changed, unsafePath, invalidText
+  case unavailable, changed, unsafePath, invalidText, tooLarge
 
   var errorDescription: String? {
     switch self {
     case .unavailable: "Download this note or restore folder access, then reopen it."
     case .changed: "The file changed on disk. Copy your edits before reloading."
     case .unsafePath: "This note is no longer a regular file inside the vault."
+    case .tooLarge: "The drawing exceeds the 16 MiB reading limit."
     case .invalidText: "This file is not UTF-8 Markdown."
     }
   }
@@ -41,13 +42,20 @@ struct NoteFile {
       readable: info.isReadable == true, download: info.ubiquitousItemDownloadingStatus)
   }
 
-  func read() throws -> Data {
+  func read(limit: Int? = nil) throws -> Data {
     try validate(url)
     var error: NSError?
     var result: Result<Data, Error>?
     NSFileCoordinator().coordinate(readingItemAt: url, error: &error) { file in
       result = Result {
         try validate(file)
+        if let limit {
+          let handle = try FileHandle(forReadingFrom: file)
+          defer { try? handle.close() }
+          let bytes = try handle.read(upToCount: limit + 1) ?? Data()
+          guard bytes.count <= limit else { throw NoteError.tooLarge }
+          return bytes
+        }
         return try Data(contentsOf: file)
       }
     }

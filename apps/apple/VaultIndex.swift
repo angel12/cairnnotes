@@ -1,5 +1,12 @@
 import Foundation
 
+extension NoteLink {
+  var fragment: String? {
+    target.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
+      .dropFirst().first.map(String.init)
+  }
+}
+
 struct VaultNode: Identifiable {
   let id: String
   var children: [VaultNode]?
@@ -10,7 +17,26 @@ struct VaultNode: Identifiable {
 }
 
 struct VaultIndex {
+  // Keep Markdown-only operations (templates and prose editing) on paths.
   var paths: [String] = []
+  private(set) var drawings: [String] = []
+  private(set) var outdatedRecognition = Set<String>()
+  private var markdownLabels: [String: [InkDocument.Box]] = [:]
+  private var drawingDigests: [String: String] = [:]
+  private var drawingDisk: VaultDisk?
+  private var drawingText: [String: String] = [:]
+  var documents: [String] { paths + drawings }
+  static func isInk(_ path: String) -> Bool { path.lowercased().hasSuffix(".cairnink") }
+  static func icon(_ path: String) -> String { isInk(path) ? "pencil.and.scribble" : "doc.text" }
+
+  static func readDrawing(_ file: NoteFile) throws -> (data: Data, text: String) {
+    let data = try file.read(limit: 16 * 1024 * 1024)
+    do {
+      return (data, try inspectInk(data: data))
+    } catch Failure.Invalid(let reason) {
+      throw VaultIssue(reason)
+    }
+  }
   private var byName: [String: [String]] = [:]
   private var assetNames: [String: [String]] = [:]
   private var tags: [String: Set<String>] = [:]
@@ -26,19 +52,30 @@ struct VaultIndex {
   var warnings: [String] = []
   var trash: [TrashEntry] = []
   var drafts: [Draft] = []
+  var incompatibleDrawings: [String: String] = [:]
   var tree: [VaultNode] = []
 
   init() {}
   init(_ disk: VaultDisk) throws {
+    drawingDisk = disk
     disk.finishMove(warnings: &warnings)
-    for draft in disk.drafts(warnings: &warnings) {
+    var unreadable = Set<String>()
+    for draft in disk.drafts(warnings: &warnings, unreadable: { unreadable.insert($0) }) {
       do {
         let path = try disk.recover(draft)
         restored.append(path)
-        if path == draft.path && (try? disk.file(path).read()) != Data(draft.body.utf8) {
-          drafts.append(draft)
+        if path == draft.path {
+          let current = try? disk.file(path).read(limit: Self.isInk(path) ? 16 * 1024 * 1024 : nil)
+          if current != Data(draft.body.utf8) {
+            drafts.append(draft)
+          } else if Self.isInk(path) {
+            try disk.clear(path)
+          }
         }
       } catch {
+        if Self.isInk(draft.path) {
+          incompatibleDrawings[draft.path] = try? disk.draftDigest(draft.path)
+        }
         warnings.append("Draft retained for " + draft.path + " · " + error.localizedDescription)
       }
     }
@@ -69,6 +106,15 @@ struct VaultIndex {
         }
       }
     }
+    let pending = drafts.map(\.path).filter(Self.isInk)
+    if !unreadable.isEmpty {
+      for asset in assets
+      where Self.isInk(asset) && unreadable.contains(VaultDisk.digest(Data(asset.utf8))) {
+        incompatibleDrawings[asset] = try? disk.draftDigest(asset)
+      }
+    }
+    drawings = Set(assets.filter(Self.isInk)).union(pending).union(incompatibleDrawings.keys)
+      .sorted()
     rebuildTree()
     assetNames = Dictionary(grouping: assets, by: Self.nameKey)
     for path in paths {
@@ -80,7 +126,30 @@ struct VaultIndex {
       saved(path: path, body: body)
     }
     for asset in assets where !Self.isImage(asset) {
-      if asset.lowercased().hasSuffix(".canvas") {
+      if Self.isInk(asset) {
+        do {
+          let input = try Self.readDrawing(disk.file(asset))
+          drawingText[asset] = input.text
+          let boxes = InkDocument.markdownBoxes(input.data)
+          if !boxes.isEmpty {
+            markdownLabels[asset] = boxes
+            let metadata = boxes.map { indexNote(source: $0.text) }
+            tags[asset] = Set(metadata.flatMap(\.inlineTags).map { $0.lowercased() })
+            recordLinks(metadata.flatMap(\.links), path: asset)
+          }
+          let digest = VaultDisk.digest(input.data)
+          drawingDigests[asset] = digest
+          if let recognized = try? String(contentsOf: disk.recognitionURL(digest), encoding: .utf8)
+          {
+            drawingText[asset, default: ""] += "\n" + recognized
+            try? disk.trackRecognition(path: asset, digest: digest)
+          } else if disk.hasOlderRecognition(path: asset, digest: digest) {
+            outdatedRecognition.insert(asset)
+          }
+        } catch {
+          warnings.append("Drawing unavailable · " + asset + " · " + error.localizedDescription)
+        }
+      } else if asset.lowercased().hasSuffix(".canvas") {
         warnings.append("Canvas · Review unsupported features before saving · " + asset)
       } else {
         warnings.append("Preserved without editing · " + asset)
@@ -117,11 +186,11 @@ struct VaultIndex {
         return (excluded, "", token)
       }
     }
-    guard !groups.isEmpty else { return tokens.isEmpty ? paths : [] }
-    return paths.filter { path in
+    guard !groups.isEmpty else { return tokens.isEmpty ? documents : [] }
+    return documents.filter { path in
       groups.contains { terms in
         terms.allSatisfy { excluded, key, value in
-          let body = text[path] ?? ""
+          let body = text[path] ?? drawingText[path] ?? ""
           let found: Bool
           switch key {
           case "links":
@@ -196,7 +265,7 @@ struct VaultIndex {
   }
 
   private mutating func rebuildTree() {
-    let grouped = Dictionary(grouping: folders + paths) {
+    let grouped = Dictionary(grouping: folders + documents) {
       ($0 as NSString).deletingLastPathComponent
     }
     let dirs = Set(folders)
@@ -232,6 +301,8 @@ struct VaultIndex {
     {
       return asset
     }
+    // A missing or ambiguous drawing must never fall through to Name.cairnink.md.
+    if Self.isInk(name) { return nil }
     if !name.hasSuffix(".md") { name += ".md" }
     guard let candidates = byName[name] else { return nil }
     return resolve(notes: candidates, source: path, link: link.target)
@@ -247,6 +318,10 @@ struct VaultIndex {
     tags[path] = names.isEmpty ? nil : names
     tasks[path] = states.isEmpty ? nil : states
     text[path] = body
+    recordLinks(parsed, path: path)
+  }
+
+  private mutating func recordLinks(_ parsed: [NoteLink], path: String) {
     links[path] = parsed
     let targets = Set(parsed.compactMap { target($0, from: path) }).subtracting([path])
     let old = outgoing[path] ?? []
@@ -289,22 +364,31 @@ struct VaultIndex {
   }
 
   func plan(from: String, to: String) throws -> MovePlan {
-    guard paths.contains(from), text[from] != nil, !paths.contains(to), from != to else {
-      throw VaultIssue("Choose an unused destination for this note.")
-    }
+    let ink = Self.isInk(from)
+    let destinationKey = linkKey(path: to)
+    guard
+      ink
+        ? drawingDigests[from] != nil && Self.isInk(to)
+        : text[from] != nil && to.lowercased().hasSuffix(".md"),
+      !(paths + assets + folders).contains(where: { linkKey(path: $0) == destinationKey })
+    else { throw VaultIssue("Choose an unused destination with the same file type.") }
     var after = self
-    after.byName[Self.nameKey(from)]?.removeAll { $0 == from }
-    after.byName[Self.nameKey(to), default: []].append(to)
+    if ink {
+      after.assetNames[Self.nameKey(from)]?.removeAll { $0 == from }
+      after.assetNames[Self.nameKey(to), default: []].append(to)
+    } else {
+      after.byName[Self.nameKey(from)]?.removeAll { $0 == from }
+      after.byName[Self.nameKey(to), default: []].append(to)
+    }
     var changes: [MovePlan.Change] = []
-    for source in paths {
-      guard let original = text[source] else { continue }
+    func rewrite(_ original: String, source: String, parsed: [NoteLink]) throws -> String {
       let updated = NSMutableString(string: original)
-      for link in (links[source] ?? []).reversed() {
+      for link in parsed.reversed() {
         guard let resolved = target(link, from: source) else { continue }
         // Moving a namesake nearby can also redirect a previously unique wikilink.
         guard
           resolved == from || source == from
-            || (link.wiki && Self.nameKey(resolved) == Self.nameKey(to))
+            || Self.nameKey(resolved) == Self.nameKey(to)
         else { continue }
         let dest = resolved == from ? to : resolved
         let nextSource = source == from ? to : source
@@ -312,25 +396,73 @@ struct VaultIndex {
           separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
         guard let raw = pieces.first, !raw.isEmpty else { continue }
         let suffix = pieces.count > 1 ? "#" + pieces[1] : ""
-        var name = relative(dest, from: nextSource)
-        if link.wiki {
+        let isDrawing = Self.isInk(dest)
+        let touchesDrawing = isDrawing || Self.isInk(source)
+        let rooted = touchesDrawing && raw.hasPrefix("/")
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~/"))
+        var name = rooted ? "/" + dest : relative(dest, from: nextSource)
+        if link.wiki || (source != from && resolved != from) {
           if after.target(link, from: nextSource) == dest { continue }
+        }
+        if link.wiki && !rooted {
           name = after.shortest(
             dest, from: nextSource, includeExtension: raw.lowercased().hasSuffix(".md"))
+          if touchesDrawing {
+            // Escape wiki syntax and literal percent signs without changing spaces.
+            name =
+              name.addingPercentEncoding(withAllowedCharacters: allowed.union(.whitespaces)) ?? name
+          }
         } else {
-          name =
-            name.addingPercentEncoding(
-              withAllowedCharacters: CharacterSet.alphanumerics.union(
-                CharacterSet(charactersIn: "-._~/"))) ?? name
+          name = name.addingPercentEncoding(withAllowedCharacters: allowed) ?? name
+        }
+        if touchesDrawing {
+          var check = link
+          check.target = name + suffix
+          if after.target(check, from: nextSource) != dest {
+            // A same-folder candidate can shadow even a unique vault suffix.
+            name = "/" + (dest.addingPercentEncoding(withAllowedCharacters: allowed) ?? dest)
+            check.target = name + suffix
+            guard after.target(check, from: nextSource) == dest else {
+              throw VaultIssue("Cannot safely rewrite the drawing link in " + source)
+            }
+          }
         }
         updated.replaceCharacters(
           in: NSRange(location: Int(link.destination), length: Int(link.destinationLength)),
           with: name + suffix)
       }
-      let before = Data(original.utf8)
-      let after = Data((updated as String).utf8)
-      if before != after { changes.append(.init(path: source, before: before, after: after)) }
+      return updated as String
     }
-    return MovePlan(from: from, to: to, changes: changes)
+    for source in paths {
+      guard let original = text[source] else { continue }
+      let updated = try rewrite(original, source: source, parsed: links[source] ?? [])
+      if !original.utf8.elementsEqual(updated.utf8) {
+        changes.append(.init(path: source, before: Data(original.utf8), after: Data(updated.utf8)))
+      }
+    }
+    for source in drawings where links[source]?.isEmpty == false {
+      guard
+        source == from
+          || (outgoing[source] ?? []).contains(where: {
+            $0 == from || Self.nameKey($0) == Self.nameKey(to)
+          })
+      else { continue }
+      var replacements: [String: String] = [:]
+      for box in markdownLabels[source] ?? [] {
+        let new = try rewrite(box.text, source: source, parsed: noteLinks(source: box.text))
+        if !new.utf8.elementsEqual(box.text.utf8) { replacements[box.id] = new }
+      }
+      guard !replacements.isEmpty else { continue }
+      guard let drawingDisk else { throw NoteError.unavailable }
+      let before = try drawingDisk.file(source).read(limit: InkDocument.byteLimit)
+      guard VaultDisk.digest(before) == drawingDigests[source] else { throw NoteError.changed }
+      let updated = try rewriteInkLabels(data: before, replacements: replacements)
+      changes.append(.init(path: source, before: before, after: updated))
+    }
+    let affected = Set([from, to] + changes.map(\.path))
+    guard !drafts.contains(where: { affected.contains($0.path) }) else {
+      throw VaultIssue("Save or discard affected drafts before moving this note.")
+    }
+    return MovePlan(from: from, to: to, changes: changes, drawingDigest: drawingDigests[from])
   }
 }

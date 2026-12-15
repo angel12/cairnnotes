@@ -27,5 +27,5 @@ swiftc -D DEBUG -Xcc "-fmodule-map-file=$PWD/Generated/cairnFFI.modulemap" Gener
 python3 tests/reconnect.py
 (cd tests/fixtures/Vault && shasum -a 256 -c ../hashes.txt)
 mkdir -p build
-swiftc -Xcc "-fmodule-map-file=$PWD/Generated/cairnFFI.modulemap" Generated/cairn.swift apps/apple/{NoteFile,VaultDisk,VaultIndex}.swift tests/LocalVault.swift target/debug/libcairn.a -o target/local-probe
+swiftc -Xcc "-fmodule-map-file=$PWD/Generated/cairnFFI.modulemap" Generated/cairn.swift apps/apple/Ink/InkDocument.swift apps/apple/{NoteFile,VaultDisk,VaultIndex}.swift tests/LocalVault.swift target/debug/libcairn.a -o target/local-probe
 python3 tests/recovery.py

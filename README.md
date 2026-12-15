@@ -8,6 +8,8 @@ Cairn is a local-first Markdown editor for Mac, iPhone and iPad. It opens an exi
 
 **Phase 6 · Agent access preview.** [Connect Hermes or use the CLI](docs/phase-6.md) to search saved Markdown, read notes, find open tasks and follow links in one local folder. By default agents can only read. On Mac, open **Vault options → AI Agents** to grant folder access, review proposed creations and appends, revoke a connection or undo an approved change.
 
+**Handwritten notes preview.** [Create a drawing on Mac, iPad or iPhone](docs/handwritten-notes.md#create-a-handwritten-note), add searchable text and link to a specific spot from Markdown. On all three platforms you can [move, rename, trash and restore drawings](docs/handwritten-notes.md#manage-drawings). Use Markdown labels, explore drawing links in Graph, recognize handwriting locally and export a PDF.
+
 **Phase 5 · Broader compatibility.** Explore [graphs, Canvas, Bases tables, reading view and saved workspaces](docs/phase-5.md). The guide describes the supported subsets and file safety limits.
 
 **Phase 4 · Shared folders beta.** [Set up a shared folder](docs/shared-folders.md), invite viewers or editors from Cairn and enable live updates while the vault is open. Each folder has its own membership, revision history and keys.

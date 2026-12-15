@@ -140,6 +140,7 @@ struct NoteView: View {
     .onChange(of: library.anchor, initial: true) { _, fragment in
       if let fragment {
         DispatchQueue.main.async {
+          guard library.selection == path, library.anchor == fragment else { return }
           editor.reveal(fragment, in: bodyText)
           library.anchor = nil
         }
@@ -462,13 +463,11 @@ struct NoteView: View {
       previewImage = target
       return
     }
-    guard library.index.paths.contains(target) else {
+    guard library.index.documents.contains(target) else {
       status = "Attachment · " + target
       return
     }
-    let fragment = link.target.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
-      .dropFirst().first.map(String.init)
-    library.navigate(target, fragment: fragment)
+    library.navigate(target, fragment: link.fragment)
   }
 
   func paste(_ bytes: Data) {

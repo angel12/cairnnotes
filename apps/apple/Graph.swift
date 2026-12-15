@@ -2,6 +2,7 @@ import SwiftUI
 
 extension VaultIndex {
   func map(query: String, focus: String?, depth: Int, isolates: Bool) -> GraphMap {
+    let paths = documents
     let matches = Set(search(query))
     var ids: [String: UInt32] = [:]
     for (i, path) in paths.enumerated() { ids[path] = UInt32(i) }
@@ -112,7 +113,7 @@ struct GraphView: View {
             [index = library.index, query, focus, depth, isolates] in
             Snapshot(
               graph: index.map(query: query, focus: focus, depth: depth, isolates: isolates),
-              paths: index.paths)
+              paths: index.documents)
           }
           let next = await work.value
           if !Task.isCancelled { snapshot = next }
@@ -120,7 +121,7 @@ struct GraphView: View {
     }.frame(minWidth: 320, idealWidth: 780, minHeight: 420, idealHeight: 620)
   }
   private func open(_ path: String) {
-    guard library.index.paths.contains(path) else { return }
+    guard library.index.documents.contains(path) else { return }
     library.action = nil
     library.navigate(path)
   }
@@ -144,7 +145,7 @@ struct GraphView: View {
         let r = selected ? 10.0 : min(9, 4 + sqrt(Double(node.degree)))
         context.fill(
           Path(ellipseIn: CGRect(x: center.x - r, y: center.y - r, width: 2 * r, height: 2 * r)),
-          with: .color(selected ? .orange : .teal))
+          with: .color(selected ? .orange : (VaultIndex.isInk(name(node)) ? .indigo : .teal)))
         let title = ((name(node) as NSString).lastPathComponent as NSString).deletingPathExtension
         let rect = CGRect(
           x: min(max(0, center.x - 60), max(0, size.width - 120)), y: center.y + 11, width: 120,

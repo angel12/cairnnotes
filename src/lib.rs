@@ -5,6 +5,8 @@ mod canvas;
 pub use canvas::{CanvasCard, CanvasChange, CanvasScene, CanvasWire, edit_canvas, inspect_canvas};
 mod graph;
 pub use graph::{GraphEdge, GraphMap, GraphPoint, graph_map};
+mod ink;
+pub use ink::{inspect_ink, merge_ink, rewrite_ink_labels, write_ink};
 mod links;
 mod markdown;
 mod yaml;
@@ -50,6 +52,20 @@ pub fn scan(root: &str) -> Result<Vec<String>, Failure> {
 /// Returns the path and cause if the selected root is unavailable or unsafe.
 #[uniffi::export]
 pub fn scan_report(root: &str) -> Result<ScanReport, Failure> {
+    scan_documents(root, false)
+}
+
+/// List restorable documents under a Cairn Trash directory. The normal
+/// Markdown scan stays separate so it never feeds ink JSON to the editor.
+///
+/// # Errors
+/// Fails if the trash directory is unavailable or unsafe.
+#[uniffi::export]
+pub fn scan_trash(root: &str) -> Result<Vec<String>, Failure> {
+    Ok(scan_documents(root, true)?.paths)
+}
+
+fn scan_documents(root: &str, include_ink: bool) -> Result<ScanReport, Failure> {
     let base = Path::new(root);
     let inaccessible = |reason: String| Failure::Inaccessible {
         path: root.to_owned(),
@@ -78,10 +94,9 @@ pub fn scan_report(root: &str) -> Result<ScanReport, Failure> {
             }
         };
         if entry.file_type().is_file()
-            && entry
-                .path()
-                .extension()
-                .is_some_and(|s| s.eq_ignore_ascii_case("md"))
+            && entry.path().extension().is_some_and(|s| {
+                s.eq_ignore_ascii_case("md") || (include_ink && s.eq_ignore_ascii_case("cairnink"))
+            })
         {
             match entry.path().strip_prefix(base).ok().and_then(Path::to_str) {
                 Some(path) => report.paths.push(path.to_owned()),

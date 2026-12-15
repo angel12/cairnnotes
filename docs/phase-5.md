@@ -6,7 +6,7 @@ Open the note menu, Vault options or the command palette while editing. Reading 
 
 Open **Graph** (⌃⌘G). Choose All notes or Local, then set local depth from one to four links. Type a search such as `tag:trips -path:Archive`. The current note stays in a local graph even when it misses the filter. Use Options to hide isolated notes or select a list with full paths. Pinch or use the magnifiers to zoom, scroll to pan and tap a point to open its note.
 
-Cairn uses resolved Markdown links and embeds in either direction. Duplicate links collapse. Self-links, assets, unresolved destinations and ambiguous targets have no graph edge. At most 400 notes appear at once, prioritized by connection count globally or distance locally. The footer shows the match count. Link counts in the list include filtered neighbors outside the displayed slice. No tag vertices, custom color groups or time animation.
+Cairn uses resolved Markdown links and embeds in either direction, including links from Markdown boxes on handwritten notes. Drawings appear in indigo. Duplicate links collapse. Self-links, other attachments, unresolved destinations and ambiguous targets have no graph edge. At most 400 notes appear at once, prioritized by connection count globally or distance locally. The footer shows the match count. Link counts in the list include filtered neighbors outside the displayed slice. No tag vertices, custom color groups or time animation.
 
 ## Canvas and Bases
 
