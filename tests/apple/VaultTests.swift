@@ -540,6 +540,18 @@ final class VaultTests: XCTestCase {
     XCTAssertEqual(try disk.file("Welcome.md").read(), Data("replacement".utf8))
   }
 
+  func testSyncIndexOnlyListsDraftsWithOutstandingEdits() throws {
+    let disk = try fixture()
+    let file = try disk.file("Welcome.md")
+    let before = try file.read()
+    try disk.checkpoint("saved edit", path: "Welcome.md", original: before)
+    XCTAssertEqual(try VaultIndex(disk, recoverDrafts: false).drafts.map(\.path), ["Welcome.md"])
+    try file.replace(Data("saved edit".utf8), expecting: before)
+    XCTAssertTrue(try VaultIndex(disk, recoverDrafts: false).drafts.isEmpty)
+    var warnings: [String] = []
+    XCTAssertEqual(disk.drafts(warnings: &warnings).map(\.path), ["Welcome.md"])
+  }
+
   func testImageAndDraftConflict() throws {
     let disk = try fixture()
     let bytes = try disk.file("Flag.png").read()

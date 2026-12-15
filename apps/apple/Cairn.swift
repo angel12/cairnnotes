@@ -53,6 +53,7 @@ struct NoteView: View {
   @State private var loadRevision = 0
   @State private var liveStatus = ""
   @State private var showingSyncStatus = false
+  @State private var pendingIndexRevision: UUID?
   @State private var liveSessionID = UUID()
   @AppStorage("collaborationName") private var collaborationName = ""
   @State private var status = "Opening…"
@@ -146,8 +147,13 @@ struct NoteView: View {
       editor.view.pasteImage = paste
       editor.view.activate = activate
     }
-    .onChange(of: library.syncIndexRevision) {
-      guard library.selection == path, !dirty, let text = library.index.text[path],
+    .onChange(of: library.syncIndexRevision) { pendingIndexRevision = library.syncIndexRevision }
+    .task(id: pendingIndexRevision) {
+      guard pendingIndexRevision != nil else { return }
+      while editor.liveComposing {
+        do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+      }
+      guard !Task.isCancelled, library.selection == path, !dirty, let text = library.index.text[path],
         let original, original != Data(text.utf8),
         editor.applyLiveText(text)
       else { return }

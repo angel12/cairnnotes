@@ -62,7 +62,11 @@ struct VaultIndex {
     var unreadable = Set<String>()
     for draft in disk.drafts(warnings: &warnings, unreadable: { unreadable.insert($0) }) {
       if !recoverDrafts {
-        drafts.append(draft)
+        // A checkpoint can outlive the save it protected. Only outstanding
+        // bytes require review. Leave the recovery files to their owner.
+        if (try? disk.file(draft.path).read()) != Data(draft.body.utf8) {
+          drafts.append(draft)
+        }
         continue
       }
       do {
