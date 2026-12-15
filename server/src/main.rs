@@ -341,16 +341,17 @@ async fn no_store(mut response: Response) -> Response {
 /// Liveness and readiness: the grants file parses and the database answers.
 async fn health(State(server): State<Arc<Server>>) -> Response {
     tokio::task::spawn_blocking(move || {
-        let ready = server.grants().is_ok()
-            && server.db.lock().is_ok_and(|db| {
-                // Touch the application tables, not just the SQL engine.
-                db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM ops), EXISTS(SELECT 1 FROM members_v1)",
-                    [],
-                    |_| Ok(()),
-                )
-                .is_ok()
-            });
+        // `lock` rather than `grants`: a probe that is first to see a removed
+        // grant must also delete its pairings, or a later restore revives them.
+        let ready = server.lock().is_ok_and(|(db, _)| {
+            // Touch the application tables, not just the SQL engine.
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM ops), EXISTS(SELECT 1 FROM members_v1)",
+                [],
+                |_| Ok(()),
+            )
+            .is_ok()
+        });
         if ready {
             Status::OK
         } else {
