@@ -1,6 +1,6 @@
 # Phase 2 · Private sync alpha
 
-Cairn syncs a whole vault or one folder between separate local copies. Local editing works offline. Apple sync is manual. A [headless viewer](headless.md) can poll for published snapshots. Start with disposable copies and independent backups. The protocol has not had an independent security review.
+Cairn syncs a whole vault or one folder between separate local copies. Local editing works offline. The first sync is manual. [Automatic sync](phase-7.md) is optional. A [headless viewer](headless.md) can poll for published snapshots. Start with disposable copies and independent backups. The protocol has not had an independent security review.
 
 For other people, create a [dedicated shared folder](shared-folders.md) with separate credentials and history.
 
@@ -10,7 +10,7 @@ For other people, create a [dedicated shared folder](shared-folders.md) with sep
 2. Open a local vault. Save or discard edits and recovered drafts. Choose **Private sync** in Vault options or the note’s ☰ menu. Paste the code, verify the displayed server and share, then choose **Entire vault** or one folder. A folder becomes the root of the share. Avoid placing two sync services on the same files.
 3. Select **Pair and preview**. Review the upload, local write, Trash and conflict lists. A preview reads encrypted history and saves credentials in Keychain. Only **Apply reviewed changes** followed by confirmation changes the vault or publishes a snapshot.
 4. On the second device open an empty folder, use its own code, preview and apply. An already populated folder can produce recovered copies. Confirm the scope carefully. Matching names with different contents on first connection keep both versions.
-5. After editing, save, open **Private sync**, preview and apply on the writer, then preview and apply on other devices. Recheck after another writer publishes. There is no continuous background sync.
+5. After editing, save, open **Private sync**, preview and apply on the writer, then preview and apply on other devices. Recheck after another writer publishes. For subsequent changes, enable **Automatic sync** and choose a schedule.
 
 The app uses the volume identifier, file number and creation time to recognize a vault renamed on the same filesystem. Providers lacking these identifiers use a container-relative or provider path. Moving across volumes, reinstalling or restoring onto a new device can require pairing again. Open the moved vault’s sync settings to refresh its registered scope before connecting another vault.
 
@@ -88,7 +88,7 @@ The versioned endpoints require a share-specific bearer token. The server enforc
 - One SQLite connection behind a process-wide lock serializes every request. This keeps sequence allocation and membership changes simple and safe, and it is the throughput ceiling: expect one request at a time per server. That suits a handful of devices; larger groups need a connection pool or a read/write split first.
 - `GET /v1/shares/{share}/next/{cursor}` returns the next envelope with `X-Cairn-Id` and `X-Cairn-Sequence`, or 204 at the end. The initial cursor is `start`. Subsequent cursors identify the last authenticated envelope captured on disk. Captured and installed revisions have separate checkpoints.
 - Each envelope authenticates `cairn/v1/{share}/{id}`. A snapshot references an ordered, hash-verified manifest containing stable UUIDs, paths and file chunk hashes. Clients split files and manifests into 384 KiB parts. Only a committed snapshot makes parts visible. Removal from a successor manifest represents deletion. Readers verify the parent chain and hashes before installation.
-- The client scans in memory, keeps local encrypted history and rebuilds its chunk index on connection. Use small vaults for this alpha. Large histories require more memory, storage and round trips. The log has no quota or compaction. The protocol detects missing anchors and some restores but cannot establish completeness against a malicious server. Key rotation, continuous foreground updates, presence, automatic background scheduling and retention policies remain future work.
+- The client scans in memory, keeps local encrypted history and rebuilds its chunk index on connection. Use small vaults for this alpha. Large histories require more memory, storage and round trips. For storage management see [checkpoint retention](snapshot-retention.md). The protocol detects missing anchors and some restores but cannot establish completeness against a malicious server. Managed shared folders additionally support key rotation, coediting and presence.
 
 ## Verification
 

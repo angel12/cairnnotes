@@ -6,6 +6,8 @@ struct SyncVersion: Identifiable, Codable, Sendable {
   let date: Date
   let parent: UUID?
   let manifest: [Data]
+  struct Checkpoint: Codable, Sendable { let base: String }
+  var checkpoint: Checkpoint? = nil
 }
 
 /// Only a committed manifest can expose a file. Parts from interrupted uploads
@@ -15,28 +17,47 @@ struct SyncArchive: Sendable {
     let id: UUID
     let path: String
     let parts: [Data]
+    var lineage: UUID?
+    var replica: [Data]?
   }
 
   let transport: PrivateSync
   private var parts: [Data: Int] = [:]
   private(set) var history: [SyncVersion] = []
+  private(set) var snapshotOperations: [UUID: String] = [:]
   private var indexed = 0
+  private var reuseFrom = 1
+  private var operationNumbers: [String: Int] = [:]
 
   init(_ transport: PrivateSync) { self.transport = transport }
 
   mutating func refresh() async throws {
     while try await transport.pullOne() != nil { try Task.checkCancellation() }
     let end = await transport.received
+    let first = await transport.firstSequence
+    if indexed == 0 { indexed = first - 1 }
     while indexed < end {
-      let item = try await transport.revision(at: indexed + 1)
+      try Task.checkCancellation()
+      let (operation, item) = try await transport.record(at: indexed + 1)
+      operationNumbers[operation] = indexed + 1
       switch item.path {
       case ":part":
         parts[Data(SHA256.hash(data: item.bytes))] = indexed + 1
       case ":snapshot":
         let version = try JSONDecoder().decode(SyncVersion.self, from: item.bytes)
-        guard version.id == item.fileID, version.parent == history.last?.id,
-          !history.contains(where: { $0.id == version.id })
+        let pruned = history.isEmpty && first > 1
+        if let checkpoint = version.checkpoint {
+          guard let base = operationNumbers[checkpoint.base], base < indexed + 1,
+            !pruned || base == first
+          else { throw SyncFault.historyChanged }
+          reuseFrom = base
+        } else if pruned {
+          throw SyncFault.historyChanged
+        }
+        guard version.id == item.fileID, pruned || version.parent == history.last?.id,
+          snapshotOperations[version.id] == nil
         else { throw SyncFault.historyChanged }
+        snapshotOperations[version.id] = operation
         history.append(version)
       default: throw SyncFault.invalidResponse
       }
@@ -66,10 +87,14 @@ struct SyncArchive: Sendable {
     var ids = Set<UUID>()
     var names = Set<String>()
     for entry in entries {
+      try Task.checkCancellation()
       guard ids.insert(entry.id).inserted, names.insert(linkKey(path: entry.path)).inserted
       else { throw SyncFault.invalidResponse }
-      result.append(
-        SyncRevision(fileID: entry.id, path: entry.path, bytes: try await read(entry.parts)))
+      var file = SyncRevision(fileID: entry.id, path: entry.path, bytes: try await read(entry.parts))
+      if let lineage = entry.lineage, let hashes = entry.replica {
+        file.document = SyncDocument(lineage: lineage, state: try await read(hashes))
+      } else if entry.lineage != nil || entry.replica != nil { throw SyncFault.invalidResponse }
+      result.append(file)
     }
     return result
   }
@@ -82,33 +107,46 @@ struct SyncArchive: Sendable {
       let part = bytes.subdata(in: start..<min(start + size, bytes.count))
       let hash = Data(SHA256.hash(data: part))
       hashes.append(hash)
-      if parts[hash] == nil {
+      if (parts[hash] ?? 0) < reuseFrom {
         try await transport.stagePart(part)
         try await transport.push()
         try await refresh()
-        guard parts[hash] != nil else { throw SyncFault.historyChanged }
+        guard (parts[hash] ?? 0) >= reuseFrom else { throw SyncFault.historyChanged }
       }
     }
     return hashes
   }
 
-  mutating func publish(_ files: [SyncRevision], id: UUID, parent: UUID?) async throws {
+  mutating func publish(_ files: [SyncRevision], id: UUID, parent: UUID?, checkpoint: Bool = false)
+    async throws
+  {
     // Pull first in case an acknowledged part survived a lost response.
     try await refresh()
     guard history.last?.id == parent else { throw SyncFault.historyChanged }
+    let start = indexed + 1
+    if checkpoint { reuseFrom = start }
     var entries: [Entry] = []
     for file in files.sorted(by: { $0.path < $1.path }) {
       let hashes = try await upload(file.bytes)
-      entries.append(Entry(id: file.fileID, path: file.path, parts: hashes))
+      var entry = Entry(id: file.fileID, path: file.path, parts: hashes)
+      if let document = file.document {
+        entry.lineage = document.lineage
+        entry.replica = try await upload(document.state)
+      }
+      entries.append(entry)
     }
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
     let hashes = try await upload(encoder.encode(entries))
     guard history.last?.id == parent else { throw SyncFault.historyChanged }
     try await transport.stagePart(nil)
-    let version = SyncVersion(id: id, date: Date(), parent: parent, manifest: hashes)
+    var version = SyncVersion(id: id, date: Date(), parent: parent, manifest: hashes)
+    if checkpoint {
+      version.checkpoint = SyncVersion.Checkpoint(base: try await transport.operationID(at: start))
+    }
     try await transport.publish(
-      SyncRevision(fileID: id, path: ":snapshot", bytes: encoder.encode(version)))
+      SyncRevision(fileID: id, path: ":snapshot", bytes: encoder.encode(version)),
+      checkpoint: version.checkpoint?.base)
     try await refresh()
     guard history.last?.id == id else { throw SyncFault.historyChanged }
   }

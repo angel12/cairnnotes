@@ -20,7 +20,7 @@
 		X-Content-Type-Options "nosniff"
 		X-Frame-Options "DENY"
 		Referrer-Policy "no-referrer"
-		Content-Security-Policy "default-src 'none'; frame-ancestors 'none'"
+		?Content-Security-Policy "default-src 'none'; frame-ancestors 'none'"
 		-Server
 	}
 	# Readiness is for the container runtime, which probes the server directly.

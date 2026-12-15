@@ -169,6 +169,12 @@ with tempfile.TemporaryDirectory() as tmp:
         assert "editor true" in member(owner, first, "sync")
         assert "viewer true" in member(guest, second, "sync")
         assert files(received) == {"Plan.md": b"original"}
+        codes = "\n".join(code.strip() for code in (first, remaining, second)) + "\n"
+        assert "Live collaboration passed" in member(owner, codes, "live")
+        with sqlite3.connect(root/"group.sqlite") as con:
+            ops = con.execute("SELECT data FROM live_ops_v1").fetchall()
+            assert len(ops) == 2 and all("🪨".encode() not in data for data, in ops)
+        print("Encrypted coediting passed: simultaneous edits, cursors, viewer and rejoin")
         (received/"Plan.md").write_text("offline")
         assert "viewer false" in member(guest, second, "preview")
         control(first, "role", "guest", "editor")
@@ -191,7 +197,17 @@ with tempfile.TemporaryDirectory() as tmp:
         assert files(shared) == {"Plan.md": b"offline"}
         (received/"Plan.md").write_text("local after last sync")
         outstanding = control(first, "invite", "later", "viewer")
-        control(first, "revoke", "guest")
+        with subprocess.Popen(["target/vault-sync-probe", guest, "socket-watch", "Incoming"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as client:
+            try:
+                client.stdin.write(second)
+                client.stdin.flush()
+                assert client.stdout.readline().strip() == "ready"
+                control(first, "revoke", "guest")
+                client.communicate("check\n", timeout=15)
+                assert client.returncode == 0
+            finally:
+                client.kill()
         assert api(second, path="next/start", epoch=1)[0] == 403
         assert api(remaining, path="next/start", epoch=0)[0] == 412
         member(guest, second, "revoked")
@@ -213,6 +229,37 @@ with tempfile.TemporaryDirectory() as tmp:
             assert con.execute("SELECT epoch FROM groups_v1").fetchone() == (1,)
             assert con.execute("SELECT substr(envelope,1,4) FROM ops ORDER BY seq DESC LIMIT 1").fetchone()[0] == bytes([0,0,0,1])
         member(guest, second, "revoked")
+        member(owner, first, "retire")
+        with sqlite3.connect(root/"group.sqlite") as con:
+            assert con.execute("SELECT retired_head FROM live_rooms_v1 WHERE retired_at IS NOT NULL").fetchall() == [(1,)]
+        member(keeper, remaining, "sync")
+        assert files(keeper/"Vault"/"Incoming") == {"Plan.md": b"preserved live"}
+        # Both clients start with the same installed snapshot. Preserve the
+        # room across unrelated commits, concurrent offline edits and restarts.
+        (shared/"Other.md").write_text("outside the room")
+        member(owner, first, "continuous")
+        member(keeper, remaining, "continuous")
+        other = keeper/"Vault"/"Incoming"
+        (shared/"Plan.md").write_text("🪨preserved live")
+        (other/"Plan.md").write_text("preserved live!")
+        member(owner, first, "continuous")
+        member(keeper, remaining, "continuous")
+        member(owner, first, "continuous")
+        assert (shared/"Plan.md").read_text() == (other/"Plan.md").read_text() == "🪨preserved live!"
+        member(owner, first, "compact")
+        with sqlite3.connect(root/"group.sqlite") as con:
+            assert (128, 132, 5) in con.execute(
+                "SELECT min(seq),max(seq),count(*) FROM live_ops_v1 GROUP BY room").fetchall()
+        member(keeper, remaining, "continuous")
+        assert (other/"Plan.md").read_text() == "🪨preserved live!" + 132 * "x"
+        member(owner, first, "move")
+        member(keeper, remaining, "continuous")
+        assert (other/"Renamed.md").is_file() and not (other/"Plan.md").exists()
+        member(owner, first, "trash")
+        member(keeper, remaining, "continuous")
+        assert not (other/"Renamed.md").exists()
+        assert any((keeper/"Vault"/".trash").rglob("Renamed.md"))
+        print("Persistent CRDT, offline edits, socket compaction, rename and trash passed")
         manage("revoke", "owner")
         member(owner, first, "revoked")
     print("Shared folder passed: scope, viewer, promotion, mid-preview downgrade and revocation")
@@ -339,3 +386,56 @@ with tempfile.TemporaryDirectory() as tmp:
         pull(failure="revoked")
         assert files(replica/"Vault") == files(source/"Vault")
     print("Headless replica passed: encrypted Apple snapshots, live MCP refresh, local edits, tampering, rollback and revocation")
+# Retention requires an authenticated, self-contained checkpoint and a recent
+# acknowledgement from every credential. Test a fresh bootstrap after pruning.
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    admin, database = root/"admin", root/"log.sqlite"
+    owner = pair(admin, "init", "owner", "http://127.0.0.1:47392")
+    other = pair(admin, "issue", "other", "http://127.0.0.1:47392")
+    share = json.loads(base64.b64decode(owner))["share"]
+    source, dest = root/"source", root/"dest"
+    (source/"Vault").mkdir(parents=True)
+    (dest/"Vault").mkdir(parents=True)
+    note = source/"Vault"/"Plan.md"
+    note.write_text("one")
+    (source/"Vault"/"Image.bin").write_bytes(os.urandom(420000))
+    with host(database, admin) as url:
+        code = code_for(url, owner)
+        run(source, code)
+        note.write_text("two")
+        run(source, code)
+        base, snapshot = run(source, code, "checkpoint").strip().split()
+        cli = ["target/debug/cairn-server", "admin"]
+        store = ["--db", database, "--grants", admin/"grants.json"]
+        def plan():
+            return json.loads(subprocess.check_output(cli + ["retention", "plan", *store, "--json"]))
+        assert not plan()["items"]
+        # Advance only the disposable checkpoint age. The second grant still blocks cleanup.
+        with sqlite3.connect(database) as con:
+            con.execute("UPDATE checkpoints_v1 SET created=unixepoch()-91*86400 WHERE snapshot=?", (snapshot,))
+        assert not plan()["items"]
+        run(dest, code_for(url, other))
+        note.write_text("three")
+        run(source, code)
+    reviewed = plan()
+    assert [(i["share"], i["target"]) for i in reviewed["items"]] == [(share, base)]
+    with sqlite3.connect(database) as con:
+        assert con.execute("SELECT min(seq) FROM ops").fetchone() == (1,)
+    subprocess.run(cli + ["retention", "apply", *store, "--plan", reviewed["digest"],
+                          "--backup-dir", root/"backups"], check=True)
+    backup, = (root/"backups").glob("*.sqlite")
+    subprocess.run(cli + ["backup", "verify", backup], check=True)
+    with sqlite3.connect(database) as con:
+        assert con.execute("SELECT id FROM ops ORDER BY seq LIMIT 1").fetchone() == (base,)
+    with sqlite3.connect(backup) as con:
+        assert con.execute("SELECT min(seq) FROM ops").fetchone() == (1,)
+    cold = root/"cold"
+    (cold/"Vault").mkdir(parents=True)
+    with host(database, admin) as url:
+        assert "versions 2 " in run(cold, code_for(url, owner))
+        assert files(cold/"Vault") == files(source/"Vault")
+        (cold/"Vault"/"Plan.md").write_text("four")
+        run(cold, code_for(url, owner))
+        assert "versions 3 " in run(cold, code_for(url, owner), "preview")
+    print("Checkpoint passed: blocked stale device, backup, pruning, cold restore and append")

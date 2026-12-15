@@ -1,0 +1,423 @@
+//! Operational controls: health, Prometheus metrics, JSON monitoring, the audit log and
+//! per-share storage quotas.
+//!
+//! * The main router handles `GET /healthz` for internal readiness checks.
+//! * `GET /metrics`, `GET /ops/v1/status` and `GET /ops/v1/audit` require
+//!   `Authorization: Bearer $CAIRN_METRICS_TOKEN`; without that variable they answer 404.
+//! * `CAIRN_QUOTAS` names a JSON file (`{"default": bytes, "shares": {id: bytes}}`) that
+//!   replaces the stored quotas at startup. Quotas and usage accounting live in SQLite
+//!   triggers, so every writer is bound by them.
+mod metrics;
+mod schema;
+
+use axum::{
+    Json, Router,
+    extract::{Query, Request, State},
+    http::{HeaderMap, StatusCode, header},
+    middleware::Next,
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock, atomic::Ordering::Relaxed},
+    time::Instant,
+};
+use subtle::ConstantTimeEq;
+
+#[cfg(test)]
+use schema::{AUDIT_KEEP, recount};
+pub use schema::{DEFAULT_SHARE, QuotaConfig, apply_quotas, audit, default_quota, quota_for};
+
+/// Minimum length of `CAIRN_METRICS_TOKEN`.
+const MIN_TOKEN: usize = 32;
+/// Audit rows returned by default and at most.
+const AUDIT_DEFAULT: i64 = 100;
+const AUDIT_MAX: i64 = 1000;
+/// Audit rows included in the browser dashboard.
+const DASHBOARD_AUDIT: i64 = 50;
+/// Shares listed in `/ops/v1/status`, largest first.
+const STATUS_SHARES: i64 = 20;
+
+struct Ops {
+    db: Mutex<Connection>,
+    path: PathBuf,
+    /// SHA-256 of the monitoring token, hex encoded.
+    token: Option<String>,
+    started: Instant,
+}
+
+/// Set by `routes`; lets `observe` write denial audit rows.
+static OPS: OnceLock<Arc<Ops>> = OnceLock::new();
+
+/// Creates the audit, quota and usage tables and their triggers.
+pub fn initialize(db: &Connection) -> rusqlite::Result<()> {
+    schema::initialize(db)
+}
+
+/// Maps a storage error to the HTTP status for clients; quota refusals become 507.
+pub fn sqlite_status(e: rusqlite::Error) -> StatusCode {
+    schema::sqlite_status(e)
+}
+
+/// Builds the monitoring routes and applies `CAIRN_QUOTAS`.
+///
+/// # Errors
+/// Fails when the database cannot be opened, the quota file is invalid or the
+/// monitoring token is too short.
+pub fn routes(path: PathBuf) -> Result<Router, Box<dyn std::error::Error>> {
+    let db = crate::admin::open(&path)?;
+    if let Some(file) = std::env::var_os("CAIRN_QUOTAS").filter(|v| !v.is_empty()) {
+        let bytes = std::fs::read(&file).map_err(|e| {
+            format!(
+                "reading CAIRN_QUOTAS {}: {e}",
+                PathBuf::from(&file).display()
+            )
+        })?;
+        let config = QuotaConfig::parse(&bytes).map_err(|e| format!("CAIRN_QUOTAS: {e:#}"))?;
+        apply_quotas(&db, &config)?;
+    }
+    let token = match std::env::var("CAIRN_METRICS_TOKEN") {
+        Ok(t) if t.is_empty() => None,
+        Ok(t) if t.len() < MIN_TOKEN => {
+            return Err(
+                format!("CAIRN_METRICS_TOKEN needs at least {MIN_TOKEN} characters").into(),
+            );
+        }
+        Ok(t) => Some(format!("{:x}", Sha256::digest(t.as_bytes()))),
+        Err(_) => None,
+    };
+    let ops = Arc::new(Ops {
+        db: Mutex::new(db),
+        path,
+        token,
+        started: Instant::now(),
+    });
+    let _ = OPS.set(ops.clone());
+    Ok(Router::new()
+        .route("/metrics", get(prometheus))
+        .route("/ops/v1/status", get(status))
+        .route("/ops/v1/audit", get(audit_tail))
+        .with_state(ops))
+}
+
+/// Middleware counting every request and auditing denials and quota refusals.
+pub async fn observe(request: Request, next: Next) -> Response {
+    let started = Instant::now();
+    let (route, share) = metrics::classify(request.uri().path());
+    let share = share.map(str::to_owned);
+    let method = request.method().as_str().to_ascii_lowercase();
+    let actor = actor(request.headers());
+    metrics::IN_FLIGHT.fetch_add(1, Relaxed);
+    let response = next.run(request).await;
+    metrics::IN_FLIGHT.fetch_sub(1, Relaxed);
+    let status = response.status().as_u16();
+    metrics::record(route, status, started.elapsed());
+    if matches!(status, 401 | 403 | 507)
+        && let Some(ops) = OPS.get().cloned()
+    {
+        let action = format!("http.{}.{method}", metrics::ROUTES[route]);
+        tokio::task::spawn_blocking(move || {
+            let result = ops
+                .db
+                .lock()
+                .map_err(|_| "poisoned".to_owned())
+                .and_then(|db| {
+                    audit(&db, &action, actor.as_deref(), share.as_deref(), status)
+                        .map_err(|e| e.to_string())
+                });
+            if let Err(err) = result {
+                eprintln!("Audit write failed: {err}");
+            }
+        });
+    }
+    response
+}
+
+/// The first 16 hex digits of the bearer token's SHA-256: matches a grant's `token_hash`
+/// prefix without storing anything usable as a credential.
+fn actor(headers: &HeaderMap) -> Option<String> {
+    let token = headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")?;
+    Some(format!("{:x}", Sha256::digest(token.as_bytes()))[..16].to_owned())
+}
+
+/// Data for the browser console's operations panel.
+///
+/// # Errors
+/// Fails when the audit or quota tables cannot be read.
+pub fn dashboard(db: &Connection) -> anyhow::Result<Value> {
+    Ok(json!({
+        "requests": metrics::requests(),
+        "errors": metrics::errors(),
+        "quota_bytes": default_quota(db)?,
+        "audit": recent_audit(db, DASHBOARD_AUDIT, None)?,
+    }))
+}
+
+fn recent_audit(db: &Connection, limit: i64, share: Option<&str>) -> rusqlite::Result<Vec<Value>> {
+    db.prepare(
+        "SELECT at,action,actor,share,status FROM audit_v1
+         WHERE ?2 IS NULL OR share=?2 ORDER BY rowid DESC LIMIT ?1",
+    )?
+    .query_map(params![limit, share], |r| {
+        Ok(json!({
+            "at": r.get::<_, i64>(0)?,
+            "action": r.get::<_, String>(1)?,
+            "actor": r.get::<_, Option<String>>(2)?,
+            "share": r.get::<_, Option<String>>(3)?,
+            "status": r.get::<_, i64>(4)?,
+        }))
+    })?
+    .collect()
+}
+
+fn no_store(status: StatusCode, content_type: &'static str, body: String) -> Response {
+    (
+        status,
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+impl Ops {
+    fn authorize(&self, headers: &HeaderMap) -> Result<(), StatusCode> {
+        let expected = self.token.as_ref().ok_or(StatusCode::NOT_FOUND)?;
+        let presented = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        let digest = format!("{:x}", Sha256::digest(presented.as_bytes()));
+        if bool::from(digest.as_bytes().ct_eq(expected.as_bytes())) {
+            Ok(())
+        } else {
+            Err(StatusCode::UNAUTHORIZED)
+        }
+    }
+
+    /// Runs `work` with the database on a blocking thread.
+    async fn with_db<T: Send + 'static>(
+        self: Arc<Self>,
+        work: impl FnOnce(&Ops, &Connection) -> rusqlite::Result<T> + Send + 'static,
+    ) -> Result<T, StatusCode> {
+        tokio::task::spawn_blocking(move || {
+            let db = self
+                .db
+                .lock()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            work(&self, &db).map_err(|err| {
+                eprintln!("Operations query failed: {err}");
+                schema::sqlite_status(err)
+            })
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    }
+
+    fn file_bytes(&self) -> u64 {
+        let wal = PathBuf::from(format!("{}-wal", self.path.display()));
+        [&self.path, &wal]
+            .iter()
+            .filter_map(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .sum()
+    }
+}
+
+/// Storage-wide figures shared by `/metrics` and `/ops/v1/status`.
+struct Storage {
+    bytes: i64,
+    shares: i64,
+    near_quota: i64,
+    over_quota: i64,
+    audit_rows: i64,
+    default_quota: Option<i64>,
+}
+
+fn storage(db: &Connection) -> rusqlite::Result<Storage> {
+    let (bytes, shares, near_quota, over_quota) = db.query_row(
+        "WITH q AS (SELECT u.share, u.bytes, coalesce(
+            (SELECT max_bytes FROM quotas_v1 WHERE share=u.share),
+            (SELECT max_bytes FROM quotas_v1 WHERE share=?1)) lim FROM share_usage_v1 u)
+         SELECT coalesce(SUM(bytes),0), COUNT(*),
+           coalesce(SUM(lim IS NOT NULL AND bytes*10 >= lim*9),0),
+           coalesce(SUM(lim IS NOT NULL AND bytes > lim),0) FROM q",
+        [DEFAULT_SHARE],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    Ok(Storage {
+        bytes,
+        shares,
+        near_quota,
+        over_quota,
+        audit_rows: db.query_row("SELECT COUNT(*) FROM audit_v1", [], |r| r.get(0))?,
+        default_quota: default_quota(db)?,
+    })
+}
+
+async fn prometheus(State(ops): State<Arc<Ops>>, headers: HeaderMap) -> Response {
+    if let Err(status) = ops.authorize(&headers) {
+        return status.into_response();
+    }
+    let result = ops
+        .with_db(|ops, db| Ok((storage(db)?, ops.file_bytes(), ops.started.elapsed())))
+        .await;
+    let Ok((s, file_bytes, uptime)) = result else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let mut out = String::new();
+    metrics::render(&mut out);
+    let mut gauges = vec![
+        ("cairn_up", "Whether the server can read its database.", 1.0),
+        (
+            "cairn_uptime_seconds",
+            "Seconds since the server started.",
+            uptime.as_secs_f64(),
+        ),
+        (
+            "cairn_storage_payload_bytes",
+            "Stored operation and live payload bytes.",
+            s.bytes as f64,
+        ),
+        (
+            "cairn_database_file_bytes",
+            "Database and WAL file size.",
+            file_bytes as f64,
+        ),
+        (
+            "cairn_shares_with_data",
+            "Shares storing at least one byte.",
+            s.shares as f64,
+        ),
+        (
+            "cairn_shares_near_quota",
+            "Shares at 90% or more of their quota.",
+            s.near_quota as f64,
+        ),
+        (
+            "cairn_shares_over_quota",
+            "Shares above their quota (quota lowered after growth).",
+            s.over_quota as f64,
+        ),
+        (
+            "cairn_audit_rows",
+            "Rows in the audit log.",
+            s.audit_rows as f64,
+        ),
+    ];
+    if let Some(limit) = s.default_quota {
+        gauges.push((
+            "cairn_quota_default_bytes",
+            "Default per-share quota.",
+            limit as f64,
+        ));
+    }
+    for (name, help, value) in gauges {
+        out.push_str(&format!(
+            "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}\n"
+        ));
+    }
+    no_store(
+        StatusCode::OK,
+        "text/plain; version=0.0.4; charset=utf-8",
+        out,
+    )
+}
+
+async fn status(State(ops): State<Arc<Ops>>, headers: HeaderMap) -> Response {
+    if let Err(status) = ops.authorize(&headers) {
+        return status.into_response();
+    }
+    let result = ops
+        .with_db(|ops, db| {
+            let s = storage(db)?;
+            let shares: Vec<Value> = db
+                .prepare("SELECT share, bytes FROM share_usage_v1 ORDER BY bytes DESC LIMIT ?1")?
+                .query_map([STATUS_SHARES], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .map(|(share, bytes)| {
+                    let quota = quota_for(db, &share)?;
+                    Ok(json!({
+                        "share": share,
+                        "bytes": bytes,
+                        "quota_bytes": quota,
+                        "percent": quota.filter(|q| *q > 0).map(|q| (bytes as f64 * 100.0 / q as f64).round()),
+                    }))
+                })
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(json!({
+                "status": "ok",
+                "uptime_seconds": ops.started.elapsed().as_secs(),
+                "requests": metrics::requests(),
+                "errors": metrics::errors(),
+                "denied": metrics::DENIED.load(Relaxed),
+                "quota_rejections": metrics::QUOTA_REJECTIONS.load(Relaxed),
+                "in_flight": metrics::IN_FLIGHT.load(Relaxed),
+                "latency_seconds": {"p50_le": metrics::quantile(0.5), "p95_le": metrics::quantile(0.95), "p99_le": metrics::quantile(0.99)},
+                "storage": {
+                    "payload_bytes": s.bytes,
+                    "database_file_bytes": ops.file_bytes(),
+                    "shares_with_data": s.shares,
+                    "shares_near_quota": s.near_quota,
+                    "shares_over_quota": s.over_quota,
+                    "largest_shares": shares,
+                },
+                "quota_bytes": s.default_quota,
+                "audit_rows": s.audit_rows,
+            }))
+        })
+        .await;
+    match result {
+        Ok(body) => ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response(),
+        Err(status) => status.into_response(),
+    }
+}
+
+async fn audit_tail(
+    State(ops): State<Arc<Ops>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(status) = ops.authorize(&headers) {
+        return status.into_response();
+    }
+    let limit = match query.get("limit").map(|l| l.parse::<i64>()) {
+        None => AUDIT_DEFAULT,
+        Some(Ok(n)) if (1..=AUDIT_MAX).contains(&n) => n,
+        Some(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let share = query.get("share").cloned();
+    if share
+        .as_deref()
+        .is_some_and(|s| s != DEFAULT_SHARE && !crate::valid_id(s))
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    match ops
+        .with_db(move |_, db| recent_audit(db, limit, share.as_deref()))
+        .await
+    {
+        Ok(rows) => (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({ "audit": rows })),
+        )
+            .into_response(),
+        Err(status) => status.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests;

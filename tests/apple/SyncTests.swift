@@ -152,6 +152,7 @@ final class SyncTests: XCTestCase {
     let final = try await reopened.preview()
     XCTAssertTrue(final.plan.changes.isEmpty)
     XCTAssertGreaterThan(final.history.count, 4)
+    try await checkAutomaticVault(root.appending(path: "automatic"), pair: pair, remote: reopened)
     let placeholder = scope.appending(path: ".unavailable.md.icloud")
     try Data().write(to: placeholder)
     do {
@@ -246,6 +247,34 @@ final class SyncTests: XCTestCase {
     }
   }
 
+  @MainActor private func checkAutomaticVault(_ vault: URL, pair: SyncPair, remote: VaultSync)
+    async throws
+  {
+    try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
+    let client = try await VaultSync.connect(root: vault, scope: "", pair: pair)
+    try await client.apply(client.preview().plan)
+    let connection = SavedPair(pair: pair, folder: "", live: true)
+    try SavedPair.store(vault, replacing: [], with: [connection])
+    defer { try? SavedPair.store(vault, replacing: [connection], with: []) }
+    let library = Library()
+    library.root = vault
+    let added = Data("updated outside the app".utf8)
+    try added.write(to: vault.appending(path: "New.md"))
+    library.dirty = true
+    await library.watchShares(vault, once: true)
+    let skipped = try await remote.preview()
+    XCTAssertNil(skipped.plan.output["New.md"])
+    library.dirty = false
+    await library.watchShares(vault, once: true)
+    let published = try await remote.preview()
+    XCTAssertEqual(published.plan.output["New.md"], added)
+    XCTAssertNil(library.syncProgress)
+    XCTAssertTrue(library.syncMessage?.hasPrefix("Synced") == true)
+    try FileManager.default.removeItem(at: vault.appending(path: "New.md"))
+    await library.watchShares(vault, once: true)
+    XCTAssertTrue(library.syncMessage?.hasPrefix("Review changes") == true)
+  }
+
   @MainActor func testPairingStorage() throws {
     let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     let moved = root.appendingPathExtension("moved")
@@ -293,7 +322,7 @@ final class SyncTests: XCTestCase {
   @MainActor func testLiveFolder() async throws {
     let config = (ProcessInfo.processInfo.environment["CAIRN_TEST_PAIR"] ?? "").components(
       separatedBy: ":")
-    guard config.count == 8 else { throw XCTSkip("Use scripts/roundtrip.sh") }
+    guard config.count >= 8 else { throw XCTSkip("Use scripts/roundtrip.sh") }
     let key = Data(SHA256.hash(data: Data(config[3].utf8)))
     let raw: [String: Any] = [
       "share": config[6], "token": config[7], "key": key.base64EncodedString(), "owner": true,

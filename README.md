@@ -2,6 +2,8 @@
 
 Cairn is a local-first Markdown editor for Mac, iPhone and iPad. It opens an existing Obsidian vault as a folder and stores ordinary Markdown files and attachments. The shared Rust library handles parsing, link resolution and experimental sync. The Apple apps use SwiftUI and TextKit.
 
+**Phase 7 · Seamless sync preview.** [Set up automatic vault sync, background refresh, QR pairing and collaborative editing](docs/phase-7.md). Shared-folder editors can type together, see labeled selections and merge offline changes. See [device sessions](docs/identity.md) and [server monitoring, quotas and recovery](docs/operations.md).
+
 **Phase 6E · Semantic retrieval preview.** [Find passages and related notes](docs/phase-6.md#phase-6e--semantic-retrieval) in local vaults and headless replicas. Run `cairn install-model` once for offline English embeddings. Ranked keyword search works without a model.
 
 **Phase 6D · Headless sync preview.** [Set up a viewer replica](docs/headless.md) for agents on Linux or macOS. Pull once or poll a private share and query the last complete snapshot through MCP.
@@ -17,6 +19,8 @@ Cairn is a local-first Markdown editor for Mac, iPhone and iPad. It opens an exi
 **Phase 3 · Daily use candidate.** The Apple apps now include daily notes, templates, properties, keyboard commands, tabs, a reference pane and search filters. The [daily-use trial](docs/phase-3.md) is still open.
 
 **Private sync remains in alpha.** Local editing still works without an account or server. Use **Private sync** in the vault or note menu to pair a device, review changes and sync a vault or folder. Start with a backed-up test vault. See the [setup and recovery guide](docs/private-sync.md).
+
+The optional [server web console](docs/server-admin.md#web-console) manages accounts, shares, invitations, backups and history retention at `/app/`.
 
 ## Build on Apple Silicon
 

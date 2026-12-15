@@ -112,6 +112,7 @@ pub struct Change {
     label: Option<String>,
     role: Option<String>,
     ticket: Option<String>,
+    lifetime_hours: Option<u32>,
     device: Option<String>,
     wrapped: Option<std::collections::BTreeMap<String, String>>,
 }
@@ -147,12 +148,16 @@ fn handle(
     db: &mut Connection,
     share: &str,
     digest: &str,
-    owner: bool,
+    original: &str,
     change: Option<Change>,
 ) -> Result<Response, Status> {
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(internal)?;
+    // Serialize changes with ownership transfers on the console connection.
+    web::check_device(&tx, share, digest)?;
+    let hash = web::effective(&tx, share, original).map_err(internal)?;
+    let owner = bool::from(hash.as_bytes().ct_eq(digest.as_bytes()));
     let (epoch, version) = state(&tx, share).map_err(internal)?;
     if let Some(c) = change {
         if !valid_id(&c.id) {
@@ -226,8 +231,24 @@ fn handle(
                         .as_deref()
                         .filter(|v| valid_hash(v))
                         .ok_or(Status::BAD_REQUEST)?;
-                    tx.execute("INSERT INTO members_v1(share,id,label,role,ticket,expires,wrapped) VALUES(?1,?2,?3,?4,?5,unixepoch()+86400,?6)",
-                        params![share,c.id,label,role()?,ticket,bundle(&c,&c.id)?]).map_err(conflict)?;
+                    let hours = c.lifetime_hours.unwrap_or(24);
+                    if !(1..=720).contains(&hours) {
+                        return Err(Status::BAD_REQUEST);
+                    }
+                    tx.execute(
+                        "INSERT INTO members_v1(share,id,label,role,ticket,expires,wrapped)
+                         VALUES(?1,?2,?3,?4,?5,unixepoch()+?6,?7)",
+                        params![
+                            share,
+                            c.id,
+                            label,
+                            role()?,
+                            ticket,
+                            hours * 3600,
+                            bundle(&c, &c.id)?
+                        ],
+                    )
+                    .map_err(conflict)?;
                 }
                 "role" => {
                     if tx
@@ -344,8 +365,7 @@ async fn request(
             .iter()
             .find(|g| g.share == share && g.owner)
             .ok_or(Status::FORBIDDEN)?;
-        let owner = bool::from(root.token_hash.as_bytes().ct_eq(digest.as_bytes()));
-        handle(&mut db, &share, &digest, owner, change)
+        handle(&mut db, &share, &digest, &root.token_hash, change)
     })
     .await
     .map_err(|_| Status::INTERNAL_SERVER_ERROR)?

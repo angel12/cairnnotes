@@ -9,6 +9,14 @@ services:
     security_opt: [no-new-privileges:true]
     mem_limit: 512m
     pids_limit: 128
+    environment:
+      CAIRN_METRICS_TOKEN: ${CAIRN_METRICS_TOKEN:-}
+      CAIRN_QUOTAS: ${CAIRN_QUOTAS:-}
+      CAIRN_WEB_ORIGIN: ${CAIRN_WEB_ORIGIN:-}
+      CAIRN_WEB_BOOTSTRAP: ${CAIRN_WEB_BOOTSTRAP:-}
+    # SQLite needs scratch space for `cairn-server admin compact` (VACUUM).
+    tmpfs:
+      - /tmp
     volumes:
       - data:/data
       # grants.json must be mode 0600 and owned by UID 10001; the server

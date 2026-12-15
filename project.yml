@@ -43,6 +43,12 @@ targets:
       - assets/icons/iOS/Assets.xcassets
     platform: iOS
     deploymentTarget: "17.0"
+    info:
+      path: Generated/CairnMobile-Info.plist
+      properties:
+        UIBackgroundModes: [fetch]
+        BGTaskSchedulerPermittedIdentifiers: [com.cairnnotes.phasezero.refresh]
+        NSCameraUsageDescription: Scan a Cairn pairing code to connect this device.
     settings:
       TARGETED_DEVICE_FAMILY: "1,2"
   MacTests:

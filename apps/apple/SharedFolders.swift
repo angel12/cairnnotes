@@ -45,6 +45,7 @@ struct MembersView: View {
           Text(
             "Send this private code to the intended device. It expires in 24 hours and cannot be shown again after leaving this screen."
           )
+          PairingQR(code: code)
           ShareLink(item: code) { Label("Share invitation", systemImage: "square.and.arrow.up") }
           Button("Hide code") { code = "" }
         }
@@ -117,90 +118,134 @@ struct MembersView: View {
 }
 
 extension Library {
-  // Poll only for opted-in shares while the workspace is foregrounded. Never
-  // lock the editor during the network check or while waiting for connectivity.
-  func watchShares(_ vault: URL, interval: Duration = .seconds(5)) async {
-    var observed: [String: String] = [:]
-    var pending = Set<String>()
-    var entries: [SavedPair] = []
-    var snapshot: UUID?
-    var retryAt = ContinuousClock.now
-    while !Task.isCancelled && root == vault {
-      do { try await Task.sleep(for: interval) } catch { return }
-      guard canSync(vault) else { continue }
+  /// Only explicit in-scope operations are eligible for automatic publication.
+  /// A failed journal write falls back to manual review on the next scan.
+  func syncAction(from: String, to: String? = nil) -> @Sendable () -> Void {
+    guard let root, let entries = try? SavedPair.read(root) else { return {} }
+    for entry in entries where entry.live == true && entry.pendingToken == nil {
+      let prefix = entry.folder.isEmpty ? "" : entry.folder + "/"
+      guard from.hasPrefix(prefix), to?.hasPrefix(prefix) != false,
+        let directory = try? SyncFileAction.directory(root: root, scope: entry.folder, pair: entry.pair)
+      else { continue }
+      let state = directory.appending(path: entry.pair.share)
+      return {
+        try? SyncFileAction.record(in: state, from: String(from.dropFirst(prefix.count)),
+          to: to.map { String($0.dropFirst(prefix.count)) })
+      }
+    }
+    return {}
+  }
+
+  // A refresh task runs a single pass. Foreground polling also rescans disk
+  // so external edits are detected without a change to the editor generation.
+  func watchShares(
+    _ vault: URL, interval: Duration = .seconds(5), once: Bool = false,
+    allowed: @MainActor () -> Bool = { true }
+  ) async {
+    var engines: [String: (SavedPair, VaultSync)] = [:]
+    repeat {
+      if !once {
+        do { try await Task.sleep(for: interval) } catch { return }
+      }
+      guard allowed(), canSync(vault) else { continue }
       do {
         let account = try SyncIdentity.account(vault)
-        if needsSyncReload(account) {
+        if !once && needsSyncReload(account) {
           open(vault, select: selection, liveSync: true)
           continue
         }
         guard Self.pollingVaults.insert(account).inserted else { continue }
         defer { Self.pollingVaults.remove(account) }
-        if snapshot != SavedPair.generation || ContinuousClock.now >= retryAt {
-          entries = try SavedPair.read(vault).filter {
-            $0.live == true && $0.pair.folderOnly == true
+        let entries = try SavedPair.read(vault).filter { $0.live == true && $0.pendingToken == nil }
+        engines = engines.filter { entries.contains($0.value.0) }
+        guard !entries.isEmpty else { continue }
+        defer { syncProgress = nil }
+        var issues: [String] = []
+        let snapshot = SavedPair.generation
+        for (index, entry) in entries.enumerated() {
+          guard allowed(), canSync(vault), snapshot == SavedPair.generation else {
+            issues.append("Sync paused")
+            break
           }
-          if snapshot != SavedPair.generation { observed.removeAll() }
-          snapshot = SavedPair.generation
-          for id in pending { observed[id] = nil }
-          retryAt = .now.advanced(by: .seconds(60))
-        }
-        let active = Set(entries.map { $0.pair.share })
-        pending.formIntersection(active)
-        observed = observed.filter { active.contains($0.key) }
-        for entry in entries {
-          guard canSync(vault), snapshot == SavedPair.generation else { break }
-          let pair = entry.pair
-          let id = pair.share
           let generation = syncGeneration
           let current = revision
+          let label = entry.folder.isEmpty ? "Entire vault" : entry.folder
+          syncProgress = Double(index) / Double(entries.count)
+          syncMessage = "Checking " + label
           do {
             try entry.checkFolder(vault)
-            let report = try await pair.membership()
-            let signature = "\(report.version)/\(report.head)/\(generation)/\(current)"
-            guard observed[id] != signature else { continue }
-            guard canSync(vault), current == revision else { break }
-            let client = try VaultSync(
-              root: vault, scope: entry.folder, pair: pair, keys: pair.keys(report),
-              expectedIdentity: entry.folderIdentity)
-            let preview = try await client.preview()
-            guard canSync(vault), current == revision, generation == syncGeneration,
+            let client: VaultSync
+            if let cached = engines[entry.pair.share] {
+              client = cached.1
+            } else {
+              client = try await VaultSync.connect(
+                root: vault, scope: entry.folder,
+                pair: entry.pair, expectedIdentity: entry.folderIdentity)
+              engines[entry.pair.share] = (entry, client)
+            }
+            let preview = try await client.preview(coedit: entry.coedit == true, automatic: true)
+            guard allowed(), canSync(vault), current == revision, generation == syncGeneration,
               try SavedPair.read(vault).contains(entry)
-            else { break }
-            observed[id] = signature
+            else {
+              issues.append("Sync paused")
+              break
+            }
             guard preview.liveSafe else {
-              pending.insert(id)
-              syncMessage = "Review changes · " + entry.folder
+              issues.append("Review changes · " + label)
               continue
             }
-            pending.remove(id)
-            if preview.plan.changes.isEmpty && !preview.needsBaseline {
-              if pending.isEmpty { syncMessage = "Live sync · up to date" }
-              continue
-            }
+            if preview.plan.changes.isEmpty && !preview.needsBaseline { continue }
             try entry.checkFolder(vault)
+            syncProgress = (Double(index) + 0.5) / Double(entries.count)
+            syncMessage = "Syncing " + label + " · \(preview.plan.changes.count) changes"
             busy = true
             defer { busy = false }
             try await client.apply(preview.plan)
-            syncMessage =
-              pending.isEmpty ? "Live sync · " + entry.folder : "Some folders need review"
+            let session = liveSession
+            liveRevision = UUID()
+            if let session, let snapshot = await client.operation(for: preview.plan.target) {
+              Task {
+                try? await session.retireIfCovered(
+                  by: preview.plan, share: entry.pair.share,
+                  snapshot: snapshot)
+              }
+            }
             if preview.plan.local != preview.plan.output {
               didInstallSync(vault)
-              busy = false
-              open(vault, select: selection, liveSync: true)
-              break
+              if !once {
+                busy = false
+                let prefix = entry.folder.isEmpty ? "" : entry.folder + "/"
+                func follow(_ path: String) -> String {
+                  guard path.hasPrefix(prefix),
+                    let next = preview.moves[String(path.dropFirst(prefix.count))]
+                  else { return path }
+                  return prefix + next
+                }
+                tabs = tabs.map { follow($0) }
+                if let reference { self.reference = follow(reference) }
+                open(vault, select: selection.map { follow($0) }, liveSync: true)
+                break
+              }
             }
-          } catch SyncFault.busy {
-            observed[id] = nil
-            continue
           } catch {
-            observed[id] = nil
-            pending.insert(id)
-            if root == vault { syncMessage = entry.folder + " · " + error.localizedDescription }
+            engines[entry.pair.share] = nil
+            issues.append(label + " · " + error.localizedDescription)
           }
         }
-      } catch { syncMessage = error.localizedDescription }
-    }
+        if root == vault && !Task.isCancelled {
+          syncNeedsAttention = !issues.isEmpty
+          syncMessage =
+            issues.isEmpty
+            ? "Synced · " + Date().formatted(date: .omitted, time: .shortened)
+            : issues.joined(separator: " · ")
+        }
+      } catch {
+        if root == vault && !Task.isCancelled {
+          syncNeedsAttention = true
+          syncMessage = error.localizedDescription
+        }
+      }
+    } while !once && !Task.isCancelled && root == vault
   }
 
   func canSync(_ vault: URL, now: ContinuousClock.Instant = .now) -> Bool {

@@ -4,13 +4,15 @@
 
 Phase 1 is complete for the local alpha on macOS and the iPhone and iPad simulators. The [user guide](../README.md) lists supported operations and limits. The local recovery probe kills a writer after checkpointing, recovers its draft, moves and restores a linked note, and verifies the pasted image hash. Obsidian 1.13.7 indexed the updated links and preserved all nine content files. The paired tests separately verify the sample sync experiment.
 
-Phase 2 adds [manual private sync](private-sync.md) for whole vaults and selected folders. The alpha covers device credentials, encrypted snapshots, pending changes, conflict copies, interrupted transfers and restore. Automatic background sync, physical-device validation, live cloud-provider checks, spoken dictation and VoiceOver testing remain open. Current local search uses an in-memory snapshot and manual refresh for external changes.
+Phase 2 adds [manual private sync](private-sync.md) for whole vaults and selected folders. The alpha covers device credentials, encrypted snapshots, pending changes, conflict copies, interrupted transfers and restore. Physical-device validation, live cloud-provider checks, spoken dictation and VoiceOver testing remain open. Current local search uses an in-memory snapshot and manual refresh for external changes.
 
 Phase 3 implements the daily-use workflows on Apple platforms. The [validation record](phase-3.md) covers the synthetic daily-note comparison in Obsidian 1.13.7 and remaining gaps. The week of real work on a backed-up vault is still pending.
 
 Phase 4 adds [shared folders](shared-folders.md) with one-time invitations, viewer and editor roles, in-app membership management, multiple non-overlapping connections and opt-in foreground polling. Revocation rotates keys for future changes. The automated suite checks offline access changes, stale updates, revocation, key rotation and folder isolation. Physical-device and independent protocol reviews remain open.
 
 Phase 5 adds [graph navigation, Canvas editing, read-only Bases tables, reading view and customizable workspaces](phase-5.md). The comparison record separates tested behaviors from remaining rendering and device checks.
+
+[Phase 7](phase-7.md) adds automatic whole-vault sync, background refresh, status and schedule settings, conflict choices, checkpoint retention, QR pairing, server administration and live Markdown collaboration. Versions 7.1–7.3 add WebSocket updates, persistent document history, remote selections, [device sessions](identity.md), [monitoring, quotas and recovery drills](operations.md). Physical-device validation remains open.
 
 ## What counts as a replacement
 
@@ -31,6 +33,7 @@ Track three promises independently for every format. Can we **preserve** it unto
 | 4 · Shared vaults | Invite another person to a folder, choose viewer or editor, see live changes and revoke access | Verify membership changes offline and online, key rotation if encrypted, and isolation of unshared files |
 | 5 · Broader parity | Work with graphs, Canvas, Bases and advanced workflows | Publish per-feature comparison results and unsupported cases before claiming parity |
 | 6 · [Agent access](phase-6.md) | Find and cite [ranked passages](phase-6.md#phase-6e--semantic-retrieval) through the CLI and MCP, authorize and review agent edits, and [mirror a private share](headless.md) on a headless host | Verify Hermes discovery, folder isolation, unchanged fixtures and Apple-to-headless snapshot recovery. Confirm paraphrase retrieval and refresh after edits. Test conflicts, revocation and rollback before enabling writes |
+| 7 · Seamless sync | Schedule vault updates, coedit shared Markdown with cursors, review conflicts, pair by QR and manage retention | Verify paired editing, fresh restores, physical-device background refresh and storage recovery |
 
 After the local alpha, run the core tests on Windows and Linux and build a Kotlin binding smoke test. Choose desktop shells after measuring editor portability. Avoid tying the other clients to Apple services.
 

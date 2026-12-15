@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Cairn · Server console</title>
+    <link rel="stylesheet" href="app.css" />
+    <script defer src="app.js"></script>
+  </head>
+  <body>
+    <template id="brand"
+      ><div class="brand">
+        <svg viewBox="0 0 44 44" aria-hidden="true">
+          <path
+            fill="#d6eead"
+            d="M15 11Q17 3 24 4L30 8Q34 14 25 14H18Q13 14 15 11"
+          />
+          <path
+            fill="#9edac0"
+            d="M8 23Q7 19 14 17L29 16Q36 18 36 22Q35 26 26 26H14Q8 26 8 23"
+          />
+          <path
+            fill="#f6ffef"
+            d="M3 35Q4 30 13 29L32 28Q39 28 41 35Q41 40 28 40H12Q2 40 3 35"
+          /></svg
+        >Cairn
+      </div></template
+    >
+    <template id="landscape">
+      <svg
+        viewBox="0 0 640 420"
+        preserveAspectRatio="xMidYMax slice"
+        class="landscape"
+        aria-hidden="true"
+      >
+        <circle cx="427" cy="151" r="83" fill="#d5efae" />
+        <path
+          fill="#598c79"
+          d="M0 194 97 151 164 177 305 85 405 178 464 155 640 242V420H0"
+        />
+        <path
+          fill="#396e60"
+          d="M0 204 86 136 194 244 306 152 396 216 532 134 640 163V420H0"
+        />
+        <path
+          fill="#26574e"
+          d="M0 175 167 224 259 275 412 201 501 221 640 181V420H0"
+        />
+        <path fill="#103e37" d="M0 212Q93 293 254 312T640 211V420H0" />
+        <g fill="none" stroke="#98c5a1" opacity=".35" stroke-width="1.5">
+          <path id="ridge" d="M0 243Q148 386 404 328T640 255" />
+          <use href="#ridge" y="14" />
+          <use href="#ridge" y="28" />
+          <use href="#ridge" y="42" />
+          <use href="#ridge" y="56" />
+          <use href="#ridge" y="70" />
+          <use href="#ridge" y="84" />
+          <use href="#ridge" y="98" />
+          <use href="#ridge" y="112" />
+          <use href="#ridge" y="126" />
+          <use href="#ridge" y="140" />
+          <use href="#ridge" y="154" />
+          <use href="#ridge" y="168" />
+        </g>
+      </svg>
+    </template>
+    <div id="root">Connecting to Cairn…</div>
+    <dialog aria-labelledby="title"></dialog>
+    <div id="notice" role="status" hidden></div>
+  </body>
+</html>

@@ -7,6 +7,30 @@ struct SyncPlan: Codable, Sendable {
   let result: [SyncRevision]
   let changes: [String]
   let warnings: [String]
+  // Only same-path content conflicts are swappable. A choice always keeps
+  // both byte streams, including binary data, and preserves the original ID.
+  var conflicts: [String: String]? = nil
+  func choosingLocal(_ paths: Set<String>) -> SyncPlan {
+    guard let conflicts, !paths.isEmpty else { return self }
+    var files = result
+    var actions = changes
+    for path in paths.sorted() {
+      guard let copy = conflicts[path],
+        let i = files.firstIndex(where: { $0.path == path }),
+        let j = files.firstIndex(where: { $0.path == copy })
+      else { continue }
+      let remote = files[i]
+      let recovered = files[j]
+      files[i] = SyncRevision(fileID: remote.fileID, path: path, bytes: recovered.bytes)
+      files[j] = SyncRevision(fileID: recovered.fileID, path: copy, bytes: remote.bytes)
+      actions.removeAll { $0 == "Write locally · " + path }
+      actions.append("Upload · " + path)
+    }
+    return SyncPlan(
+      parent: parent, target: target, local: local, result: files,
+      changes: actions, warnings: warnings, conflicts: conflicts)
+  }
+
   var uploads: Bool { target != parent }
   var output: [String: Data] {
     Dictionary(uniqueKeysWithValues: result.map { ($0.path, $0.bytes) })
@@ -68,7 +92,8 @@ struct SyncPlan: Codable, Sendable {
   /// content only. An ambiguous edit never replaces either writer's bytes.
   static func make(
     base: [SyncRevision], remote: [SyncRevision], local: [String: Data],
-    parent: UUID?, deleteMissing: Bool
+    parent: UUID?, deleteMissing: Bool, history: LiveHistory? = nil,
+    trashed: Set<String> = [], moved: [String: String] = [:]
   ) throws -> SyncPlan {
     var remaining = local
     var result: [SyncRevision] = []
@@ -82,6 +107,8 @@ struct SyncPlan: Codable, Sendable {
       grouping: local.filter { !originalNames.contains($0.key) }, by: \.value
     ).mapValues { $0.map(\.key) }
     var recovered: [(String, Data)] = []
+    var conflicts: [String: String] = [:]
+    var samePath = Set<String>()
     func add(_ file: SyncRevision) {
       if used.insert(linkKey(path: file.path)).inserted {
         result.append(file)
@@ -94,7 +121,9 @@ struct SyncPlan: Codable, Sendable {
     for old in base {
       let other = latest[old.fileID]
       var path = old.path
-      if remaining[path] == nil, missing[old.bytes]?.count == 1,
+      if remaining[path] == nil, let target = moved[path], remaining[target] != nil {
+        path = target
+      } else if !trashed.contains(path), remaining[path] == nil, missing[old.bytes]?.count == 1,
         let matches = candidates[old.bytes], matches.count == 1
       {
         path = matches[0]
@@ -104,10 +133,10 @@ struct SyncPlan: Codable, Sendable {
           if other.path != old.path, remaining[other.path] == other.bytes {
             remaining.removeValue(forKey: other.path)
             add(other)
-          } else if !deleteMissing {
+          } else if !deleteMissing && !trashed.contains(path) {
             add(other)
             warnings.append("Missing locally · restore " + other.path)
-          } else if other != old {
+          } else if other.path != old.path || other.bytes != old.bytes {
             recover(other.path, other.bytes)
           }
         }
@@ -121,6 +150,10 @@ struct SyncPlan: Codable, Sendable {
       if path != old.path && other.path != old.path && other.path != path {
         add(other)
         recover(path, bytes)
+        continue
+      }
+      if let file = try history?.combine(old: old, remote: other, path: name, local: bytes) {
+        add(file)
         continue
       }
       let merged: Data
@@ -141,12 +174,15 @@ struct SyncPlan: Codable, Sendable {
         merged = Data(text.utf8)
       } else {
         merged = other.bytes
+        if path == other.path { samePath.insert(path) }
         recover(path, bytes)
       }
-      add(SyncRevision(fileID: old.fileID, path: name, bytes: merged))
+      add(SyncRevision(fileID: old.fileID, path: name, bytes: merged,
+        document: merged == other.bytes ? other.document : nil))
     }
     for file in remote where previous[file.fileID] == nil {
       if let data = remaining.removeValue(forKey: file.path), data != file.bytes {
+        samePath.insert(file.path)
         recover(file.path, data)
       }
       add(file)
@@ -157,6 +193,7 @@ struct SyncPlan: Codable, Sendable {
     for (path, data) in recovered {
       let name = recoveredName(path, used: &used, local: local)
       result.append(SyncRevision(fileID: UUID(), path: name, bytes: data))
+      if samePath.contains(path), local[path] == data { conflicts[path] = name }
       warnings.append("Conflict · keep both · " + name)
     }
     let output = Dictionary(uniqueKeysWithValues: result.map { ($0.path, $0.bytes) })
@@ -180,6 +217,6 @@ struct SyncPlan: Codable, Sendable {
     }
     return SyncPlan(
       parent: parent, target: target, local: local, result: result,
-      changes: changes, warnings: warnings)
+      changes: changes, warnings: warnings, conflicts: conflicts.isEmpty ? nil : conflicts)
   }
 }
