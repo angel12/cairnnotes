@@ -112,6 +112,23 @@ final class VaultTests: XCTestCase {
     XCTAssertEqual(try fresh.rendered(), "---\r\ndone: true\r\n---\r\n")
   }
 
+  func testPropertyRenamesPreserveYAMLTypesAndComments() throws {
+    let source =
+      "---\nstatus: null\nlabels: [true, 1]\nproject: hello\t# audit\ntitle: \"A # B\"  # keep\n---\n"
+    var model = try Properties(source)
+    XCTAssertEqual(model.fields[3].value, "A # B")
+    model.fields[0].key = "state"
+    model.fields[1].key = "values"
+    model.fields[2].value = "next"
+    model.fields[3].value = "C # D"
+    let result = try model.rendered()
+    XCTAssertEqual(
+      result,
+      "---\nstate: null\nvalues: [true, 1]\nproject: \"next\"\t# audit\ntitle: \"C # D\"  # keep\n---\n"
+    )
+    XCTAssertEqual(try Properties(result).rendered(), result)
+  }
+
   func testUnsafePropertyEdits() throws {
     for source in [
       "---\nmissing: end\n", "---\nnested:\n  inner: 2\n---\n", "---\na: one\nA: two\n---",
@@ -125,6 +142,17 @@ final class VaultTests: XCTestCase {
     model.fields[0].value = "12"
     model.fields.append(.init(key: "COUNT"))
     XCTAssertThrowsError(try model.rendered())
+  }
+
+  func testQuotedFrontmatterTagsAndComments() {
+    var index = VaultIndex()
+    index.paths = ["A.md", "B.md"]
+    index.saved(path: "A.md", body: "---\r\ntags: [\"#work/field\", 'gear'] # ignored\r\n---\r\n")
+    index.saved(path: "B.md", body: "---\ntags:\n  - lake\n  # keep\n  - '#work'\n---\n")
+    XCTAssertEqual(index.search("tag:work"), index.paths)
+    XCTAssertEqual(index.search("tag:gear"), ["A.md"])
+    XCTAssertEqual(index.search("tag:lake"), ["B.md"])
+    XCTAssertEqual(index.search("tag:ignored"), [])
   }
 
   func testCompoundSearch() throws {

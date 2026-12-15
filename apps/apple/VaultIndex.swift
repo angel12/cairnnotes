@@ -147,21 +147,29 @@ struct VaultIndex {
     guard body.hasPrefix("---\n") || body.hasPrefix("---\r\n") else { return [] }
     var tags: [String] = []
     var inList = false
-    for line in body.split(whereSeparator: \.isNewline).dropFirst() {
+    // Stop at the closing fence without allocating a substring for every body line.
+    var remaining = body.dropFirst(4)
+    while !remaining.isEmpty {
+      let line = remaining.prefix(while: { !$0.isNewline })
+      remaining = remaining[line.endIndex...].dropFirst()
       if line == "---" { return tags }
+      let trimmed = line.drop(while: { $0.isWhitespace })
+      if trimmed.isEmpty || trimmed.first == "#" { continue }
       let values: Substring
       if line.hasPrefix("tags:") {
         values = line.dropFirst(5)
         inList = true
-      } else if inList, line.trimmingCharacters(in: .whitespaces).hasPrefix("- ") {
-        values = line.drop(while: { $0.isWhitespace }).dropFirst()
+      } else if inList, trimmed.hasPrefix("- ") {
+        values = trimmed.dropFirst()
       } else {
         inList = false
         continue
       }
-      let items = values.prefix(while: { $0 != "#" })
-      tags += items.split(separator: ",").map {
-        $0.trimmingCharacters(in: CharacterSet(charactersIn: " []\"'"))
+      // A quoted "#tag" is a tag value. A hash after whitespace starts a comment.
+      let end = values.firstMatch(of: #/(?:^|\s)#/#)?.range.lowerBound ?? values.endIndex
+      for item in values[..<end].split(separator: ",") {
+        let name = item.trimmingCharacters(in: CharacterSet(charactersIn: " \t[]\"'#"))
+        if !name.isEmpty { tags.append(name) }
       }
     }
     return []

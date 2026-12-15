@@ -11,7 +11,7 @@ struct Properties: Identifiable {
     var value = ""
     var suffix = ""
 
-    func encoded() throws -> String {
+    func validateKey() throws {
       guard !key.isEmpty, key.allSatisfy({ $0.isLetter || $0.isNumber || "_- ".contains($0) }),
         key == key.trimmingCharacters(in: .whitespaces),
         !key.hasPrefix("- ") && key != "-" && key != "---"
@@ -19,6 +19,10 @@ struct Properties: Identifiable {
         throw VaultIssue(
           "Use a property name with letters, numbers, spaces, underscores or hyphens.")
       }
+    }
+
+    func encoded() throws -> String {
+      try validateKey()
       let encoded: String
       switch kind {
       case .text: encoded = String(decoding: try JSONEncoder().encode(value), as: UTF8.self)
@@ -93,14 +97,31 @@ struct Properties: Identifiable {
       var field = Field(key: key)
       var value = String(line[line.index(after: colon)...])
       guard value.isEmpty || value.hasPrefix(" ") else { throw Self.unsupported }
-      // A hash inside a quoted value belongs to that value.
-      if let comment = value.range(of: " #"),
-        (try? JSONDecoder().decode(String.self, from: Data(value.utf8))) == nil,
-        (try? JSONDecoder().decode([String].self, from: Data(value.utf8))) == nil
-      {
-        field.suffix = String(value[comment.lowerBound...])
-        value = String(value[..<comment.lowerBound])
+      // Separate YAML comments only outside double-quoted strings, keeping whitespace.
+      var quoted = false
+      var escaped = false
+      var whitespace: String.Index?
+      for i in value.indices {
+        let c = value[i]
+        if !quoted && (c == " " || c == "\t") {
+          if whitespace == nil { whitespace = i }
+          continue
+        }
+        if c == "#", let whitespace {
+          field.suffix = String(value[whitespace...])
+          value = String(value[..<whitespace])
+          break
+        }
+        whitespace = nil
+        if escaped {
+          escaped = false
+        } else if quoted && c == "\\" {
+          escaped = true
+        } else if c == "\"" {
+          quoted.toggle()
+        }
       }
+      guard !quoted else { throw Self.unsupported }
       value = value.trimmingCharacters(in: .whitespaces)
       field.value = value
       if value.hasPrefix("\"") {
@@ -129,7 +150,7 @@ struct Properties: Identifiable {
       } else if let first = value.first, "'|>!&*{[%@".contains(first) {
         throw Self.unsupported
       }
-      _ = try field.encoded()
+      try field.validateKey()
       fields.append(field)
       rows.append((field.id, line))
       original[field.id] = field
@@ -146,15 +167,18 @@ struct Properties: Identifiable {
         throw VaultIssue("Duplicate property name · " + field.key)
       }
       let old = original[field.id]
-      if old?.key != field.key || old?.kind != field.kind || old?.value != field.value {
+      try field.validateKey()
+      if old?.kind != field.kind || old?.value != field.value {
         edited[field.id] = try field.encoded()
       }
     }
-    let kept = Set(fields.map(\.id))
+    let kept = Dictionary(uniqueKeysWithValues: fields.map { ($0.id, $0) })
     var lines = ["---"]
     for (id, line) in rows {
       if let id {
-        if kept.contains(id) { lines.append(edited[id] ?? line) }
+        guard let field = kept[id], let old = original[id] else { continue }
+        // A rename must preserve the exact YAML token, including null and typed list items.
+        lines.append(edited[id] ?? (field.key + line.dropFirst(old.key.count)))
       } else {
         lines.append(line)
       }
