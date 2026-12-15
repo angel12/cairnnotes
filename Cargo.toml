@@ -43,3 +43,10 @@ proptest = "1"
 # The version shipped before yrs 0.28, to test that replicas still round-trip
 # through older installs (see tests/compatibility.rs).
 yrs_025 = { package = "yrs", version = "=0.25.0" }
+
+[profile.release]
+# The apps link the core as a static library; thin LTO lets its dependencies inline.
+lto = "thin"
+# Keep unwinding: the core turns panics while decoding CRDT updates into errors
+# with catch_unwind, which panic = "abort" would turn into crashes.
+panic = "unwind"

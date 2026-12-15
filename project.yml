@@ -10,12 +10,19 @@ settings:
     GENERATE_INFOPLIST_FILE: YES
     SWIFT_VERSION: "5.0"
     OTHER_SWIFT_FLAGS: "-Xcc -fmodule-map-file=$(SRCROOT)/Generated/cairnFFI.modulemap"
-    "OTHER_LDFLAGS[sdk=macosx*]": "$(SRCROOT)/target/debug/libcairn.a"
-    "OTHER_LDFLAGS[sdk=iphonesimulator*]": "$(SRCROOT)/target/aarch64-apple-ios-sim/debug/libcairn.a"
-    "OTHER_LDFLAGS[sdk=iphoneos*]": "$(SRCROOT)/target/aarch64-apple-ios/debug/libcairn.a"
+    # Each configuration links the Rust profile of the same name; run
+    # `./scripts/prepare.sh --release` before a Release build.
+    "OTHER_LDFLAGS[sdk=macosx*]": "$(SRCROOT)/target/$(CAIRN_RUST_PROFILE)/libcairn.a"
+    "OTHER_LDFLAGS[sdk=iphonesimulator*]": "$(SRCROOT)/target/aarch64-apple-ios-sim/$(CAIRN_RUST_PROFILE)/libcairn.a"
+    "OTHER_LDFLAGS[sdk=iphoneos*]": "$(SRCROOT)/target/aarch64-apple-ios/$(CAIRN_RUST_PROFILE)/libcairn.a"
     INFOPLIST_KEY_UILaunchScreen_Generation: YES
     INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
     INFOPLIST_KEY_UIRequiresFullScreen: NO
+  configs:
+    Debug:
+      CAIRN_RUST_PROFILE: debug
+    Release:
+      CAIRN_RUST_PROFILE: release
 targetTemplates:
   App:
     type: application
