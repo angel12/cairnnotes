@@ -67,11 +67,26 @@ final class VaultTests: XCTestCase {
 
   func testEnumerationThroughLinkedParentKeepsPathsRelative() throws {
     let disk = try fixture()
+    try disk.create("North/Maps/2026/Trail.md")
+    try disk.create("North/Maps/2026/Flag.png")
+    try FileManager.default.createSymbolicLink(
+      at: disk.root.appending(path: "North/Shortcut"),
+      withDestinationURL: disk.root.appending(path: "South"))
     let parent = disk.root.appending(path: ".linked")
     try FileManager.default.createSymbolicLink(at: parent, withDestinationURL: disk.root)
     let index = try VaultIndex(VaultDisk(root: parent.appending(path: "North")))
-    XCTAssertEqual(index.paths, ["Camp.md"])
-    XCTAssertFalse(index.assets.contains { $0.hasSuffix("Camp.md") })
+    XCTAssertEqual(index.paths, ["Camp.md", "Maps/2026/Trail.md"])
+    XCTAssertEqual(index.folders.sorted(), ["Maps", "Maps/2026"])
+    XCTAssertEqual(index.assets, ["Maps/2026/Flag.png"])
+  }
+
+  func testSharedNamesAloneProduceNoWarnings() throws {
+    let disk = try fixture()
+    try disk.create("Journal/A/Café.md")
+    try disk.create("Journal/B/CAFE\u{301}.md")
+    let index = try VaultIndex(VaultDisk(root: disk.root.appending(path: "Journal")))
+    XCTAssertEqual(index.sharedNoteNames, [["A/Café.md", "B/CAFE\u{301}.md"]])
+    XCTAssertEqual(index.warnings, [])
   }
 
   func testSharedNoteNamesAreGroupedSeparatelyFromWarnings() throws {
