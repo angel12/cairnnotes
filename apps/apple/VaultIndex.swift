@@ -64,17 +64,7 @@ struct VaultIndex {
         }
       }
     }
-    let grouped = Dictionary(grouping: folders + paths) {
-      ($0 as NSString).deletingLastPathComponent
-    }
-    let dirs = Set(folders)
-    func nodes(_ parent: String) -> [VaultNode] {
-      (grouped[parent] ?? []).sorted {
-        if dirs.contains($0) != dirs.contains($1) { return dirs.contains($0) }
-        return $0.localizedStandardCompare($1) == .orderedAscending
-      }.map { VaultNode(id: $0, children: dirs.contains($0) ? nodes($0) : nil) }
-    }
-    tree = nodes("")
+    rebuildTree()
     assetNames = Dictionary(grouping: assets, by: Self.nameKey)
     for path in paths {
       guard let bytes = try? disk.file(path).read(), let body = String(data: bytes, encoding: .utf8)
@@ -88,7 +78,11 @@ struct VaultIndex {
       warnings.append("Duplicate name · " + group.joined(separator: ", "))
     }
     for asset in assets where !Self.isImage(asset) {
-      warnings.append("Preserved without editing · " + asset)
+      if asset.lowercased().hasSuffix(".canvas") {
+        warnings.append("Canvas · Review unsupported features before saving · " + asset)
+      } else {
+        warnings.append("Preserved without editing · " + asset)
+      }
     }
     let plugins = disk.root.appending(path: ".obsidian/plugins")
     if fm.fileExists(atPath: plugins.path) {
@@ -105,40 +99,56 @@ struct VaultIndex {
   }
 
   func search(_ query: String) -> [String] {
-    let terms = query.matches(of: #/(?:[^\s"]+|"[^"]*")+/#).map { match in
-      var token = String(match.output).replacingOccurrences(of: "\"", with: "")
-      let excluded = token.hasPrefix("-") && token.count > 1
-      if excluded { token.removeFirst() }
-      let parts = token.split(separator: ":", maxSplits: 1)
-      let key = parts.first?.lowercased() ?? ""
-      if parts.count == 2, ["file", "path", "content", "tag", "task"].contains(key) {
-        return (excluded, key, String(parts[1]))
-      }
-      return (excluded, "", token)
-    }
-    return paths.filter { path in
-      terms.allSatisfy { excluded, key, value in
-        let body = text[path] ?? ""
-        let found: Bool
-        switch key {
-        case "file":
-          found = (path as NSString).lastPathComponent.localizedCaseInsensitiveContains(value)
-        case "path": found = path.localizedCaseInsensitiveContains(value)
-        case "content": found = body.localizedCaseInsensitiveContains(value)
-        case "tag":
-          let tag = value.drop(while: { $0 == "#" }).lowercased()
-          found = tags[path]?.contains { $0 == tag || $0.hasPrefix(tag + "/") } == true
-        case "task":
-          let checked = value.lowercased() == "done"
-          found =
-            (checked || value.lowercased() == "open")
-            && tasks[path]?.contains(checked) == true
-        default:
-          found =
-            path.localizedCaseInsensitiveContains(value)
-            || body.localizedCaseInsensitiveContains(value)
+    let tokens = query.matches(of: #/(?:[^\s"]+|"[^"]*")+/#).map { String($0.output) }
+    let groups = tokens.split(whereSeparator: { tokens.count > 1 && $0 == "OR" }).map { group in
+      group.map { raw in
+        var token = raw.replacingOccurrences(of: "\"", with: "")
+        let excluded = token.hasPrefix("-") && token.count > 1
+        if excluded { token.removeFirst() }
+        let parts = token.split(separator: ":", maxSplits: 1)
+        let key = parts.first?.lowercased() ?? ""
+        if parts.count == 2,
+          ["file", "path", "content", "tag", "task", "links", "linkedby", "is"].contains(key)
+        {
+          return (excluded, key, String(parts[1]))
         }
-        return found != excluded
+        return (excluded, "", token)
+      }
+    }
+    guard !groups.isEmpty else { return tokens.isEmpty ? paths : [] }
+    return paths.filter { path in
+      groups.contains { terms in
+        terms.allSatisfy { excluded, key, value in
+          let body = text[path] ?? ""
+          let found: Bool
+          switch key {
+          case "links":
+            found = outgoing[path]?.contains { $0.localizedCaseInsensitiveContains(value) } == true
+          case "linkedby":
+            found = incoming[path]?.contains { $0.localizedCaseInsensitiveContains(value) } == true
+          case "is":
+            found =
+              value.lowercased() == "orphan" && (incoming[path] ?? []).isEmpty
+              && (outgoing[path] ?? []).isEmpty
+          case "file":
+            found = (path as NSString).lastPathComponent.localizedCaseInsensitiveContains(value)
+          case "path": found = path.localizedCaseInsensitiveContains(value)
+          case "content": found = body.localizedCaseInsensitiveContains(value)
+          case "tag":
+            let tag = value.drop(while: { $0 == "#" }).lowercased()
+            found = tags[path]?.contains { $0 == tag || $0.hasPrefix(tag + "/") } == true
+          case "task":
+            let checked = value.lowercased() == "done"
+            found =
+              (checked || value.lowercased() == "open")
+              && tasks[path]?.contains(checked) == true
+          default:
+            found =
+              path.localizedCaseInsensitiveContains(value)
+              || body.localizedCaseInsensitiveContains(value)
+          }
+          return found != excluded
+        }
       }
     }
   }
@@ -183,7 +193,30 @@ struct VaultIndex {
     linkKey(path: (path as NSString).lastPathComponent)
   }
 
+  private mutating func rebuildTree() {
+    let grouped = Dictionary(grouping: folders + paths) {
+      ($0 as NSString).deletingLastPathComponent
+    }
+    let dirs = Set(folders)
+    func nodes(_ parent: String) -> [VaultNode] {
+      (grouped[parent] ?? []).sorted {
+        if dirs.contains($0) != dirs.contains($1) { return dirs.contains($0) }
+        return $0.localizedStandardCompare($1) == .orderedAscending
+      }.map { VaultNode(id: $0, children: dirs.contains($0) ? nodes($0) : nil) }
+    }
+    tree = nodes("")
+  }
+
   mutating func addAsset(_ path: String) {
+    guard !assets.contains(path) else { return }
+    var folder = (path as NSString).deletingLastPathComponent
+    var added = false
+    while !folder.isEmpty && folder != "/" && !folders.contains(folder) {
+      folders.append(folder)
+      added = true
+      folder = (folder as NSString).deletingLastPathComponent
+    }
+    if added { rebuildTree() }
     assets.append(path)
     assetNames[Self.nameKey(path), default: []].append(path)
   }
@@ -219,6 +252,8 @@ struct VaultIndex {
     for dest in targets.subtracting(old) { incoming[dest, default: []].insert(path) }
     outgoing[path] = targets
   }
+
+  func noteTags(_ path: String) -> [String] { tags[path]?.sorted() ?? [] }
 
   func backlinks(_ path: String) -> [String] {
     incoming[path]?.sorted() ?? []

@@ -1,4 +1,10 @@
 //! Shared vault, Markdown and sync experiments.
+mod bases;
+pub use bases::{BaseInput, BaseViewInfo, TableResult, TableRow, base_table, base_views};
+mod canvas;
+pub use canvas::{CanvasCard, CanvasChange, CanvasScene, CanvasWire, edit_canvas, inspect_canvas};
+mod graph;
+pub use graph::{GraphEdge, GraphMap, GraphPoint, graph_map};
 mod links;
 mod markdown;
 pub use links::{NoteIndex, NoteLink, index_note, link_key, note_links, resolve, resolve_asset};

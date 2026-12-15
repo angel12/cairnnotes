@@ -175,6 +175,10 @@ struct NoteView: View {
   private func run(_ command: NoteCommand) {
     guard available(command) else { return }
     switch command {
+    case .reader: library.action = .reader
+    case .graph: library.action = .graph
+    case .collections: library.action = .collections
+    case .layouts: library.action = .layouts
     case .quick: library.action = .quick
     case .today: library.openToday()
     case .newNote: library.action = .note
@@ -261,6 +265,7 @@ struct NoteView: View {
         .disabled(original == nil || busy || dirty)
       }
       Divider()
+      ExploreButtons(library: library)
       Button("Commands…", systemImage: "command") { showingCommands = true }.disabled(
         !available(.properties))
       Button("Properties…", systemImage: "list.bullet.rectangle") { run(.properties) }.disabled(
