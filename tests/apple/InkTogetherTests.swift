@@ -1,3 +1,4 @@
+import Combine
 import CryptoKit
 import XCTest
 
@@ -200,6 +201,78 @@ final class InkTogetherTests: XCTestCase {
       active.cancel()
       await active.value
       XCTAssertEqual(Set(ids()), ["mac", "ipad", "ready"])
+
+      // Undo after the exchange captures its contribution list, before its
+      // network response. Inspect recovery before canvas integration can repair it.
+      draw("transient")
+      let subscription = session.$previewStatus.filter { $0 == "Sharing changes…" }.prefix(1)
+        .sink { _ in
+          Task { @MainActor in session.undo() }
+        }
+      defer { subscription.cancel() }
+      var inspected = false
+      session.prepareCanvas = {
+        session.prepareCanvas = nil
+        let published = try Data(contentsOf: url)
+        XCTAssertTrue(
+          try InkDocument.read(published).pages[0].strokes.contains { $0.id == "transient" })
+        XCTAssertFalse(ids().contains("transient"))
+        let draft = try XCTUnwrap(VaultIndex(disk).drafts.first)
+        XCTAssertEqual(draft.base, VaultDisk.digest(published))
+        let recovered = try InkDocument.read(Data(draft.body.utf8))
+        XCTAssertEqual(recovered, session.current.document)
+        inspected = true
+      }
+      try await session.exchangeTogether()
+      XCTAssertTrue(inspected)
+      try await awaitStrokes(["mac", "ipad", "ready"])
+
+      // Fail the real baseline write after the file swap. Restore the previous
+      // baseline, then verify retry recognizes the installed bytes and never
+      // applies the same replacement twice.
+      let baseline = try SyncFileAction.directory(
+        root: folder, scope: "", pair: pair, storage: root.appending(path: "sync")
+      ).appending(path: pair.share).appending(path: "applied.json")
+      let oldBase = try Data(contentsOf: baseline)
+      draw("retry")
+      try session.flush()
+      do {
+        _ = try await engine.exchangeDrawing(shared.installed, changes: shared.contributions) {
+          _, _, _ in throw CocoaError(.fileWriteOutOfSpace)
+        }
+        XCTFail("File write unexpectedly succeeded")
+      } catch is VaultSync.DrawingWriteFailure {}
+      XCTAssertEqual(try Data(contentsOf: url), shared.installed.bytes)
+      XCTAssertEqual(try Data(contentsOf: baseline), oldBase)
+      XCTAssertEqual(try VaultIndex(disk).drafts.count, 1)
+      do {
+        _ = try await engine.exchangeDrawing(shared.installed, changes: shared.contributions) {
+          next, file, prior in
+          try file.replace(next.bytes, expecting: prior)
+          try FileManager.default.removeItem(at: baseline)
+          try FileManager.default.createDirectory(at: baseline, withIntermediateDirectories: false)
+        }
+        XCTFail("Baseline write unexpectedly succeeded")
+      } catch is VaultSync.DrawingWriteFailure {}
+      try FileManager.default.removeItem(at: baseline)
+      try oldBase.write(to: baseline)
+      let installed = try Data(contentsOf: url)
+      let committed = try await engine.liveBase(path: path)
+      XCTAssertNil(committed)
+      try bytes.write(to: url)
+      do {
+        try await session.exchangeTogether()
+        XCTFail("Retry overwrote an unrelated file")
+      } catch NoteError.changed {}
+      XCTAssertEqual(try Data(contentsOf: url), bytes)
+      try installed.write(to: url)
+      try await session.exchangeTogether()
+      XCTAssertFalse(session.dirty)
+      XCTAssertEqual(ids().filter { $0 == "retry" }.count, 1)
+      let repaired = try await engine.liveBase(path: path)
+      XCTAssertEqual(repaired?.1.bytes, installed)
+      session.undo()
+      try await awaitStrokes(["mac", "ipad", "ready"])
       session.undo()
       XCTAssertFalse(session.canUndo)
       XCTAssertFalse(ids().contains("mac"))

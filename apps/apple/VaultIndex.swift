@@ -61,32 +61,23 @@ struct VaultIndex {
     if recoverDrafts { disk.finishMove(warnings: &warnings) }
     var unreadable = Set<String>()
     for draft in disk.drafts(warnings: &warnings, unreadable: { unreadable.insert($0) }) {
-      if !recoverDrafts {
-        // A checkpoint can outlive the save it protected. Only outstanding
-        // bytes require review. Leave the recovery files to their owner.
-        if (try? disk.file(draft.path).read()) != Data(draft.body.utf8) {
-          drafts.append(draft)
-        }
-        continue
-      }
       do {
-        let path = try disk.recover(draft)
-        restored.append(path)
-        if path == draft.path {
-          let current = try? disk.file(path).read(limit: Self.isInk(path) ? 16 * 1024 * 1024 : nil)
-          if current != Data(draft.body.utf8) {
-            if Self.isInk(path), let prior = draft.priorInkBase, let current,
-              VaultDisk.digest(current) == prior
-            {
-              // The app stopped after staging the draft but before replacing
-              // the drawing. Only the exact pre-swap file is safe to resume.
-              drafts.append(Draft(path: path, base: prior, body: draft.body))
-            } else {
-              drafts.append(draft)
-            }
-          } else if Self.isInk(path) {
-            try disk.clear(path)
-          }
+        let path = recoverDrafts ? try disk.recover(draft) : draft.path
+        if recoverDrafts { restored.append(path) }
+        guard path == draft.path else { continue }
+        let ink = Self.isInk(path)
+        let current = try? disk.file(path).read(limit: ink ? InkDocument.byteLimit : nil)
+        if current == Data(draft.body.utf8) {
+          // A read-only index must leave checkpoint cleanup to its owner.
+          if recoverDrafts && ink { try disk.clear(path) }
+        } else if ink, let prior = draft.priorInkBase, let current,
+          VaultDisk.digest(current) == prior
+        {
+          // Resolve against the actual file on every rebuild. Keep both digests
+          // on disk so a subsequent file replacement is still recognizable.
+          drafts.append(Draft(path: path, base: prior, body: draft.body))
+        } else {
+          drafts.append(draft)
         }
       } catch {
         if Self.isInk(draft.path) {

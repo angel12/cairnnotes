@@ -458,7 +458,7 @@ private final class InkCheckpoint: @unchecked Sendable {
     gestureStart = nil
   }
 
-  private func changed(_ reset: Bool) {
+  private func changed(_ reset: Bool, protected: Bool = false) {
     if gestureStart == nil { preview?.submit(current.document) }
     if reset { canvasRevision = UUID() }
     contentID = UUID()
@@ -468,6 +468,11 @@ private final class InkCheckpoint: @unchecked Sendable {
       previewStatus = together.paused ? "Sharing paused · Local changes" : "Changes pending"
     }
     cancel()
+    if protected {
+      protectedID = contentID
+      status = "Draft protected"
+      return
+    }
     let token = revision
     let delay = current.document.encodingBound() > 4 * 1024 * 1024 ? 800 : 350
     pending = Task { [weak self] in
@@ -617,9 +622,18 @@ extension InkSession {
     do {
       let result = try next.applying(to: current.document)
       _ = try writeInk(original: original, edited: result.encoded())
+      // An upload may already have captured the previous undo stack. Order
+      // this step with its file swap before exposing the new canvas state.
+      let protectNow = exchanging || shared.awaitingCanvas != nil
+      if protectNow {
+        try queue.sync {
+          try checkpointCache.protectTogether(
+            next, initial: shared.installed, disk: disk, path: path)
+        }
+      }
       shared.contributions = next
       current = State(document: result, index: index)
-      changed(true)
+      changed(true, protected: protectNow)
     } catch { issue = error.localizedDescription }
   }
 
@@ -705,6 +719,9 @@ extension InkSession {
         if !dirty { previewStatus = "Drawing together" }
       } catch SyncFault.busy {
         // A parallel upload won the conditional commit.
+      } catch is VaultSync.DrawingWriteFailure {
+        previewStatus = "Local save failed · Retrying"
+        do { try await Task.sleep(for: .seconds(2)) } catch { return }
       } catch is URLError {
         previewStatus = "Offline · Retrying"
       } catch {
