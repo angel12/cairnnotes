@@ -1,0 +1,57 @@
+# Builds the deployment image from deploy/Dockerfile and checks that the
+# container starts and answers its health endpoint, so base-image and
+# dependency bumps cannot break the documented deployment unnoticed.
+name: Docker
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - "deploy/**"
+      - "src/**"
+      - "server/**"
+      - "agent/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/docker.yml"
+  schedule:
+    - cron: "23 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Build the image
+        run: docker build -f deploy/Dockerfile -t cairn-server:ci .
+      - name: Start the container
+        run: |
+          mkdir -p "$RUNNER_TEMP/config"
+          echo '[]' > "$RUNNER_TEMP/config/grants.json"
+          chmod 600 "$RUNNER_TEMP/config/grants.json"
+          # The server runs as UID 10001 and refuses a grants file others can read.
+          sudo chown -R 10001:10001 "$RUNNER_TEMP/config"
+          docker run -d --name cairn --read-only --cap-drop ALL \
+            --security-opt no-new-privileges:true --tmpfs /tmp \
+            -v cairn-data:/data -v "$RUNNER_TEMP/config:/run/cairn:ro" \
+            -p 127.0.0.1:47392:47392 cairn-server:ci
+      - name: Check health
+        run: |
+          for _ in $(seq 30); do
+            if curl -fsS http://127.0.0.1:47392/healthz; then
+              echo
+              docker exec cairn cairn-server --healthcheck
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "The container did not answer /healthz within 30 seconds." >&2
+          exit 1
+      - name: Container log
+        if: always()
+        run: docker logs cairn || true
