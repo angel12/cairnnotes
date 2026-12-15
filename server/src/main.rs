@@ -427,18 +427,59 @@ async fn next(
     }).await
 }
 
+/// Requests admitted at once across all share routes. Every request runs on
+/// one database connection, so a deeper queue only adds latency and memory;
+/// beyond this the server sheds load with 503 instead of queueing.
+const IN_FLIGHT: usize = 64;
+
+/// Admits a request only while a slot is free; holds it until the response.
+async fn shed(
+    State(slots): State<Arc<tokio::sync::Semaphore>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    match slots.try_acquire_owned() {
+        Ok(_slot) => next.run(request).await,
+        Err(_) => Status::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
 fn router(server: Arc<Server>) -> Router {
+    limited_router(server, Arc::new(tokio::sync::Semaphore::new(IN_FLIGHT)))
+}
+
+fn limited_router(server: Arc<Server>, slots: Arc<tokio::sync::Semaphore>) -> Router {
     Router::new()
-        .route("/healthz", get(health))
         .route(
             "/v1/shares/{share}/members",
             get(membership::list).post(membership::modify),
         )
         .route("/v1/shares/{share}/ops/{id}", put(append))
         .route("/v1/shares/{share}/next/{cursor}", get(next))
+        .layer(axum::middleware::from_fn_with_state(slots, shed))
+        // Added after the limit so health probes are never shed.
+        .route("/healthz", get(health))
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(axum::middleware::map_response(no_store))
         .with_state(server)
+}
+
+/// Grants hold token hashes; refuse to run from a file other local users can read.
+fn private_grants(config: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(config)?.permissions().mode();
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "{} is readable or writable by group or others (mode {:o}); run chmod 600",
+                config.display(),
+                mode & 0o777
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 #[tokio::main]
@@ -456,6 +497,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = args.next().ok_or("Expected grants.json")?;
     let config = std::path::PathBuf::from(config);
     load_grants(&config)?;
+    private_grants(&config)?;
     let db = Connection::open(db_path)?;
     db.execute_batch(
         "PRAGMA synchronous=FULL;

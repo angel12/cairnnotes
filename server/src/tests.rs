@@ -664,3 +664,72 @@ async fn invitation_labels_refuse_control_and_bidi_characters() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "the test holds the database lock on purpose to fill the queue"
+)]
+async fn excess_requests_are_shed_but_health_is_not() {
+    let fixture = Fixture::new(&standard());
+    let server = Arc::new(Server::new(fixture.grants(), database()));
+    let slots = Arc::new(tokio::sync::Semaphore::new(2));
+    let app = limited_router(server.clone(), slots.clone());
+    let read = || {
+        Request::get(format!("/v1/shares/{SHARE}/next/start"))
+            .header(AUTHORIZATION, "Bearer reader")
+            .body(Body::empty())
+            .unwrap()
+    };
+    // Fill both slots with requests waiting on the held database.
+    let held = server.db.lock().unwrap();
+    let queued: Vec<_> = (0..2)
+        .map(|_| {
+            let app = app.clone();
+            let request = read();
+            tokio::spawn(async move { send(&app, request).await.status })
+        })
+        .collect();
+    for _ in 0..400 {
+        if slots.available_permits() == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(slots.available_permits(), 0, "queue never filled");
+
+    let shed = send(&app, read()).await;
+    assert_eq!(shed.status, Status::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        shed.headers.get(CACHE_CONTROL).map(|v| v.to_str().unwrap()),
+        Some("no-store")
+    );
+    drop(held);
+    for request in queued {
+        assert_eq!(request.await.unwrap(), Status::NO_CONTENT);
+    }
+    assert_eq!(slots.available_permits(), 2);
+    // Health probes bypass the limit.
+    let _full: Vec<_> = (0..2)
+        .map(|_| slots.clone().try_acquire_owned().unwrap())
+        .collect();
+    let health = send(&app, Request::get("/healthz").body(Body::empty()).unwrap()).await;
+    assert_eq!(health.status, Status::OK);
+}
+
+#[test]
+fn startup_refuses_shared_grants() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new(&standard());
+    let set = |mode| {
+        std::fs::set_permissions(fixture.grants(), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set(0o600);
+    assert!(private_grants(&fixture.grants()).is_ok());
+    set(0o400);
+    assert!(private_grants(&fixture.grants()).is_ok());
+    for mode in [0o644, 0o640, 0o604, 0o620] {
+        set(mode);
+        assert!(private_grants(&fixture.grants()).is_err(), "{mode:o}");
+    }
+}

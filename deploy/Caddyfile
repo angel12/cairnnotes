@@ -1,3 +1,31 @@
+{
+	servers {
+		# Slow or stalled clients must not hold connections open indefinitely.
+		timeouts {
+			read_header 10s
+			read_body 30s
+			write 60s
+			idle 2m
+		}
+	}
+}
+
 {$CAIRN_HOST} {
-    reverse_proxy cairn:47392
+	# The server accepts at most 1 MiB per operation.
+	request_body {
+		max_size 2MB
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Content-Security-Policy "default-src 'none'; frame-ancestors 'none'"
+		-Server
+	}
+	# Readiness is for the container runtime, which probes the server directly.
+	@health path /healthz
+	respond @health 404
+
+	reverse_proxy cairn:47392
 }
