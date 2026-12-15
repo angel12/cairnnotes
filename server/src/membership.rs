@@ -72,7 +72,7 @@ pub(crate) fn conflict(err: rusqlite::Error) -> Status {
     match err {
         rusqlite::Error::SqliteFailure(e, _)
             if matches!(
-                e.extended_code,
+                e.extended_code.get(),
                 rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
                     | rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
             ) =>

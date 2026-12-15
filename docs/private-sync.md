@@ -34,7 +34,7 @@ python3 deploy/pair.py issue phone --server https://notes.example.org
 python3 deploy/pair.py issue ipad --server https://notes.example.org
 ```
 
-Only copy `grants.json` to the server, using a private channel. It contains SHA-256 hashes of random device tokens, share IDs and permissions. Earlier PR builds used plaintext tokens. Run `python3 deploy/pair.py export` on the trusted administrator machine to regenerate the grants from existing recovery material without rotating credentials. Replace the old file before starting the new server. If you tested an earlier path-based Apple build, disconnect it before upgrading, then pair again and review the initial preview. **Never deploy recovery.json.** It contains the encryption key and device tokens. Protect it separately from the server and refresh its offline backup after changes. The pairing code is base64-encoded JSON, reusable until revoked. It is not a single-use invitation.
+Only copy `grants.json` to the server, using a private channel. It contains SHA-256 hashes of random device tokens, share IDs and permissions. Earlier PR builds used plaintext tokens. Run `python3 deploy/pair.py export` on the trusted administrator machine to regenerate the grants from existing recovery material without rotating credentials. Export writes `grants.json` (mode 0600) in the administrator directory and prints nothing to stdout. Never `cat` or paste grants into terminals, chat or CI logs; copy the file itself. Replace the old file before starting the new server. If you tested an earlier path-based Apple build, disconnect it before upgrading, then pair again and review the initial preview. **Never deploy recovery.json.** It contains the encryption key and device tokens. Protect it separately from the server and refresh its offline backup after changes. The pairing code is base64-encoded JSON, reusable until revoked. It is not a single-use invitation.
 
 For local testing use `--server http://127.0.0.1:47392` when creating codes. Loopback works on the Mac and its simulators. A physical device needs HTTPS and a reachable hostname.
 
@@ -44,7 +44,7 @@ mkdir -p "$HOME/.cairn-server"
 cargo run --locked -p cairn-server -- "$HOME/.cairn-server/log.sqlite" "$HOME/.cairn-admin/grants.json"
 ```
 
-The process listens on loopback by default. Keep the raw HTTP port private. The current server reads grants on each request. Replace the file atomically. Use `python3 deploy/pair.py revoke phone` to remove a device and distribute the updated grants file. Issue a replacement with `issue` and the original server URL. An empty JSON array denies all devices. If the file is missing or malformed, requests fail until it is repaired. Revocation cannot retract existing keys or copies. To replace a compromised share key, provision a new share and database from verified local files.
+The process listens on loopback by default. Keep the raw HTTP port private. The server refuses to start if grants.json is readable or writable by group or others; keep it mode 0600. It checks the file for changes on each request. Replace the file atomically. Use `python3 deploy/pair.py revoke phone` to remove a device and distribute the updated grants file. Issue a replacement with `issue` and the original server URL. An empty JSON array denies all devices. If the file is missing or malformed, requests fail until it is repaired. Revocation cannot retract existing keys or copies. To replace a compromised share key, provision a new share and database from verified local files.
 
 ### Docker Compose and HTTPS
 
@@ -58,7 +58,18 @@ docker compose -f deploy/compose.yaml up -d --build
 docker compose -f deploy/compose.yaml logs https cairn
 ```
 
-To update grants, install a temporary file in deploy/config with the same ownership and permissions, then rename it over grants.json. The running service picks up the change on the next request. The Compose setup publishes only Caddy’s ports. The server uses plaintext HTTP on the internal network. Use a dedicated host or trusted Docker network and apply host-level capacity and access controls.
+`CAIRN_HOST` must be a single DNS name such as `notes.example.org`. Caddy obtains a certificate for exactly that name, so the Compose file refuses to start Caddy for wildcards (`*`, `*.example.org`), lists, IP addresses or other values. Never point it at a name you do not control.
+
+grants.json must be mode 0600 and owned by UID 10001, as in the `install` command above. The server refuses to start otherwise. To update grants, install a temporary file in deploy/config with the same ownership and permissions, then rename it over grants.json. The running service picks up the change on the next request. The Compose setup publishes only Caddy’s ports. The server uses plaintext HTTP on the internal network. Use a dedicated host or trusted Docker network.
+
+The edge applies these limits:
+
+- Caddy sets HSTS, `nosniff`, `DENY` framing, `no-referrer` and a deny-all CSP; caps request bodies at 2 MB; times out slow headers (10 s), bodies (30 s), writes (60 s) and idle connections (2 min); and answers `/healthz` with 404 publicly.
+- The server admits at most 64 concurrent API requests and answers others with 503 at once instead of queueing them. Clients retry.
+- Both containers drop all Linux capabilities (Caddy keeps only `NET_BIND_SERVICE`), forbid privilege escalation and have memory and process limits. The server's root filesystem is read-only.
+- Stock Caddy has no per-client rate limiting. For exposure beyond a few known devices, add it at the host firewall (for example nftables `limit rate`), a fronting CDN, or a Caddy build with the `caddy-ratelimit` plugin.
+
+Base images are pinned by digest in `deploy/Dockerfile` and `deploy/compose.yaml`. Dependabot proposes digest and crate updates weekly, and the Supply chain workflow runs `cargo audit` and builds a CycloneDX SBOM on dependency changes and every Monday. Review digest bumps like code changes.
 
 ### Backup and recovery
 
