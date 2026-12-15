@@ -3,6 +3,18 @@
 Health checks, metrics, monitoring, the audit log, storage quotas, load testing and
 disaster recovery for `cairn-server`. Code: `server/src/operations.rs` (+ `operations/`).
 
+## Environment
+
+`cairn-server DB GRANTS` reads these variables. Unset means the default; `CAIRN_BIND` and `CAIRN_PORT` must not be empty.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `CAIRN_BIND` | `127.0.0.1` | Address to listen on. The Compose image sets `0.0.0.0` so Caddy can reach the server on the Compose network. Never expose the plain HTTP port publicly. |
+| `CAIRN_PORT` | `47392` | Port to listen on. `0` picks a free port and prints it. `cairn-server --healthcheck` probes this port on `127.0.0.1`. |
+| `CAIRN_QUOTAS` | unset | Path of a [quota file](#storage-quotas) applied at startup. |
+| `CAIRN_METRICS_TOKEN` | unset | Enables the token-protected [endpoints](#endpoints); at least 32 characters. |
+| `CAIRN_WEB_ORIGIN`, `CAIRN_WEB_BOOTSTRAP`, `CAIRN_WEB_BACKUPS`, `CAIRN_WEB_BACKUP_KEEP` | unset | The [web console](server-admin.md#enable-it). |
+
 ## Endpoints
 
 | Path | Auth | Purpose |
@@ -20,7 +32,10 @@ and when unset the three endpoints answer 404. The token is compared as a SHA-25
 constant time and is unrelated to share grants and console passwords. All responses are
 `Cache-Control: no-store`.
 
-Prometheus scrape example:
+Prometheus scrape example. The server listens on `127.0.0.1` unless `CAIRN_BIND` says
+otherwise (see [Environment](#environment)); the Compose image sets `0.0.0.0` so the
+Compose network can reach port 47392, which Compose does not publish on the host. A
+scraper must share that network or reach the port another private way:
 
 ```yaml
 scrape_configs:
@@ -36,7 +51,8 @@ scrape_configs:
   IDs never become labels.
 * `cairn_http_request_duration_seconds` histogram, `cairn_http_in_flight`.
 * `cairn_http_denied_total` (401/403), `cairn_quota_rejections_total` (507).
-* `cairn_storage_payload_bytes`, `cairn_database_file_bytes` (database + WAL),
+* `cairn_storage_payload_bytes`, `cairn_database_file_bytes` (the database file plus its
+  `-wal` file when WAL mode is on; a rollback journal is not counted),
   `cairn_shares_with_data`, `cairn_shares_near_quota` (≥90%), `cairn_shares_over_quota`,
   `cairn_quota_default_bytes`, `cairn_audit_rows`, `cairn_up`, `cairn_uptime_seconds`.
 
