@@ -365,6 +365,21 @@ final class SyncTests: XCTestCase {
     XCTAssertEqual(library.automaticSyncResults[""], library.syncMessage)
   }
 
+  func testTrashActionDuringUploadSurvivesBaselineAdvance() throws {
+    let state = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: state) }
+    let transition = SyncFileAction.Transition(from: UUID(), to: UUID())
+    try JSONEncoder().encode(transition.from).write(to: state.appending(path: "applied.json"))
+    try JSONEncoder().encode(transition).write(to: state.appending(path: "upload-transition.json"))
+    try SyncFileAction.record(in: state, from: "Note.md", to: nil)
+    let base = [SyncRevision(fileID: UUID(), path: "Note.md", bytes: Data())]
+    let afterUpload = try SyncFileAction.read(in: state, baseline: transition.to, base: base, local: [:])
+    XCTAssertEqual(afterUpload.0, ["Note.md"])
+    let later = try SyncFileAction.read(in: state, baseline: UUID(), base: base, local: [:])
+    XCTAssertTrue(later.0.isEmpty)
+  }
+
   @MainActor func testPairingStorage() throws {
     let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     let moved = root.appendingPathExtension("moved")

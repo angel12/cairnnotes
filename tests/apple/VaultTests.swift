@@ -564,6 +564,26 @@ final class VaultTests: XCTestCase {
     XCTAssertFalse(library.dirty)
   }
 
+  @MainActor func testOpenDraftAfterSyncIndexFindsMissingOriginal() async throws {
+    let disk = try fixture()
+    // The workspace opens the standard vault recovery directory.
+    let vault = VaultDisk(root: disk.root)
+    let path = "Welcome.md"
+    let file = try vault.file(path)
+    try vault.checkpoint("unfinished note", path: path, original: file.read())
+    try FileManager.default.removeItem(at: file.url)
+    let library = Library()
+    library.root = disk.root
+    library.index = try VaultIndex(vault, recoverDrafts: false)
+    XCTAssertNil(library.index.text[path])
+    library.openDraft(path)
+    for _ in 0..<100 where library.selection == nil { try await Task.sleep(for: .milliseconds(25)) }
+    let recovered = try XCTUnwrap(library.selection)
+    XCTAssertNotEqual(recovered, path)
+    XCTAssertEqual(library.index.text[recovered], "unfinished note")
+    XCTAssertTrue(library.index.drafts.isEmpty)
+  }
+
   func testSyncIndexOnlyListsDraftsWithOutstandingEdits() throws {
     let disk = try fixture()
     let file = try disk.file("Welcome.md")

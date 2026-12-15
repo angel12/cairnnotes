@@ -96,6 +96,13 @@ import XCTest
     XCTAssertFalse(session.liveComposing)
   }
 
+  func testSnapshotTracksSelectedLineBetweenRemoteEdits() {
+    session.insert("heading\nselected line\nend")
+    session.liveSelection = NSRange(location: 10, length: 4)
+    XCTAssertTrue(session.applyLiveText("new heading\nselected line\nnew ending"))
+    XCTAssertEqual(session.liveSelection, NSRange(location: 14, length: 4))
+  }
+
   func testSnapshotKeepsTypingAtTheSameText() {
     session.insert("hello world")
     session.liveSelection = NSRange(location: 6, length: 0)

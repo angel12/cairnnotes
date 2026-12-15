@@ -34,6 +34,12 @@ struct SyncFileAction: Codable, Sendable {
   let baseline: UUID
   let from: String
   let to: String?
+  var nextBaseline: UUID? = nil
+
+  struct Transition: Codable {
+    let from: UUID
+    let to: UUID
+  }
 
   static func directory(root: URL, scope: String, pair: SyncPair, storage: URL? = nil) throws -> URL {
     let location =
@@ -48,8 +54,13 @@ struct SyncFileAction: Codable, Sendable {
   }
 
   static func record(in state: URL, from: String, to: String?) throws {
+    // Read the upload marker first. If it has already been retired, the
+    // baseline read below sees the committed revision.
+    let transitionURL = state.appending(path: "upload-transition.json")
+    let transition = try? JSONDecoder().decode(Transition.self, from: Data(contentsOf: transitionURL))
     let version = try JSONDecoder().decode(UUID.self, from: Data(contentsOf: state.appending(path: "applied.json")))
-    let item = Self(baseline: version, from: digest(from), to: to.map(digest))
+    let item = Self(baseline: version, from: digest(from), to: to.map(digest),
+      nextBaseline: transition?.from == version ? transition?.to : nil)
     try JSONEncoder().encode(item).write(to: state.appending(path: "action-" + item.from), options: .atomic)
   }
 
@@ -67,7 +78,7 @@ struct SyncFileAction: Codable, Sendable {
         let url = state.appending(path: "action-" + path)
         guard FileManager.default.fileExists(atPath: url.path) else { break }
         let action = try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
-        guard action.from == path, action.baseline == baseline else { break }
+        guard action.from == path, action.baseline == baseline || action.nextBaseline == baseline else { break }
         guard let next = action.to else { trashed.insert(file.path); break }
         if let destination = destinations[next] {
           moved[file.path] = destination
@@ -556,7 +567,18 @@ actor VaultSync {
     let lock = try acquire()
     defer { Darwin.close(lock) }
     try await archive.transport.checkOwnership()
-    if canInstallAutomatically != nil, hasPendingWork { return .deferred }
+    if canInstallAutomatically != nil, hasPendingWork {
+      throw VaultIssue("Review the interrupted sync in Private sync.")
+    }
+    let writesFiles = plan.local != plan.output
+    let transitionURL = state.appending(path: "upload-transition.json")
+    let trackActions = canInstallAutomatically != nil && plan.uploads && !writesFiles
+    if trackActions {
+      let from = try JSONDecoder().decode(UUID.self, from: Data(contentsOf: baseline))
+      let transition = SyncFileAction.Transition(from: from, to: plan.target)
+      try JSONEncoder().encode(transition).write(to: transitionURL, options: VaultDisk.privateWrite)
+    }
+    defer { if trackActions { try? FileManager.default.removeItem(at: transitionURL) } }
     guard try folder.scan() == plan.local else { throw NoteError.changed }
     try await refresh()
     guard archive.history.last?.id == plan.parent else { throw SyncFault.historyChanged }
@@ -571,7 +593,6 @@ actor VaultSync {
     } else {
       try await archive.transport.stagePart(nil)
     }
-    let writesFiles = plan.local != plan.output
     if writesFiles, let canInstallAutomatically, !(await canInstallAutomatically()) {
       return try deferInstall(plan)
     }

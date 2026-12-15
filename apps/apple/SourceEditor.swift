@@ -324,10 +324,25 @@ extension EditorSession {
       func mapped(_ offset: Int) -> Int {
         if offset < head { return offset }
         if offset >= NSMaxRange(range) { return offset + inserted - range.length }
+        // Separate changes above and below the caret can enclose an intact
+        // line. Follow that line when its location is unambiguous.
+        let source = storage.string as NSString
+        var start = 0, end = 0
+        source.getLineStart(&start, end: nil, contentsEnd: &end,
+          for: NSRange(location: offset, length: 0))
+        if end > start {
+          let line = source.substring(with: NSRange(location: start, length: end - start))
+          let destination = text as NSString
+          let first = destination.range(of: line, options: .literal)
+          if first.location != NSNotFound,
+            first == destination.range(of: line, options: [.backwards, .literal]) {
+            return first.location + min(offset - start, first.length)
+          }
+        }
         return head + min(offset - head, inserted)
       }
       let start = mapped(current.location)
-      return NSRange(location: start, length: mapped(NSMaxRange(current)) - start)
+      return NSRange(location: start, length: max(0, mapped(NSMaxRange(current)) - start))
     }()
     var anchor: (offset: Int, top: CGFloat)?
     if range.length > 0 || inserted > 0 {

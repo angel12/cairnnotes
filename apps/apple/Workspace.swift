@@ -373,6 +373,21 @@ enum VaultAction: String, Identifiable {
     index.drafts.removeAll { $0.path == path }
   }
 
+  func openDraft(_ path: String) {
+    guard !VaultIndex.isInk(path), index.text[path] == nil else {
+      navigate(path)
+      return
+    }
+    // The original can disappear or become unreadable between index refreshes.
+    // Recover the latest checkpoint when its owner opens the draft.
+    perform { disk in
+      var warnings: [String] = []
+      guard let draft = disk.drafts(warnings: &warnings).first(where: { $0.path == path })
+      else { throw NoteError.unavailable }
+      return try disk.recover(draft)
+    }
+  }
+
   func navigate(_ path: String, fragment: String? = nil) {
     let source = selection
     guard select(path) else { return }
@@ -439,7 +454,7 @@ struct Workspace: View {
             Section("Drafts") {
               ForEach(library.index.drafts, id: \.path) { draft in
                 Button {
-                  library.navigate(draft.path)
+                  library.openDraft(draft.path)
                 } label: {
                   pathLabel(draft.path, systemImage: "exclamationmark.arrow.circlepath")
                     .foregroundStyle(.orange)

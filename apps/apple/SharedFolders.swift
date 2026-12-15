@@ -218,6 +218,8 @@ extension Library {
             let openPath = selectionAtPreview.flatMap {
               $0.hasPrefix(prefix) ? String($0.dropFirst(prefix.count)) : nil
             }
+            let previousIncoming = incomingNote
+            var stagedIncoming: Data?
             let result = try await client.apply(preview.plan, openPath: openPath) {
               guard allowed(), self.canSync(vault), self.selection == selectionAtPreview, self.revision == current,
                 self.syncGeneration == generation, SavedPair.generation == snapshot
@@ -229,9 +231,14 @@ extension Library {
                   let prior = self.incomingNote
                   let original = prior?.path == path && prior?.after == before ? prior?.before : nil
                   self.incomingNote = (path, original ?? before, after)
+                  stagedIncoming = after
                 }
               }
               return true
+            }
+            if result == .deferred, let stagedIncoming, incomingNote?.after == stagedIncoming,
+              root == vault, selection == selectionAtPreview {
+              incomingNote = previousIncoming
             }
             if result == .installed {
               let prefix = entry.folder.isEmpty ? "" : entry.folder + "/"
