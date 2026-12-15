@@ -97,6 +97,31 @@ final class InkAuthoringTests: XCTestCase {
     XCTAssertEqual(reset.current.page.editorSize, InkDocument.Page.standard)
   }
 
+  func testInspectorAcceptsEveryApplePaperTemplate() throws {
+    var page = InkDocument.Page.blank()
+    for template in InkDocument.Paper.allCases {
+      page.paperTemplate = template
+      let bytes = try InkDocument(pages: [page]).encoded()
+      XCTAssertNoThrow(try inspectInk(data: bytes), template.rawValue)
+    }
+  }
+
+  @MainActor func testImportedCanvasWithStaleBoundsCannotHideInk() throws {
+    let disk = try vault()
+    var page = InkDocument.Page.blank()
+    page.infiniteCanvas = true
+    var stroke = try InkExperiment.document(InkExperiment.drawing()).pages[0].strokes[0]
+    stroke.transform[4] -= 500
+    page.strokes = [stroke]
+    let document = InkDocument(pages: [page])
+    let session = InkSession(
+      disk: disk, path: path, bytes: try document.encoded(), document: document, index: 0)
+    session.setInfiniteCanvas(false)
+    XCTAssertNotNil(session.issue)
+    XCTAssertEqual(session.current.page, page)
+    XCTAssertFalse(session.dirty)
+  }
+
   @MainActor func testCanvasExpandsForTransformedInk() throws {
     let session = try editor(vault())
     session.setInfiniteCanvas(true)

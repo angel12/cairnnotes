@@ -18,6 +18,8 @@ struct Page {
     id: String,
     width: f64,
     height: f64,
+    #[serde(rename = "paperTemplate")]
+    paper_template: Option<String>,
     #[serde(rename = "infiniteCanvas")]
     infinite_canvas: Option<bool>,
     #[serde(rename = "canvasLeft")]
@@ -218,6 +220,20 @@ fn inspect(data: &[u8]) -> Result<String, Failure> {
     let mut text = Vec::new();
     for page in document.pages {
         register(page.id)?;
+        if !matches!(
+            page.paper_template.as_deref(),
+            None | Some(
+                "blank"
+                    | "narrowRuled"
+                    | "ruled"
+                    | "wideRuled"
+                    | "smallGraph"
+                    | "graph"
+                    | "largeGraph"
+            )
+        ) {
+            return Err(invalid("Unsupported paper template"));
+        }
         let left = page.canvas_left.unwrap_or_default();
         let top = page.canvas_top.unwrap_or_default();
         let right = left + page.width;
@@ -850,6 +866,13 @@ mod tests {
         doc["pages"][0]["infiniteCanvas"] = json!(true);
         assert!(inspect(&serde_json::to_vec(&doc).unwrap()).is_ok());
         doc["pages"][0]["pins"][0]["x"] = json!(-257);
+        assert!(inspect(&serde_json::to_vec(&doc).unwrap()).is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_paper_templates() {
+        let mut doc: Value = serde_json::from_slice(SAMPLE).unwrap();
+        doc["pages"][0]["paperTemplate"] = json!("unknown");
         assert!(inspect(&serde_json::to_vec(&doc).unwrap()).is_err());
     }
 

@@ -288,12 +288,13 @@ private final class InkCheckpoint: @unchecked Sendable {
     let size = InkDocument.Page.standard
     if !enabled {
       do {
+        let target = CGRect(origin: .zero, size: size)
         for stroke in page.strokes {
           let rect = try stroke.pencilStroke().renderBounds
-          if (page.bounds.minX < 0 && rect.minX < 0) || (page.bounds.minY < 0 && rect.minY < 0)
-            || (page.bounds.maxX > size.width && rect.maxX > size.width)
-            || (page.bounds.maxY > size.height && rect.maxY > size.height)
-          {
+          // An imported canvas can have ink beyond its recorded bounds. Fixed pages
+          // already clip strokes at their edges, so only protect the visible portion.
+          let ink = page.isInfinite ? rect : rect.intersection(page.bounds)
+          if !ink.isNull && !target.contains(ink) {
             throw InkError.limit("Move ink inside the default page before resizing.")
           }
         }
