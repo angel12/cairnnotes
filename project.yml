@@ -9,6 +9,7 @@ settings:
     "OTHER_LDFLAGS[sdk=macosx*]": "$(SRCROOT)/target/debug/libcairn.a"
     "OTHER_LDFLAGS[sdk=iphonesimulator*]": "$(SRCROOT)/target/aarch64-apple-ios-sim/debug/libcairn.a"
     "OTHER_LDFLAGS[sdk=iphoneos*]": "$(SRCROOT)/target/aarch64-apple-ios/debug/libcairn.a"
+    INFOPLIST_KEY_NSLocalNetworkUsageDescription: Connect to your Cairn sync server on the local network.
     INFOPLIST_KEY_UILaunchScreen_Generation: YES
     INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
     INFOPLIST_KEY_UIRequiresFullScreen: NO
@@ -48,6 +49,7 @@ targets:
       properties:
         UIBackgroundModes: [fetch]
         BGTaskSchedulerPermittedIdentifiers: [com.cairnnotes.phasezero.refresh]
+        NSLocalNetworkUsageDescription: Connect to your Cairn sync server on the local network.
         NSCameraUsageDescription: Scan a Cairn pairing code to connect this device.
     settings:
       TARGETED_DEVICE_FAMILY: "1,2"

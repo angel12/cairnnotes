@@ -227,7 +227,7 @@ struct SyncSettings: View {
                   "Includes attachments, moves and notes you send to Trash in Cairn. First sync, conflicts and unexpected missing files require review."
                 )
               }
-              if saved.live == true && saved.pair.folderOnly == true {
+              if saved.live == true {
                 Toggle(
                   "Coedit open notes",
                   isOn: Binding(
@@ -237,7 +237,7 @@ struct SyncSettings: View {
                   TextField("Your cursor name", text: $collaborationName)
                 }
                 Text(
-                  "Editors share unsaved text and cursor positions with folder members while a note is open. Viewers only receive changes."
+                  "Editors share unsaved text and cursor positions with other connected devices while a note is open. Viewers only receive changes."
                 )
                 .font(.caption)
               }

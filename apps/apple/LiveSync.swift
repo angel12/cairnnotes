@@ -46,7 +46,7 @@ struct LiveCursor: Equatable {
   private var needsFullUpdate: Bool
   private let pair: SyncPair
   private let key: SymmetricKey
-  private let epoch: Int
+  private let epoch: Int?
   private let room: String
   private let cache: URL
   private let peer: String
@@ -68,13 +68,23 @@ struct LiveCursor: Equatable {
   let viewer: Bool
 
   init(
-    pair: SyncPair, report: Membership, version: UUID, file: SyncRevision, state: URL,
+    pair: SyncPair, report: Membership? = nil, privateAccess: PrivateSync.Access? = nil,
+    version: UUID, file: SyncRevision, state: URL,
     name: String, sessionID: UUID = UUID()
   ) throws {
     try pair.validate()
-    guard let secret = try pair.keys(report).last,
-      let text = String(data: file.bytes, encoding: .utf8)
-    else { throw SyncFault.invalidConfiguration }
+    guard let text = String(data: file.bytes, encoding: .utf8) else { throw SyncFault.invalidConfiguration }
+    if pair.folderOnly == true {
+      guard let report, let secret = try pair.keys(report).last else { throw SyncFault.invalidConfiguration }
+      viewer = report.role != "editor" && report.role != "owner"
+      epoch = report.epoch
+      key = SymmetricKey(data: secret)
+    } else {
+      guard report == nil, let privateAccess else { throw SyncFault.invalidConfiguration }
+      viewer = privateAccess == .viewer
+      epoch = nil
+      key = LiveHistory.privateKey(pair)
+    }
     self.peer = sessionID.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     self.pair = pair
     self.fileID = file.fileID
@@ -82,9 +92,6 @@ struct LiveCursor: Equatable {
     installed = file.bytes
     needsFullUpdate = file.document != nil
     self.name = String(name.prefix(32))
-    viewer = report.role != "editor" && report.role != "owner"
-    epoch = report.epoch
-    key = SymmetricKey(data: secret)
     room = LiveHistory.room(share: pair.share, key: key, file: file, version: version)
     cache = state.appending(path: "live-" + room)
     confirmed = try LiveHistory.replica(file, text: text)
@@ -129,8 +136,10 @@ struct LiveCursor: Equatable {
     request.httpMethod = body == nil ? "GET" : method
     request.httpBody = body
     request.setValue("Bearer " + pair.token, forHTTPHeaderField: "Authorization")
-    request.setValue("folder", forHTTPHeaderField: "X-Cairn-Scope")
-    request.setValue(String(epoch), forHTTPHeaderField: "X-Cairn-Epoch")
+    if let epoch {
+      request.setValue("folder", forHTTPHeaderField: "X-Cairn-Scope")
+      request.setValue(String(epoch), forHTTPHeaderField: "X-Cairn-Epoch")
+    }
     if json { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
     request.setValue("1", forHTTPHeaderField: "X-Cairn-Retention")
     request.setValue("2", forHTTPHeaderField: "X-Cairn-Live")
@@ -154,8 +163,10 @@ struct LiveCursor: Equatable {
     guard let url = parts?.url else { throw SyncFault.invalidConfiguration }
     var request = URLRequest(url: url, timeoutInterval: 8)
     request.setValue("Bearer " + pair.token, forHTTPHeaderField: "Authorization")
-    request.setValue("folder", forHTTPHeaderField: "X-Cairn-Scope")
-    request.setValue(String(epoch), forHTTPHeaderField: "X-Cairn-Epoch")
+    if let epoch {
+      request.setValue("folder", forHTTPHeaderField: "X-Cairn-Scope")
+      request.setValue(String(epoch), forHTTPHeaderField: "X-Cairn-Epoch")
+    }
     request.setValue("2", forHTTPHeaderField: "X-Cairn-Live")
     request.setValue("1", forHTTPHeaderField: "X-Cairn-Retention")
     let response: LiveWire.Reply?
@@ -325,6 +336,11 @@ struct LiveHistory: Sendable {
   let key: SymmetricKey
   let state: URL
   let version: UUID
+
+  static func privateKey(_ pair: SyncPair) -> SymmetricKey {
+    HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: pair.key), salt: Data(pair.share.utf8),
+      info: Data("cairn/private/live/v1".utf8), outputByteCount: 32)
+  }
 
   static func room(share: String, key: SymmetricKey, file: SyncRevision, version: UUID) -> String {
     let lineage = file.document?.lineage ?? version
