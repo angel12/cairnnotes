@@ -39,6 +39,7 @@ impl Events {
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 enum Command {
     Pull { after: u32 },
+    Ink { after: u32, peer: String },
     Append { body: String },
     Presence { peer: String, body: String },
 }
@@ -95,6 +96,15 @@ async fn dispatch(
 ) -> Result<Response, Status> {
     let state = State(server.clone());
     match cmd {
+        Command::Ink { after, peer } => {
+            super::ink::read(
+                state,
+                Path(room.clone()),
+                Query(super::ink::Cursor { peer, after }),
+                headers.clone(),
+            )
+            .await
+        }
         Command::Pull { after } => {
             live::read(
                 state,
@@ -167,7 +177,7 @@ async fn serve(
                 };
                 last_command = tokio::time::Instant::now();
                 let Ok(cmd) = serde_json::from_slice::<Command>(&bytes) else { break };
-                let pull = matches!(cmd, Command::Pull { .. });
+                let pull = matches!(cmd, Command::Pull { .. } | Command::Ink { .. });
                 if pull {
                     // Subscribe before reading so a commit during the read wakes us.
                     changes = server.events.changes.subscribe();

@@ -7,6 +7,7 @@ struct SavedPair: Codable, Equatable, Sendable {
   let folder: String
   var live: Bool?
   var coedit: Bool?
+  var inkPreview: Bool?
   var folderIdentity: String?
   var pendingToken: String?
 
@@ -142,6 +143,7 @@ struct SyncSettings: View {
   @AppStorage("syncInterval") private var syncInterval = 5
   @AppStorage("backgroundSync") private var backgroundSync = false
   @State private var enableLive = false
+  @State private var enableInk = false
   @State private var engine: VaultSync?
   @State private var preview: SyncPreview?
   @State private var selected: SyncPlan?
@@ -237,7 +239,18 @@ struct SyncSettings: View {
                   isOn: Binding(
                     get: { saved.coedit == true },
                     set: { setLive(true, coedit: $0) }))
-                if saved.coedit == true {
+                if saved.pair.folderOnly != true {
+                  Toggle("Live drawing previews", isOn: Binding(
+                    get: { saved.inkPreview == true },
+                    set: { if $0 { enableInk = true } else { setLive(true, ink: false) } }
+                  )).confirmationDialog("Share unsaved drawing strokes?", isPresented: $enableInk,
+                    titleVisibility: .visible) {
+                    Button("Enable live drawing previews") { setLive(true, ink: true) }
+                  } message: {
+                    Text("Authorized devices can see strokes you later undo or discard. The server sees timing and sizes. Enable this on each device to view previews. Viewers can only receive.")
+                  }
+                }
+                if saved.coedit == true || saved.pair.folderOnly != true {
                   TextField("Your cursor name", text: $collaborationName)
                 }
                 Text(
@@ -487,7 +500,7 @@ struct SyncSettings: View {
     message = "Preview to check access and changes"
   }
 
-  private func setLive(_ on: Bool, coedit: Bool = false) {
+  private func setLive(_ on: Bool, coedit: Bool? = nil, ink: Bool? = nil) {
     guard var entry = saved, let i = connections.firstIndex(of: entry) else { return }
     do {
       try entry.checkFolder(root)
@@ -495,7 +508,9 @@ struct SyncSettings: View {
         entry.folderIdentity = try SyncIdentity.account(root.appending(path: entry.folder))
       }
       entry.live = on
-      entry.coedit = on && coedit
+      entry.coedit = on && (coedit ?? entry.coedit ?? false)
+      entry.inkPreview = on && (ink ?? entry.inkPreview ?? false)
+      library.liveRevision = UUID()
       var updated = connections
       updated[i] = entry
       try SavedPair.store(root, replacing: connections, with: updated)

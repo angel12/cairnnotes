@@ -124,8 +124,8 @@ private final class InkCheckpoint: @unchecked Sendable {
   private let checkpointCache = InkCheckpoint()
   private var contentID = UUID()
   private var protectedID: UUID?
-  private let original: Data
-  private let base: String
+  private var original: Data
+  private var base: String
   @Published private(set) var current: State
   @Published private(set) var dirty: Bool
   @Published private(set) var canvasRevision = UUID()
@@ -134,16 +134,20 @@ private final class InkCheckpoint: @unchecked Sendable {
   @Published private(set) var saving = false
   private var undoStack: [State] = []
   private var redoStack: [State] = []
-  var canUndo: Bool { !undoStack.isEmpty }
-  var canRedo: Bool { !redoStack.isEmpty }
+  let together: InkTogether?
+  private var exchanging = false
+  @Published private(set) var closingTogether = false
+  var canUndo: Bool { together?.contributions.canUndo ?? !undoStack.isEmpty }
+  var canRedo: Bool { together?.contributions.canRedo ?? !redoStack.isEmpty }
   private var pending: Task<Void, Never>?
   private let queue = DispatchQueue(label: "Cairn.ink.checkpoints", qos: .userInitiated)
   private var revision = 0
 
   init(
     disk: VaultDisk, path: String, bytes: Data, document: InkDocument, index: Int,
-    draft: Draft? = nil
+    draft: Draft? = nil, together: InkTogether? = nil
   ) {
+    self.together = together
     self.disk = disk
     self.path = path
     recovered = draft != nil
@@ -158,7 +162,7 @@ private final class InkCheckpoint: @unchecked Sendable {
   func edit(resetCanvas: Bool = false, coalesce: Bool = false, _ change: (inout State) -> Void)
     -> Bool
   {
-    guard !saving else { return false }
+    guard !saving, !closingTogether else { return false }
     var candidate = current
     change(&candidate)
     do {
@@ -185,7 +189,18 @@ private final class InkCheckpoint: @unchecked Sendable {
       issue = error.localizedDescription
       return false
     }
-    if !coalesce { undoStack.append(current) }
+    if let together {
+      do {
+        try together.contributions.record(
+          from: current.document, to: candidate.document, index: current.index)
+      } catch {
+        issue =
+          "Draw together supports new pen and marker strokes. Use Undo to remove your own strokes."
+        return false
+      }
+    } else if !coalesce {
+      undoStack.append(current)
+    }
     if undoStack.count > 50 { undoStack.removeFirst() }
     redoStack.removeAll()
     current = candidate
@@ -244,6 +259,10 @@ private final class InkCheckpoint: @unchecked Sendable {
   }
 
   func undo() {
+    if let together {
+      stepTogether(together, redo: false)
+      return
+    }
     guard !saving, let prior = undoStack.popLast() else { return }
     redoStack.append(current)
     current = prior
@@ -251,6 +270,10 @@ private final class InkCheckpoint: @unchecked Sendable {
   }
 
   func redo() {
+    if let together {
+      stepTogether(together, redo: true)
+      return
+    }
     guard !saving, let next = redoStack.popLast() else { return }
     undoStack.append(current)
     current = next
@@ -263,11 +286,82 @@ private final class InkCheckpoint: @unchecked Sendable {
     revision += 1
   }
 
+  @Published var previewStatus = ""
+  private var publisher: InkPublisher?
+  private var preview: InkPreviewChannel?
+
+  func sharePreview() {
+    guard let entry = try? SavedPair.inkConnection(disk.root, path),
+      let channel = startPreview(refreshEvery: 128)
+    else { return }
+    let sender = InkPublisher(channel: channel)
+    publisher = sender
+    previewStatus = "Connecting preview…"
+    sender.start(entry: entry, root: disk.root, path: path, base: base) { [weak self] in
+      self?.previewStatus = $0
+    }
+  }
+
+  private var gestureStart: UUID?
+  private var settling: Task<Void, Never>?
+
+  func startPreview(refreshEvery: Int) -> InkPreviewChannel? {
+    guard together == nil, !recovered, !dirty, !saving, preview == nil else { return nil }
+    let channel = InkPreviewChannel(saved: current.document, base: base, refreshEvery: refreshEvery)
+    preview = channel
+    return channel
+  }
+
+  func beginPreviewGesture() {
+    guard preview != nil || together != nil else { return }
+    if settling != nil { finishPreviewGesture(cancelled: false) }
+    if gestureStart == nil { gestureStart = contentID }
+  }
+
+  // PencilKit can deliver its final drawing change after the recognizer ends.
+  // Coalesce callbacks from this event without delaying a subsequent gesture.
+  func settlePreviewGesture() {
+    guard gestureStart != nil else { return }
+    settling?.cancel()
+    settling = Task { [weak self] in
+      await Task.yield()
+      guard !Task.isCancelled else { return }
+      self?.finishPreviewGesture(cancelled: false)
+    }
+  }
+
+  func finishPreviewGesture(cancelled: Bool) {
+    settling?.cancel()
+    settling = nil
+    guard let start = gestureStart else { return }
+    gestureStart = nil
+    if cancelled {
+      stopPreview()
+    } else if start != contentID {
+      preview?.submit(current.document)
+    }
+  }
+
+  func stopPreview(saved: String? = nil) {
+    publisher?.stop(saved: saved)
+    publisher = nil
+    previewStatus = ""
+    settling?.cancel()
+    settling = nil
+    preview?.finish()
+    preview = nil
+    gestureStart = nil
+  }
+
   private func changed(_ reset: Bool) {
+    if gestureStart == nil { preview?.submit(current.document) }
     if reset { canvasRevision = UUID() }
     contentID = UUID()
     dirty = true
     status = "Unsaved"
+    if let together {
+      previewStatus = together.paused ? "Sharing paused · Local changes" : "Changes pending"
+    }
     cancel()
     let token = revision
     let delay = current.document.encodingBound() > 4 * 1024 * 1024 ? 800 : 350
@@ -340,12 +434,15 @@ private final class InkCheckpoint: @unchecked Sendable {
   }
 
   func discard() throws {
+    guard together == nil else { throw InkError.unsupported }
+    stopPreview()
     cancel()
     try queue.sync { try disk.clear(path) }
     dirty = false
   }
 
   func save() async throws -> String {
+    guard together == nil else { throw InkError.unsupported }
     guard !saving else { throw VaultIssue("Already saving.") }
     try SavedPair.requireInkAccess(disk.root, path: path)
     try prepareCanvas?()
@@ -356,7 +453,7 @@ private final class InkCheckpoint: @unchecked Sendable {
     }
     cancel()
     let document = current.document
-    let result: String = try await withCheckedThrowingContinuation { continuation in
+    let result: (String, String) = try await withCheckedThrowingContinuation { continuation in
       queue.async { [disk, original, path, base, checkpointCache, contentID] in
         continuation.resume(
           with: Result {
@@ -364,11 +461,156 @@ private final class InkCheckpoint: @unchecked Sendable {
               contentID, disk: disk, path: path, base: base, original: original, document: document)
             let target = try disk.saveInk(path: path, base: base, bytes: data)
             try disk.clear(path)
-            return target
+            return (target, VaultDisk.digest(data))
           })
       }
     }
+    stopPreview(saved: result.0 == path ? result.1 : nil)
     dirty = false
-    return result
+    return result.0
+  }
+}
+
+/// One explicit, durable session. The ordinary preview publisher never runs
+/// alongside it. Only this editor's own additions enter its undo history.
+@MainActor final class InkTogether {
+  let engine: VaultSync
+  var installed: VaultSync.Drawing
+  var awaitingCanvas: VaultSync.Drawing?
+  var paused = false
+  var contributions = InkContributions()
+  let generation: UUID
+
+  let presence: InkPresence
+
+  init(engine: VaultSync, installed: VaultSync.Drawing, generation: UUID, pair: SyncPair) throws {
+    presence = try InkPresence(
+      pair: pair, file: installed.file,
+      name: UserDefaults.standard.string(forKey: "collaborationName") ?? "")
+    self.engine = engine
+    self.installed = installed
+    self.generation = generation
+  }
+}
+
+extension InkSession {
+  private func stepTogether(_ shared: InkTogether, redo: Bool) {
+    guard !saving, gestureStart == nil else { return }
+    var next = shared.contributions
+    guard let page = next.step(redo: redo),
+      let index = current.document.pages.firstIndex(where: { $0.id == page })
+    else { return }
+    do {
+      let result = try next.applying(to: current.document)
+      _ = try writeInk(original: original, edited: result.encoded())
+      shared.contributions = next
+      current = State(document: result, index: index)
+      changed(true)
+    } catch { issue = error.localizedDescription }
+  }
+
+  func exchangeTogether() async throws {
+    guard let shared = together, !exchanging, !saving, gestureStart == nil else { return }
+    guard shared.generation == SavedPair.generation else { throw SyncFault.historyChanged }
+    exchanging = true
+    defer { exchanging = false }
+    if shared.awaitingCanvas == nil {
+      let changes = dirty ? shared.contributions : nil
+      if dirty {
+        // Protect exactly the revision being published. New input may arrive
+        // during encoding and will be rebased after the response.
+        let sent = contentID
+        let protect = checkpoint()
+        if sent != protectedID {
+          try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
+            queue.async { done.resume(with: Result { try protect() }) }
+          }
+          if sent == contentID { protectedID = sent }
+        }
+        guard shared.generation == SavedPair.generation else { throw SyncFault.historyChanged }
+        previewStatus = "Sharing changes…"
+      }
+      let next = try await shared.engine.exchangeDrawing(shared.installed, changes: changes)
+      if next.version == shared.installed.version && changes == nil { return }
+      shared.awaitingCanvas = next
+    }
+    guard let received = shared.awaitingCanvas else { return }
+
+    // Never reset PencilKit underneath an active gesture. The Mac canvas
+    // also uses prepareCanvas to reject a reset while the pointer is down.
+    while true {
+      try Task.checkCancellation()
+      if gestureStart == nil {
+        do {
+          try prepareCanvas?()
+          break
+        } catch is VaultIssue {}
+      }
+      try await Task.sleep(for: .milliseconds(32))
+    }
+    defer { resumeCanvas?() }
+    let integrated = try shared.contributions.applying(to: received.document)
+    let needsRender = integrated != current.document
+    let previousIndex = current.index
+    cancel()
+    original = received.bytes
+    base = VaultDisk.digest(original)
+    shared.installed = received
+    shared.awaitingCanvas = nil
+    current = State(document: integrated, index: previousIndex)
+    if integrated != received.document {
+      changed(needsRender)
+    } else {
+      if needsRender { canvasRevision = UUID() }
+      contentID = UUID()
+      protectedID = nil
+      if dirty { try queue.sync { try disk.clear(path) } }
+      dirty = false
+      status = "Saved and synced"
+      previewStatus = "Drawing together"
+    }
+  }
+
+  func runTogether() async {
+    guard let together else { return }
+    together.paused = false
+    previewStatus = "Drawing together"
+    while !Task.isCancelled && !closingTogether {
+      do {
+        try await exchangeTogether()
+        if !dirty { previewStatus = "Drawing together" }
+      } catch SyncFault.busy {
+        // A parallel upload won the conditional commit.
+      } catch is URLError {
+        previewStatus = "Offline · Retrying"
+      } catch {
+        guard !Task.isCancelled else { return }
+        together.paused = true
+        previewStatus = "Sharing paused · Close and sync"
+        issue = error.localizedDescription
+        return
+      }
+      do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+    }
+  }
+
+  func finishTogether() async throws {
+    guard together != nil, !closingTogether else { throw SyncFault.busy }
+    try prepareCanvas?()
+    finishPreviewGesture(cancelled: false)
+    closingTogether = true
+    defer { resumeCanvas?() }
+    do {
+      while exchanging { try await Task.sleep(for: .milliseconds(30)) }
+      if together?.awaitingCanvas != nil { try await exchangeTogether() }
+      if dirty { try await exchangeTogether() }
+      guard !dirty else { throw SyncFault.busy }
+    } catch {
+      closingTogether = false
+      // A failed final exchange can always fall back to a protected draft.
+      // Only errors from preparing the canvas require finishing a gesture.
+      if error is VaultIssue { throw SyncFault.historyChanged }
+      throw error
+    }
   }
 }

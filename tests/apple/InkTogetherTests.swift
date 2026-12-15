@@ -1,0 +1,203 @@
+import CryptoKit
+import XCTest
+
+@testable import Cairn
+
+final class InkTogetherTests: XCTestCase {
+  func testReplayUndoCollisionAndUnsupportedEdits() throws {
+    let fixture = try InkExperiment.document(InkExperiment.drawing())
+    let saved = InkDocument(pages: [.blank(), .blank()])
+    var local = saved
+    let pen = fixture.pages[0].strokes[0]
+    let marker = fixture.pages[0].strokes[1]
+    local.pages[1].strokes.append(pen)
+    var mine = InkContributions()
+    try mine.record(from: saved, to: local, index: 1)
+    var peer = saved
+    peer.pages[1].strokes.append(marker)
+    let both = try mine.applying(to: peer)
+    XCTAssertEqual(both.pages[1].strokes, [marker, pen])
+    XCTAssertEqual(try mine.applying(to: both), both)
+    XCTAssertEqual(mine.step(redo: false), saved.pages[1].id)
+    XCTAssertEqual(try mine.applying(to: both), peer)
+    XCTAssertEqual(mine.step(redo: true), saved.pages[1].id)
+    XCTAssertEqual(try mine.applying(to: peer), both)
+    var collision = local
+    collision.pages[1].strokes[0].transform[4] += 10
+    XCTAssertThrowsError(try mine.applying(to: collision))
+    XCTAssertThrowsError(try mine.record(from: local, to: collision, index: 1))
+    XCTAssertThrowsError(try mine.record(from: local, to: saved, index: 1))
+    var edited = local
+    edited.pages[0].height += 2
+    edited.pages[1].strokes.append(marker)
+    XCTAssertThrowsError(try mine.record(from: local, to: edited, index: 1))
+  }
+
+  @MainActor func testTransientCursorIsolationAndExpiry() throws {
+    let pair = SyncPair(
+      server: URL(string: "http://127.0.0.1:1")!, share: String(repeating: "a", count: 32),
+      token: String(repeating: "b", count: 64), key: Data(repeating: 42, count: 32))
+    let file = UUID()
+    let writer = try InkPresence(pair: pair, file: file, name: "  River\n")
+    let reader = try InkPresence(pair: pair, file: file, name: "")
+    let other = try InkPresence(pair: pair, file: UUID(), name: "")
+    let pages: [InkDocument.Page] = [.blank(), .blank()]
+    for i in 0..<5000 {
+      writer.move(CGPoint(x: i % 300, y: i % 400), on: pages[0], marker: true)
+    }
+    var moving = writer.local
+    moving.sequence = 1
+    XCTAssertEqual(moving.name, "River")
+    XCTAssertLessThanOrEqual(moving.points.count, 96)
+    XCTAssertEqual(moving.points.last, CGPoint(x: 199, y: 199))
+    let first = try writer.seal(moving)
+    XCTAssertLessThanOrEqual(first.utf8.count, 8192)
+    var bad = try XCTUnwrap(Data(base64Encoded: first))
+    bad[30] ^= 1
+    reader.receive([bad.base64EncodedString()], pages: pages)
+    writer.receive([first], pages: pages)
+    other.receive([first], pages: pages)
+    XCTAssertTrue(reader.peers.isEmpty && writer.peers.isEmpty && other.peers.isEmpty)
+    let now = ContinuousClock.now
+    reader.receive([first], pages: pages, now: now)
+    XCTAssertEqual(reader.peers, [moving])
+    writer.lift()
+    XCTAssertEqual(writer.local.points.count, 1)
+    XCTAssertFalse(writer.local.drawing)
+    writer.move(CGPoint(x: 88, y: 99), on: pages[1], marker: false, contact: false)
+    var hover = writer.local
+    hover.sequence = 4
+    let newest = try writer.seal(hover)
+    reader.receive([newest, first], pages: pages, now: now)
+    XCTAssertEqual(reader.peers, [hover])
+    var invalid = hover
+    invalid.sequence = 5
+    invalid.points = [CGPoint(x: -1, y: 20)]
+    reader.receive([try writer.seal(invalid)], pages: pages, now: now)
+    XCTAssertEqual(reader.peers, [hover])
+    reader.receive([newest], pages: pages, now: now.advanced(by: .seconds(3)))
+    XCTAssertTrue(try XCTUnwrap(reader.peers.first).points.isEmpty)
+    reader.expire(now: now.advanced(by: .seconds(10)))
+    XCTAssertTrue(reader.peers.isEmpty)
+    writer.lift(cancelled: true)
+    XCTAssertTrue(writer.local.points.isEmpty)
+  }
+
+  @MainActor func testDrawTogether() async throws {
+    let env = ProcessInfo.processInfo.environment
+    let config = (env["CAIRN_TEST_PAIR"] ?? "").components(separatedBy: ":")
+    let ink = (env["CAIRN_INK_PAIR"] ?? "").components(separatedBy: ":")
+    guard config.count >= 4, ink.count == 2 else { throw XCTSkip("Use scripts/roundtrip.sh") }
+    let pair = SyncPair(
+      server: try XCTUnwrap(URL(string: "http://127.0.0.1:" + config[0])),
+      share: ink[0], token: ink[1], key: Data(SHA256.hash(data: Data(config[3].utf8))))
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let folder = root.appending(path: "Vault")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let disk = VaultDisk(root: folder, recoveryRoot: root.appending(path: "drafts"))
+    let path = "Shared.cairnink"
+    let url = folder.appending(path: path)
+    let other = folder.appending(path: "Other.md")
+    let engine = try VaultSync(
+      root: folder, scope: "", pair: pair, storage: root.appending(path: "sync"))
+    let deadline = ContinuousClock.now.advanced(by: .seconds(75))
+    #if os(macOS)
+      try disk.createInk(path)
+      try Data("baseline".utf8).write(to: other)
+      try await engine.apply(engine.preview().plan)
+    #else
+      while ContinuousClock.now < deadline {
+        let preview = try await engine.preview()
+        if preview.plan.output[path] != nil, !preview.plan.uploads {
+          try await engine.apply(preview.plan)
+          break
+        }
+        try await Task.sleep(for: .milliseconds(100))
+      }
+    #endif
+    let bytes = try Data(contentsOf: url)
+    let initial = try await engine.joinDrawing(path: path, bytes: bytes)
+    let shared = try InkTogether(
+      engine: engine, installed: initial, generation: SavedPair.generation, pair: pair)
+    let presence = shared.presence
+    let page = initial.document.pages[0]
+    presence.move(CGPoint(x: 17, y: 23), on: page, marker: true)
+    while presence.peers.isEmpty && ContinuousClock.now < deadline {
+      try await presence.tick(page: page, pages: initial.document.pages)
+      try await Task.sleep(for: .milliseconds(60))
+    }
+    let remote = try XCTUnwrap(presence.peers.first)
+    XCTAssertTrue(remote.drawing && remote.marker)
+    XCTAssertEqual(remote.points, [CGPoint(x: 17, y: 23)])
+    XCTAssertNotEqual(remote.id, presence.local.id)
+    XCTAssertEqual(try Data(contentsOf: url), bytes)
+    let session = InkSession(
+      disk: disk, path: path, bytes: bytes, document: initial.document,
+      index: 0, together: shared)
+    XCTAssertNil(session.startPreview(refreshEvery: 3))
+    XCTAssertThrowsError(try session.discard())
+    let samples = try InkExperiment.document(InkExperiment.drawing()).pages[0].strokes
+    func draw(_ name: String, marker: Bool = false) {
+      var item = samples[marker ? 1 : 0]
+      item.id = name
+      XCTAssertTrue(session.edit { $0.page.strokes.append(item) })
+    }
+    func ids() -> [String] { session.current.page.strokes.map(\.id) }
+    func awaitStrokes(_ expected: Set<String>) async throws {
+      while ContinuousClock.now < deadline {
+        do { try await session.exchangeTogether() } catch SyncFault.busy {}
+        if !session.dirty && Set(ids()) == expected && ids().count == expected.count { return }
+        try await Task.sleep(for: .milliseconds(80))
+      }
+      XCTFail("Did not converge. Got \(ids()), expected \(expected)")
+      throw SyncFault.historyChanged
+    }
+    #if os(macOS)
+      try Data("local only".utf8).write(to: other)
+      draw("mac")
+      try await awaitStrokes(["mac", "ipad", "ready"])
+      session.undo()
+      XCTAssertFalse(session.canUndo)
+      XCTAssertFalse(ids().contains("mac"))
+      try await awaitStrokes(["ipad", "ready", "ack"])
+      session.redo()
+    #else
+      draw("ipad", marker: true)
+      // An input callback during the response must survive integration and
+      // publish on the next pass, even when both authors are sending.
+      session.prepareCanvas = {
+        guard
+          shared.awaitingCanvas?.document.pages[0].strokes.contains(where: { $0.id == "mac" })
+            == true
+        else { return }
+        session.prepareCanvas = nil
+        draw("ready")
+      }
+      try await awaitStrokes(["ipad", "ready"])
+      draw("ack")
+    #endif
+    try await awaitStrokes(["mac", "ipad", "ready", "ack"])
+    XCTAssertEqual(ids(), ["ipad", "ready", "ack", "mac"])
+    XCTAssertNotNil(session.current.page.strokes.first?.mask)
+    XCTAssertEqual(try InkDocument.read(Data(contentsOf: url)), session.current.document)
+    XCTAssertFalse(session.dirty)
+    XCTAssertTrue(try VaultIndex(disk).drafts.isEmpty)
+    let final = try await engine.liveBase(path: path)
+    XCTAssertEqual(final?.1.bytes, try Data(contentsOf: url))
+    #if os(macOS)
+      XCTAssertEqual(try Data(contentsOf: other), Data("local only".utf8))
+    #else
+      XCTAssertEqual(try Data(contentsOf: other), Data("baseline".utf8))
+    #endif
+    try await session.finishTogether()
+    // An outside edit must win the disk comparison even if another stroke
+    // would otherwise be valid.
+    try bytes.write(to: url)
+    do {
+      _ = try await engine.exchangeDrawing(shared.installed, changes: shared.contributions)
+      XCTFail("Overwrote external edit")
+    } catch NoteError.changed {}
+    XCTAssertEqual(try Data(contentsOf: url), bytes)
+  }
+}

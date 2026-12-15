@@ -12,4 +12,4 @@ if [[ ${CAIRN_RESTORE_ONLY:-} == 1 ]]; then
   platform+=( "-only-testing:$suite/SyncTests/testVaultSync" )
 fi
 xcodebuild -project Cairn.xcodeproj -configuration Debug "${platform[@]}" "CAIRN_RELAY_URL=${CAIRN_RELAY_URL:-}" \
-  "CAIRN_PAIR_CONFIG=${CAIRN_PAIR_CONFIG:-}" test
+  "CAIRN_PAIR_CONFIG=${CAIRN_PAIR_CONFIG:-}" "CAIRN_INK_CONFIG=${CAIRN_INK_CONFIG:-}" test

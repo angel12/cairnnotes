@@ -116,6 +116,11 @@
         ScrollView([.horizontal, .vertical]) {
           paper.scaleEffect(scale, anchor: .topLeading)
             .frame(width: page.width * scale, height: page.height * scale, alignment: .topLeading)
+            .overlay {
+              if let presence = session.together?.presence {
+                InkPeerOverlay(presence: presence, page: page.id, scale: scale)
+              }
+            }
             .frame(minWidth: geo.size.width, minHeight: geo.size.height)
         }.id(page.id)
           .overlay(alignment: .bottomTrailing) {
@@ -129,7 +134,12 @@
       .onAppear {
         session.prepareCanvas = { [weak pointer = pointer] in try pointer?.requireFinished() }
       }
-      .onChange(of: dragging) { _, active in if !active { pointer.clear() } }
+      .onChange(of: dragging) { _, active in
+        if !active {
+          pointer.clear()
+          session.together?.presence.lift()
+        }
+      }
       .onChange(of: page.id) { _, _ in
         pointer.clear()
         patches.removeAll()
@@ -190,12 +200,24 @@
           }
         }
       }.frame(width: page.width, height: page.height).clipped().contentShape(Rectangle())
+        .onContinuousHover { phase in
+          guard !dragging, let presence = session.together?.presence else { return }
+          switch phase {
+          case .active(let point):
+            presence.move(point, on: page, marker: mode == .marker, contact: false)
+          case .ended: presence.lift(cancelled: true)
+          }
+        }
         .gesture(
           DragGesture(minimumDistance: 0).updating($dragging) { _, active, _ in active = true }
             .onChanged { event in
               pointer.append(clamp(event.location))
+              session.together?.presence.move(event.location, on: page, marker: mode == .marker)
             }.onEnded { event in
-              defer { pointer.clear() }
+              defer {
+                pointer.clear()
+                session.together?.presence.lift()
+              }
               finish(event.startLocation, clamp(event.location))
             })
     }

@@ -101,6 +101,7 @@ schemes:
       environmentVariables:
         CAIRN_RELAY: "$(CAIRN_RELAY_URL)"
         CAIRN_TEST_PAIR: "$(CAIRN_PAIR_CONFIG)"
+        CAIRN_INK_PAIR: "$(CAIRN_INK_CONFIG)"
       targets: [MacTests]
   CairnMobile:
     build:
@@ -112,4 +113,5 @@ schemes:
       environmentVariables:
         CAIRN_RELAY: "$(CAIRN_RELAY_URL)"
         CAIRN_TEST_PAIR: "$(CAIRN_PAIR_CONFIG)"
+        CAIRN_INK_PAIR: "$(CAIRN_INK_CONFIG)"
       targets: [MobileTests]

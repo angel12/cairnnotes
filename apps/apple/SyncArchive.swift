@@ -8,12 +8,13 @@ struct SyncVersion: Identifiable, Codable, Sendable {
   let manifest: [Data]
   struct Checkpoint: Codable, Sendable { let base: String }
   var checkpoint: Checkpoint? = nil
+  var inkFile: UUID? = nil
 }
 
 /// Only a committed manifest can expose a file. Parts from interrupted uploads
 /// stay reusable on the next attempt and are never interpreted as user paths.
 struct SyncArchive: Sendable {
-  private struct Entry: Codable {
+  private struct Entry: Codable, Equatable {
     let id: UUID
     let path: String
     let parts: [Data]
@@ -137,13 +138,50 @@ struct SyncArchive: Sendable {
       }
       entries.append(entry)
     }
+    try await commit(entries, id: id, parent: parent, checkpointStart: checkpoint ? start : nil)
+  }
+
+  private func manifest(_ version: SyncVersion) async throws -> [Entry] {
+    try JSONDecoder().decode([Entry].self, from: await read(version.manifest))
+  }
+
+  /// Advancing the local baseline is safe only if all other manifest entries
+  /// are unchanged. A restore or ordinary snapshot ends the drawing session.
+  func inkHead(from applied: UUID, file: UUID) async throws -> UUID {
+    guard let index = history.firstIndex(where: { $0.id == applied }), let head = history.last,
+      history.dropFirst(index + 1).allSatisfy({ $0.inkFile == file })
+    else { throw SyncFault.historyChanged }
+    if applied != head.id {
+      let before = try await manifest(history[index]).filter { $0.id != file }
+      let after = try await manifest(head).filter { $0.id != file }
+      guard before == after else { throw SyncFault.historyChanged }
+    }
+    return head.id
+  }
+
+  mutating func publishInk(_ bytes: Data, file: UUID, parent: UUID) async throws -> UUID {
+    guard let head = history.last, head.id == parent else { throw SyncFault.historyChanged }
+    var entries = try await manifest(head)
+    guard let i = entries.firstIndex(where: { $0.id == file }), entries[i].replica == nil else {
+      throw SyncFault.historyChanged
+    }
+    let parts = try await upload(bytes)
+    entries[i] = Entry(id: file, path: entries[i].path, parts: parts)
+    let id = UUID()
+    try await commit(entries, id: id, parent: parent, inkFile: file)
+    return id
+  }
+
+  private mutating func commit(_ entries: [Entry], id: UUID, parent: UUID?,
+    checkpointStart: Int? = nil, inkFile: UUID? = nil) async throws {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
     let hashes = try await upload(encoder.encode(entries))
     guard history.last?.id == parent else { throw SyncFault.historyChanged }
     try await transport.stagePart(nil)
     var version = SyncVersion(id: id, date: Date(), parent: parent, manifest: hashes)
-    if checkpoint {
+    version.inkFile = inkFile
+    if let start = checkpointStart {
       version.checkpoint = SyncVersion.Checkpoint(base: try await transport.operationID(at: start))
     }
     try await transport.publish(

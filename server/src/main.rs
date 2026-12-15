@@ -2,6 +2,7 @@
 mod access;
 mod admin;
 mod backup;
+mod ink;
 mod live;
 mod membership;
 mod operations;
@@ -115,6 +116,7 @@ struct Server {
     config: std::path::PathBuf,
     grants: Mutex<Option<(Stamp, Arc<Vec<Grant>>)>>,
     db: Mutex<Connection>,
+    ink: ink::Store,
     presence: live::Presence,
     events: socket::Events,
 }
@@ -175,6 +177,7 @@ impl Server {
             config,
             grants: Mutex::new(None),
             db: Mutex::new(db),
+            ink: ink::Store::default(),
             presence: live::Presence::default(),
             events: socket::Events::new(),
         }
@@ -611,6 +614,10 @@ fn limited_router(server: Arc<Server>, slots: Arc<tokio::sync::Semaphore>) -> Ro
             "/v1/shares/{share}/live/{room}/socket",
             get(socket::upgrade),
         )
+        .route(
+            "/v1/shares/{share}/live/{room}/ink",
+            get(ink::read).put(ink::write),
+        )
         .route("/v1/shares/{share}/next/{cursor}", get(next))
         .route(
             "/v1/shares/{share}/live/{room}",
@@ -710,7 +717,16 @@ async fn serve(
     initialize(&db)?;
     let monitoring = operations::routes(db_path.clone())?;
     let console = web::routes(db_path, config.clone())?;
-    let app = router(Arc::new(Server::new(config, db)))
+    let server = Arc::new(Server::new(config, db));
+    let sweep = Arc::downgrade(&server);
+    tokio::spawn(async move {
+        while let Some(server) = sweep.upgrade() {
+            server.ink.expire();
+            drop(server);
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    });
+    let app = router(server)
         .merge(console)
         .merge(monitoring)
         .layer(axum::middleware::from_fn(operations::observe));

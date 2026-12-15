@@ -327,6 +327,7 @@ struct SyncPreview: Sendable {
 }
 
 actor VaultSync {
+  private let privateVault: Bool
   private let roleKey: String
   private let folder: SyncFolder
   private let state: URL
@@ -370,6 +371,7 @@ actor VaultSync {
       throw VaultIssue("Select a dedicated folder for this invitation.")
     }
     guard (pair.folderOnly == true) == !keys.isEmpty else { throw SyncFault.invalidConfiguration }
+    privateVault = pair.folderOnly != true && pair.invitation != true
     roleKey = pair.roleKey
     folder = try SyncFolder(root: root, folder: scope, expectedIdentity: expectedIdentity)
     let directory = try SyncFileAction.directory(root: root, scope: scope, pair: pair, storage: storage)
@@ -405,6 +407,107 @@ actor VaultSync {
       let file = try await archive.files(installed, matching: path).first
     else { return nil }
     return (installed, file, state)
+  }
+
+  struct Drawing: Sendable {
+    let path: String
+    let file: UUID
+    let version: UUID
+    let bytes: Data
+    let document: InkDocument
+  }
+
+  private func drawingBase(path: String, bytes: Data) throws -> UUID {
+    guard privateVault, path.lowercased().hasSuffix(".cairnink"), !hasPendingWork,
+      !FileManager.default.fileExists(atPath: deferredBase.path),
+      FileManager.default.fileExists(atPath: baseline.path)
+    else { throw VaultIssue("Complete a private vault sync before drawing together.") }
+    try folder.validate()
+    guard try folder.disk.file(path).read(limit: InkDocument.byteLimit) == bytes
+    else { throw NoteError.changed }
+    let installed = try JSONDecoder().decode(UUID.self, from: Data(contentsOf: baseline))
+    // A pending local move or trash belongs to its current baseline. Do not
+    // advance past it while synchronizing just the open drawing.
+    for url in try FileManager.default.contentsOfDirectory(at: state, includingPropertiesForKeys: nil)
+      where url.lastPathComponent.hasPrefix("action-") {
+      let action = try JSONDecoder().decode(SyncFileAction.self, from: Data(contentsOf: url))
+      if action.baseline == installed || action.nextBaseline == installed {
+        throw SyncFault.historyChanged
+      }
+    }
+    return installed
+  }
+
+  func joinDrawing(path: String, bytes: Data) async throws -> Drawing {
+    let lock = try acquire()
+    defer { Darwin.close(lock) }
+    let installed = try drawingBase(path: path, bytes: bytes)
+    try await archive.transport.checkOwnership()
+    try await refresh()
+    guard await archive.transport.access == .editor else { throw SyncFault.http(403) }
+    guard let file = try await archive.files(installed, matching: path).first,
+      file.bytes == bytes, file.document == nil
+    else { throw VaultIssue("Sync this drawing before joining.") }
+    _ = try await archive.inkHead(from: installed, file: file.fileID)
+    return Drawing(path: path, file: file.fileID, version: installed, bytes: bytes,
+      document: try InkDocument.read(bytes))
+  }
+
+  /// Commit just this file against the latest compatible encrypted manifest.
+  /// Nothing is installed until the server has accepted the conditional write.
+  func exchangeDrawing(_ prior: Drawing, changes: InkContributions?) async throws -> Drawing {
+    let lock = try acquire()
+    defer { Darwin.close(lock) }
+    try await archive.transport.checkOwnership()
+    try await refresh()
+    guard await archive.transport.access == .editor else { throw SyncFault.http(403) }
+    guard !hasPendingWork else { throw SyncFault.historyChanged }
+    if changes == nil, archive.history.last?.id == prior.version { return prior }
+    guard try drawingBase(path: prior.path, bytes: prior.bytes) == prior.version
+    else { throw SyncFault.historyChanged }
+    let head = try await archive.inkHead(from: prior.version, file: prior.file)
+    var bytes = prior.bytes
+    var document = prior.document
+    if head != prior.version {
+      guard let remote = try await archive.files(head, matching: prior.path).first,
+        remote.fileID == prior.file, remote.document == nil else { throw SyncFault.historyChanged }
+      bytes = remote.bytes
+      _ = try inspectInk(data: bytes)
+      document = try InkDocument.read(bytes)
+      var shape = document
+      var previous = prior.document
+      for i in shape.pages.indices { shape.pages[i].strokes = [] }
+      for i in previous.pages.indices { previous.pages[i].strokes = [] }
+      guard shape == previous else { throw SyncFault.historyChanged }
+    }
+    var version = head
+    if let changes {
+      let next = try changes.applying(to: document)
+      if next != document {
+        bytes = try writeInk(original: bytes, edited: next.encoded())
+        document = next
+        var updated = archive
+        do {
+          version = try await updated.publishInk(bytes, file: prior.file, parent: head)
+          archive = updated
+        } catch SyncFault.historyChanged {
+          // Another client committed while we were uploading parts. Refresh
+          // from the same installed base and replay our stroke IDs next time.
+          throw SyncFault.busy
+        } catch SyncFault.http(412) {
+          throw SyncFault.busy
+        }
+      }
+    }
+    try Task.checkCancellation()
+    try folder.validate()
+    if bytes != prior.bytes {
+      try folder.disk.file(prior.path).replace(bytes, expecting: prior.bytes)
+    }
+    if version != prior.version {
+      try JSONEncoder().encode(version).write(to: baseline, options: VaultDisk.privateWrite)
+    }
+    return Drawing(path: prior.path, file: prior.file, version: version, bytes: bytes, document: document)
   }
 
   // Populated by the authenticated pull in liveBase, including on an empty response.
