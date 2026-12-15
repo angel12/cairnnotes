@@ -1,4 +1,9 @@
 //! Loopback-only disposable relay. One shared fixture document per process.
+//! It accepts unauthenticated document bytes, so it is a development fixture
+//! only: it builds solely in debug profiles and always binds to loopback.
+#[cfg(not(debug_assertions))]
+compile_error!("The fixture relay is development-only; build it without --release.");
+
 use axum::{Router, body::Bytes, extract::State, http::StatusCode, routing::post};
 use std::sync::{Arc, Mutex};
 

@@ -432,7 +432,8 @@ impl Definition {
         if source.len() > 262144 {
             return Err("Base exceeds 256 KiB".into());
         }
-        let mut def: Definition = serde_yaml_ng::from_str(source).map_err(|e| e.to_string())?;
+        // Shared vaults can carry hostile files: bound alias expansion.
+        let mut def: Definition = crate::yaml::from_str(source)?;
         if def.views.is_empty() {
             def.views.push(View::default());
         }
@@ -514,7 +515,7 @@ fn query(source: &str, inputs: Vec<BaseInput>, selected: u32) -> Query<TableResu
                 skipped += 1;
                 continue;
             }
-            match serde_yaml_ng::from_str::<Value>(&input.header) {
+            match crate::yaml::value(&input.header) {
                 Ok(v) if v.is_mapping() || v.is_null() => v,
                 _ => {
                     skipped += 1;

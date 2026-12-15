@@ -7,12 +7,14 @@ mod graph;
 pub use graph::{GraphEdge, GraphMap, GraphPoint, graph_map};
 mod links;
 mod markdown;
+mod yaml;
 pub use links::{NoteIndex, NoteLink, index_note, link_key, note_links, resolve, resolve_asset};
-pub use markdown::{MarkdownSpan, MarkdownStyle, markdown_spans, markdown_tables};
+pub use markdown::{MarkdownSpan, MarkdownStyle, MarkdownTables, markdown_spans, markdown_tables};
 use std::path::Path;
 use walkdir::WalkDir;
 use yrs::{
-    Doc, GetString, Map, ReadTxn, StateVector, Text, Transact, Update, updates::decoder::Decode,
+    Doc, GetString, Map, OffsetKind, Options, ReadTxn, StateVector, Text, Transact, Update,
+    updates::decoder::Decode,
 };
 
 uniffi::setup_scaffolding!();
@@ -102,15 +104,52 @@ pub struct Replica {
     pub name: String,
 }
 
+/// Text offsets are UTF-8 byte counts, matching the lengths `edit` computes
+/// from Rust strings. Stated explicitly so a change to the yrs default cannot
+/// silently corrupt bodies containing multibyte characters.
+fn document() -> Doc {
+    Doc::with_options(Options {
+        offset_kind: OffsetKind::Bytes,
+        ..Options::default()
+    })
+}
+
 fn restore(bytes: &[u8]) -> Result<Doc, Failure> {
-    let doc = Doc::new();
+    let doc = document();
     if !bytes.is_empty() {
         apply(&doc, bytes)?
     }
     Ok(doc)
 }
 
+/// Read the client count that opens a v1 update. yrs reserves a hash map of
+/// that size before checking the rest of the input, so a few bytes declaring
+/// billions of clients would commit gigabytes. Every client needs at least
+/// three bytes (block count, client ID, clock), so a larger count is invalid.
+fn plausible(bytes: &[u8]) -> Result<(), Failure> {
+    let mut clients: u64 = 0;
+    for (i, byte) in bytes.iter().take(5).enumerate() {
+        clients |= u64::from(byte & 0x7f) << (7 * i);
+        if byte & 0x80 == 0 {
+            return if clients.saturating_mul(3) <= bytes.len() as u64 {
+                Ok(())
+            } else {
+                Err(Failure::Invalid {
+                    reason: format!(
+                        "decoding {} bytes: update declares {clients} clients",
+                        bytes.len()
+                    ),
+                })
+            };
+        }
+    }
+    Err(Failure::Invalid {
+        reason: format!("decoding {} bytes: malformed client count", bytes.len()),
+    })
+}
+
 fn apply(doc: &Doc, bytes: &[u8]) -> Result<(), Failure> {
+    plausible(bytes)?;
     let update = Update::decode_v1(bytes).map_err(|e| Failure::Invalid {
         reason: format!("decoding {} bytes: {e}", bytes.len()),
     })?;
@@ -141,6 +180,37 @@ fn snapshot(doc: &Doc) -> Replica {
 /// Rejects undecodable state.
 #[uniffi::export]
 pub fn edit(state: &[u8], body: &str, name: &str) -> Result<Replica, Failure> {
+    guarded(|| edit_unguarded(state, body, name))
+}
+
+/// Text offsets are `u32` in yrs; a body past 4 GiB cannot be represented.
+fn advance(offset: u32, len: u32) -> Result<u32, Failure> {
+    offset.checked_add(len).ok_or_else(|| Failure::Invalid {
+        reason: "note body exceeds 4 GiB".into(),
+    })
+}
+
+/// Run a replica operation on bytes that may come from another device.
+///
+/// yrs asserts on, or overflows while integrating, some malformed updates.
+/// Every operation builds a fresh document from bytes and discards it, so a
+/// panic leaves no shared state behind and is reported as an invalid replica
+/// instead of crashing the app. This only works with unwinding panics: a
+/// consumer building with `panic = "abort"` loses the protection.
+fn guarded<T>(operation: impl FnOnce() -> Result<T, Failure>) -> Result<T, Failure> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation)).unwrap_or_else(|panic| {
+        let cause = panic
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_owned())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown cause".into());
+        Err(Failure::Invalid {
+            reason: format!("could not process replica (internal error: {cause})"),
+        })
+    })
+}
+
+fn edit_unguarded(state: &[u8], body: &str, name: &str) -> Result<Replica, Failure> {
     let doc = restore(state)?;
     let previous = snapshot(&doc);
     let text = doc.get_or_insert_text("body");
@@ -150,8 +220,9 @@ pub fn edit(state: &[u8], body: &str, name: &str) -> Result<Replica, Failure> {
         if previous.name != name {
             meta.insert(&mut txn, "name", name.to_owned());
         }
-        let mut offset = 0;
-        // Yrs defaults to byte offsets. Diff on characters to avoid splitting UTF-8.
+        let mut offset: u32 = 0;
+        // Offsets and lengths are UTF-8 bytes (see `document`). Diff on
+        // characters so no change splits a multibyte sequence.
         for change in similar::TextDiff::from_chars(previous.body.as_str(), body).iter_all_changes()
         {
             let value = change.value();
@@ -162,9 +233,9 @@ pub fn edit(state: &[u8], body: &str, name: &str) -> Result<Replica, Failure> {
                 similar::ChangeTag::Delete => text.remove_range(&mut txn, offset, len),
                 similar::ChangeTag::Insert => {
                     text.insert(&mut txn, offset, value);
-                    offset += len;
+                    offset = advance(offset, len)?;
                 }
-                similar::ChangeTag::Equal => offset += len,
+                similar::ChangeTag::Equal => offset = advance(offset, len)?,
             }
         }
     }
@@ -177,9 +248,11 @@ pub fn edit(state: &[u8], body: &str, name: &str) -> Result<Replica, Failure> {
 /// Rejects undecodable updates.
 #[uniffi::export]
 pub fn merge(state: &[u8], remote: &[u8]) -> Result<Replica, Failure> {
-    let doc = restore(state)?;
-    apply(&doc, remote)?;
-    Ok(snapshot(&doc))
+    guarded(|| {
+        let doc = restore(state)?;
+        apply(&doc, remote)?;
+        Ok(snapshot(&doc))
+    })
 }
 
 /// Three-way merge edits against a common Markdown revision. Overlaps require
