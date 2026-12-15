@@ -481,7 +481,8 @@ fn names_with_invisible_characters_are_neither_listed_nor_proposed() {
     let root = temp.path();
     let family = "👨\u{200D}👩\u{200D}👧.md";
     let persian = "می\u{200C}خواهم.md";
-    for name in [family, persian, "Plain.md"] {
+    let heart = "\u{2764}\u{FE0F}\u{200D}\u{1F525}.md";
+    for name in [family, persian, heart, "Plain.md"] {
         fs::write(root.join(name), "ok").unwrap();
     }
     for name in [
@@ -499,7 +500,7 @@ fn names_with_invisible_characters_are_neither_listed_nor_proposed() {
     fs::write(root.join(".trash/a.md"), "deleted").unwrap();
     let vault = Vault::open(root).unwrap();
     let listed = vault.list().unwrap();
-    let mut expected = vec![family, persian, "Plain.md"];
+    let mut expected = vec![family, persian, heart, "Plain.md"];
     expected.sort();
     assert_eq!(listed.paths, expected);
     assert_eq!(listed.warnings.len(), 6, "{:?}", listed.warnings);
@@ -527,6 +528,10 @@ fn names_with_invisible_characters_are_neither_listed_nor_proposed() {
         "New\u{2066}.md",
         "\u{200D}New.md",
         "New\u{00AD}.md",
+        "Readme\u{FE0F}.md",
+        "\u{FE0F}Readme.md",
+        "A\u{2028}B.md",
+        "A\u{034F}B.md",
         "Plain/ Sub.md",
         "New.md ",
         "Tab\t.md",

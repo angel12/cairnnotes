@@ -32,21 +32,27 @@
     var phase: Status { status ?? .pending }
 
     /// The CLI's rule for names an agent may propose (`plain` in agent/src/lib.rs): no
-    /// name starts or ends with whitespace or contains control or format (Cf) characters,
-    /// such as bidi controls, except a zero-width joiner or non-joiner between two visible
-    /// non-ASCII characters, as in emoji sequences and Indic or Persian text.
+    /// name starts or ends with whitespace or contains invisible characters, such as bidi
+    /// controls. A variation selector may follow a visible non-ASCII character, and a
+    /// zero-width joiner or non-joiner may sit between two such characters, as in emoji
+    /// sequences and Indic or Persian text.
     var plainPath: Bool {
       path.split(separator: "/", omittingEmptySubsequences: false).allSatisfy { name in
         let scalars = Array(name.unicodeScalars)
         guard let first = scalars.first, let last = scalars.last,
           !first.properties.isWhitespace, !last.properties.isWhitespace
         else { return false }
+        // Whether the scalar a mark at `i` attaches to, past any variation selectors,
+        // is visible and outside ASCII.
+        func base(_ i: Int) -> Bool {
+          scalars[..<i].last { !$0.properties.isVariationSelector }.map(Self.joinable) ?? false
+        }
         return scalars.indices.allSatisfy { i in
           let scalar = scalars[i]
           guard Self.invisible(scalar) else { return true }
-          return (scalar == "\u{200C}" || scalar == "\u{200D}") && i > 0
-            && i + 1 < scalars.count && Self.joinable(scalars[i - 1])
-            && Self.joinable(scalars[i + 1])
+          if scalar.properties.isVariationSelector { return base(i) }
+          return (scalar == "\u{200C}" || scalar == "\u{200D}") && base(i)
+            && i + 1 < scalars.count && Self.joinable(scalars[i + 1])
         }
       }
     }
@@ -67,8 +73,13 @@
     }
 
     private static func invisible(_ scalar: Unicode.Scalar) -> Bool {
-      let category = scalar.properties.generalCategory
-      return category == .control || category == .format
+      // Keep in step with `invisible` in agent/src/lib.rs.
+      switch scalar.properties.generalCategory {
+      case .control, .format, .lineSeparator, .paragraphSeparator: return true
+      default: break
+      }
+      return scalar.properties.isVariationSelector
+        || [0x034F, 0x115F, 0x1160, 0x3164, 0xFFA0].contains(scalar.value)
     }
 
     private static func joinable(_ scalar: Unicode.Scalar) -> Bool {

@@ -134,16 +134,36 @@ impl Matches {
         if self.warnings.len() > MAX_WARNINGS {
             let more = self.warnings.len() - MAX_WARNINGS;
             self.warnings.truncate(MAX_WARNINGS);
-            self.warnings.push(format!("and {more} more warnings"));
+            let noun = if more == 1 { "warning" } else { "warnings" };
+            self.warnings.push(format!("and {more} more {noun}"));
         }
         Ok(self)
     }
 }
 
-/// Format characters (Unicode category Cf, which includes bidi controls and zero-width
-/// characters) and control characters change how a name renders without being visible.
+/// A variation selector, which picks a glyph for the character before it and draws nothing.
+fn variation(c: char) -> bool {
+    matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}' | '\u{180B}'..='\u{180D}' | '\u{180F}')
+}
+
+/// Characters that change how a name renders without being visible: control characters,
+/// format characters (Unicode category Cf, which includes bidi controls and zero-width
+/// characters), line and paragraph separators, variation selectors, the combining
+/// grapheme joiner and the Hangul fillers.
 fn invisible(c: char) -> bool {
-    c.is_control() || get_general_category(c) == GeneralCategory::Format
+    c.is_control()
+        || get_general_category(c) == GeneralCategory::Format
+        || variation(c)
+        || matches!(
+            c,
+            '\u{2028}'
+                | '\u{2029}'
+                | '\u{034F}'
+                | '\u{115F}'
+                | '\u{1160}'
+                | '\u{3164}'
+                | '\u{FFA0}'
+        )
 }
 
 /// A visible character that can take part in a joined sequence. Emoji and the scripts
@@ -153,22 +173,32 @@ fn joinable(c: char) -> bool {
 }
 
 /// A path component an agent may name. It must not start or end with whitespace, and may
-/// contain no control or format characters, except that a zero-width joiner or non-joiner
-/// may sit between two visible non-ASCII characters, as in emoji sequences and Indic or
-/// Persian text. A joiner next to ASCII has no visible effect and only disguises a name.
+/// contain no invisible characters, with two exceptions. A variation selector may follow
+/// a visible non-ASCII character, as in emoji. A zero-width joiner or non-joiner may sit
+/// between two visible non-ASCII characters, as in emoji sequences and Indic or Persian
+/// text. Either next to ASCII has no visible effect and only disguises a name.
 pub(crate) fn plain(name: &str) -> bool {
     let chars: Vec<char> = name.chars().collect();
     let (Some(first), Some(last)) = (chars.first(), chars.last()) else {
         return false;
     };
+    // Whether the character a mark at `i` attaches to, past any variation selectors,
+    // is visible and outside ASCII.
+    let base = |i: usize| {
+        chars[..i]
+            .iter()
+            .rev()
+            .find(|&&c| !variation(c))
+            .is_some_and(|&c| joinable(c))
+    };
     !first.is_whitespace()
         && !last.is_whitespace()
         && chars.iter().enumerate().all(|(i, &c)| {
             !invisible(c)
+                || variation(c) && base(i)
                 || matches!(c, '\u{200C}' | '\u{200D}')
-                    && i > 0
+                    && base(i)
                     && chars.get(i + 1).is_some_and(|&next| joinable(next))
-                    && joinable(chars[i - 1])
         })
 }
 

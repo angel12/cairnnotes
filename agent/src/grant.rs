@@ -214,11 +214,18 @@ impl Grant {
                 continue;
             }
             let file = self.folder.join(name);
-            let size = fs::symlink_metadata(&file)?.len();
+            // Only regular files are proposals. Anything else must not block the grant.
+            let Ok(size) =
+                fs::symlink_metadata(&file).map(|meta| if meta.is_file() { meta.len() } else { 0 })
+            else {
+                continue;
+            };
             bytes += size;
             pending.push((file, size));
         }
-        let size = (proposal.text.len() + proposal.path.len()) as u64;
+        // The size on disk: JSON escaping can make a proposal several times its text.
+        let size = (serde_json::to_string(&proposal.text)?.len()
+            + serde_json::to_string(&proposal.path)?.len()) as u64;
         if pending.len() >= MAX_PENDING || bytes + size > MAX_PENDING_BYTES {
             return Err(io::Error::other(format!(
                 "{} proposals ({} KiB) already await review, and the limit is {MAX_PENDING} \
