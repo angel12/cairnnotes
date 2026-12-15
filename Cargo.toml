@@ -22,7 +22,7 @@ required-features = ["relay"]
 uniffi = "0.32"
 walkdir = "2"
 thiserror = "2"
-yrs = "0.25"
+yrs = "0.28"
 similar = "2"
 axum = {version="0.8",optional=true}
 tokio = {version="1",features=["macros","rt-multi-thread","net"],optional=true}
