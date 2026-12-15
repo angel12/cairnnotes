@@ -107,6 +107,13 @@ async function run() {
       });
       assert.equal(download.status, 204);
       await close();
+      await p.locator('button[data-action="revokePairing"]').click();
+      await p.locator('[name="confirm"]').check();
+      await submit();
+      await p.locator('button[data-action="revokePairing"]').waitFor({state: "detached"});
+      assert.equal((await fetch(origin + "/v1/shares/" + paired.share + "/next/start", {
+        headers: {Authorization: "Bearer " + paired.token},
+      })).status, 403);
       await click("← Shares");
       await click("New share");
       await fill("name", "Research");

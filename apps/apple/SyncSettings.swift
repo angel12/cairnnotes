@@ -210,7 +210,8 @@ struct SyncSettings: View {
               if saved.pair.owner == true {
                 NavigationLink("Members and invitations") { MembersView(pair: saved.pair) }
               }
-              if saved.folder.isEmpty && saved.pair.folderOnly != true {
+              if saved.folder.isEmpty && saved.pair.folderOnly != true
+                && UserDefaults.standard.string(forKey: saved.pair.roleKey) != "viewer" {
                 NavigationLink("Pair another device") { PrivateDevicePairing(pair: saved.pair) }
               }
               Toggle(
@@ -639,6 +640,7 @@ private struct PrivateDevicePairing: View {
     Form {
       Text("This code gives another device read and write access to your entire synced vault.")
       if let code {
+        Text("Save or scan this code before leaving. You can revoke this device from the admin dashboard.")
         PairingQR(code: code)
         ShareLink("Share pairing code", item: code)
         Button("Hide code") { self.code = nil }
@@ -651,11 +653,14 @@ private struct PrivateDevicePairing: View {
             do { code = try await pair.pairPrivateDevice() }
             catch SyncFault.http(403) {
               error = "Use a device with an administrator-issued private editor code."
+            } catch SyncFault.http(404), SyncFault.http(405) {
+              error = "Update the sync server to generate pairing codes from Cairn."
             } catch { self.error = error.localizedDescription }
           }
         }.disabled(busy)
+        if busy { ProgressView() }
       }
-      if let error { Text(error) }
+      if let error { Text(error).foregroundStyle(.red) }
     }
     .navigationTitle("Pair another device")
   }

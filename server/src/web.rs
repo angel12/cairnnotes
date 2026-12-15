@@ -253,6 +253,7 @@ async fn api(
                 | "link"
                 | "newShare"
                 | "rename"
+                | "revokePairing"
                 | "revoke"
                 | "backup"
                 | "verify"
@@ -495,6 +496,19 @@ impl Console {
                         params![share, required(v, "name")?],
                     )
                     .map_err(internal)?;
+                Ok(json!({}))
+            }
+            "revokePairing" => {
+                let changed = self
+                    .db
+                    .execute(
+                        "DELETE FROM private_pairings WHERE share=? AND device=?",
+                        params![required(v, "share")?, required(v, "hash")?],
+                    )
+                    .map_err(internal)?;
+                if changed == 0 {
+                    return Err(Status::NOT_FOUND);
+                }
                 Ok(json!({}))
             }
             "revoke" => {

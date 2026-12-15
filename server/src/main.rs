@@ -574,12 +574,18 @@ async fn pair_private_device(
         let (db, grants) = server.lock()?;
         let parent = credential(&headers)?;
         web::check_device(&db, &share, &parent)?;
-        if !grants.iter().any(|g| g.share == share && g.write && !g.folder_only && g.token_hash == parent) {
+        if !grants.iter().any(|g| g.share == share && g.write && !g.folder_only && bool::from(g.token_hash.as_bytes().ct_eq(parent.as_bytes()))) {
             return Err(Status::FORBIDDEN.into());
         }
         if grants.iter().any(|g| g.token_hash == device) {
             return Err(Status::CONFLICT.into());
         }
+        // Count other codes so retrying the same registration still succeeds at the limit.
+        let others: i64 = db.query_row(
+            "SELECT count(*) FROM private_pairings WHERE share=? AND parent=? AND device<>?",
+            params![share, parent, device], |row| row.get(0),
+        ).map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
+        if others >= 128 { return Err(Status::CONFLICT.into()); }
         let changed = db.execute(
             "INSERT INTO private_pairings(share,device,parent) VALUES(?,?,?)
              ON CONFLICT(share,device) DO UPDATE SET parent=excluded.parent WHERE parent=excluded.parent",
@@ -663,7 +669,8 @@ fn initialize(db: &Connection) -> rusqlite::Result<()> {
     live::initialize(db)?;
     storage::initialize(db)?;
     operations::initialize(db)?;
-    db.execute_batch("CREATE TABLE IF NOT EXISTS private_pairings(share TEXT NOT NULL, device TEXT NOT NULL, parent TEXT NOT NULL, PRIMARY KEY(share,device)) STRICT;")?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS private_pairings(share TEXT NOT NULL, device TEXT NOT NULL, parent TEXT NOT NULL, PRIMARY KEY(share,device)) STRICT;
+        CREATE INDEX IF NOT EXISTS private_pairings_parent ON private_pairings(share,parent);")?;
     web::initialize(db)
 }
 

@@ -24,6 +24,8 @@ const MIN_PREFIX: usize = 8;
 pub enum Source {
     /// A private device grant in grants.json.
     Grant,
+    /// A private device authorized by an editor grant.
+    Paired,
     /// The owner grant of a shared folder.
     Owner,
     /// A device that claimed a shared-folder invitation.
@@ -86,6 +88,7 @@ pub fn list(db: &Connection, grants: &Path, only: Option<&str>, format: Format) 
             "{:<32}  {:<10}  {:<12}  {:<6}  {:<20}  {:<17}  {:>6}  {:<9}",
             c.share,
             match c.source {
+                Source::Paired => "paired",
                 Source::Grant => "grant",
                 Source::Owner => "owner",
                 Source::Member => "member",
@@ -220,7 +223,7 @@ pub fn collect(db: &Connection, grants: &Path, only: Option<&str>) -> Result<Vec
         .with_context(|| format!("reading {}", grants.display()))?;
     let mut credentials = Vec::new();
     for grant in grants.iter().filter(|g| only.is_none_or(|s| s == g.share)) {
-        credentials.push(Credential {
+        let credential = Credential {
             share: grant.share.clone(),
             source: if grant.owner {
                 Source::Owner
@@ -240,7 +243,22 @@ pub fn collect(db: &Connection, grants: &Path, only: Option<&str>) -> Result<Vec
             last_seen: None,
             retention_capable_at: None,
             cursor: None,
-        });
+        };
+        if grant.write && !grant.folder_only {
+            let mut paired = db
+                .prepare_cached("SELECT device FROM private_pairings WHERE share=? AND parent=?")?;
+            for device in paired.query_map(params![grant.share, grant.token_hash], |row| {
+                row.get::<_, String>(0)
+            })? {
+                credentials.push(Credential {
+                    source: Source::Paired,
+                    hash: Some(device?),
+                    label: Some(format!("Paired by {}", &grant.token_hash[..12])),
+                    ..credential.clone()
+                });
+            }
+        }
+        credentials.push(credential);
     }
     let mut stmt = db.prepare(
         "SELECT share,id,label,role,expires,device FROM members_v1

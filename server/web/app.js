@@ -375,7 +375,7 @@ function shareDetail(s) {
               ? "Deleted · blocked"
               : "Unlinked",
       date(d.last_seen) + sub("Cursor " + (d.cursor ?? "—")),
-      `<div class="actions">${data.me.admin && d.hash && !d.pending ? btn("assign", "Assign", "", d.hash) : ""}${data.me.admin && d.source === "grant" ? btn("revoke", "Revoke", "danger", d.hash) : ""}</div>`,
+      `<div class="actions">${data.me.admin && d.hash && !d.pending ? btn("assign", "Assign", "", d.hash) : ""}${data.me.admin && ["grant", "paired"].includes(d.source) ? btn(d.source === "paired" ? "revokePairing" : "revoke", "Revoke", "danger", d.hash) : ""}</div>`,
     ];
   });
   return (
@@ -1158,6 +1158,11 @@ async function act(action, id, f, submit) {
         );
       await api("link", { share: selected, hash: id, user: f.user });
       break;
+    case "revokePairing":
+      if (!submit)
+        return confirmAction(action, id, "Revoke paired device", "Remove this device’s access to the vault. Other devices keep their access.");
+      await api(action, { share: selected, hash: id });
+      break;
     case "revoke":
       if (!submit)
         return confirmAction(
@@ -1239,8 +1244,9 @@ async function act(action, id, f, submit) {
       const graphic = qr.createSvgTag({cellSize: 4, title: "Whole-vault pairing QR code"});
       await request("/v1/shares/" + device.share + "/private-devices/" + await digest(device.token),
         null, {Authorization: "Bearer " + parent.token}, "PUT");
-      return showCode(device, "Scan in Cairn or transfer the code privately. It grants read and write access to this vault.",
+      showCode(device, "Scan in Cairn or transfer the code privately. It grants read and write access to this vault.",
         '<div class="pairing-qr">' + graphic + '</div>');
+      return refresh();
     }
     case "pair":
     case "unlock": {
