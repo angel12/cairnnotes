@@ -266,6 +266,7 @@ enum VaultAction: String, Identifiable {
 
 struct Workspace: View {
   @StateObject private var library = Library()
+  @StateObject private var sidebarInset = SidebarInset()
   @AppStorage("cairn.theme") private var theme = "System"
   @AppStorage("cairn.graphKey") private var graphKey = "g"
   @AppStorage("cairn.layoutKey") private var layoutKey = "l"
@@ -346,7 +347,7 @@ struct Workspace: View {
       #endif
     } detail: {
       if let root = library.root, let path = library.selection, library.index.paths.contains(path) {
-        NotePanes(library: library, root: root, path: path)
+        NotePanes(library: library, root: root, path: path).environmentObject(sidebarInset)
       } else {
         ContentUnavailableView {
           Label("No note selected", systemImage: "mountain.2")
@@ -517,7 +518,9 @@ struct Workspace: View {
   /// sidebar width instead of collapsing into the toolbar overflow.
   private var sidebarBar: some View {
     VStack(spacing: 0) {
-      Divider()
+      // On macOS 26 the sidebar is a rounded floating panel, so an edge-to-edge
+      // divider and the bar material run into its curved corners.
+      Divider().padding(.horizontal, BottomBar.floatingSidebar ? 12 : 0)
       HStack(spacing: 4) {
         Menu {
           vaultMenuItems
@@ -539,12 +542,94 @@ struct Workspace: View {
           .layoutPriority(1)
       }
       .padding(.horizontal, 12)
-      .padding(.vertical, 8)
+      .frame(minHeight: BottomBar.height)
     }
-    .background(.bar)
+    .background(BottomBar.floatingSidebar ? AnyShapeStyle(.clear) : AnyShapeStyle(.bar))
+    #if os(macOS)
+      .background(WindowBottomGap { sidebarInset.bottom = $0 })
+    #endif
     .disabled(library.locked)
   }
 }
+
+/// Shared metrics so the sidebar's vault bar and the editor's status bar line up
+/// across the whole window.
+enum BottomBar {
+  static let height: CGFloat = 30
+  /// macOS 26 draws the sidebar as a rounded panel floating inside the window.
+  static let floatingSidebar: Bool = {
+    #if os(macOS)
+      if #available(macOS 26, *) { return true }
+    #endif
+    return false
+  }()
+}
+
+/// How far the sidebar's vault bar sits above the window's bottom edge. The editor's
+/// status bar pads by the same amount so both rows share a centre line.
+final class SidebarInset: ObservableObject {
+  @Published var bottom: CGFloat = 0
+}
+
+#if os(macOS)
+  /// Reports the distance from this view's bottom edge to its window's bottom edge,
+  /// read from AppKit because SwiftUI's coordinate spaces stop at each split column.
+  struct WindowBottomGap: NSViewRepresentable {
+    let report: (CGFloat) -> Void
+
+    func makeNSView(context: Context) -> Probe { Probe() }
+    func updateNSView(_ view: Probe, context: Context) { view.report = report }
+
+    final class Probe: NSView {
+      var report: ((CGFloat) -> Void)?
+      private var last: CGFloat?
+
+      override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        measure()
+      }
+      override func layout() {
+        super.layout()
+        measure()
+      }
+      override func setFrameOrigin(_ origin: NSPoint) {
+        super.setFrameOrigin(origin)
+        measure()
+      }
+      // A collapsed sidebar stays in the window but hidden; report no gap then.
+      override func viewDidHide() {
+        super.viewDidHide()
+        measure()
+      }
+      override func viewDidUnhide() {
+        super.viewDidUnhide()
+        measure()
+      }
+
+      private func measure() {
+        publish(gap())
+        // Sidebar show/hide animates an ancestor, which never moves this view's own
+        // frame, so read again once the animation has settled.
+        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(settle), object: nil)
+        perform(#selector(settle), with: nil, afterDelay: 0.5)
+      }
+
+      @objc private func settle() { publish(gap()) }
+
+      private func gap() -> CGFloat {
+        let visible = window != nil && !isHiddenOrHasHiddenAncestor
+        return visible ? max(0, convert(bounds, to: nil).minY.rounded()) : 0
+      }
+
+      private func publish(_ gap: CGFloat) {
+        guard gap != last else { return }
+        last = gap
+        // Publishing during a layout pass would modify state mid-update.
+        DispatchQueue.main.async { [report] in report?(gap) }
+      }
+    }
+  }
+#endif
 
 struct VaultSheet: View {
   @ObservedObject var library: Library
