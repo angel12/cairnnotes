@@ -71,7 +71,11 @@ fn internal(err: rusqlite::Error) -> Status {
 pub(crate) fn conflict(err: rusqlite::Error) -> Status {
     match err {
         rusqlite::Error::SqliteFailure(e, _)
-            if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+            if matches!(
+                e.extended_code,
+                rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                    | rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
+            ) =>
         {
             Status::CONFLICT
         }
@@ -325,11 +329,7 @@ async fn request(
     }
     let digest = credential(&headers)?;
     tokio::task::spawn_blocking(move || {
-        let grants = server.grants()?;
-        let mut db = server
-            .db
-            .lock()
-            .map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
+        let (mut db, grants) = server.lock()?;
         let root = grants
             .iter()
             .find(|g| g.share == share && g.owner)

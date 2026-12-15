@@ -151,24 +151,40 @@ impl Server {
     /// A missing or malformed file fails closed: a revoked credential must
     /// never keep working from a stale cache.
     fn grants(&self) -> Result<Arc<Vec<Grant>>, Status> {
-        let unavailable = |_| Status::SERVICE_UNAVAILABLE;
-        let stamp = Stamp::of(&self.config).map_err(unavailable)?;
+        fn unavailable<E>(_: E) -> Status {
+            Status::SERVICE_UNAVAILABLE
+        }
         let mut cache = self
             .grants
             .lock()
             .map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
-        if let Some((cached, grants)) = cache.as_ref()
-            && *cached == stamp
-        {
-            return Ok(grants.clone());
+        for _ in 0..3 {
+            let stamp = Stamp::of(&self.config).map_err(unavailable)?;
+            if let Some((cached, grants)) = cache.as_ref()
+                && *cached == stamp
+            {
+                return Ok(grants.clone());
+            }
+            *cache = None;
+            let grants = Arc::new(load_grants(&self.config).map_err(unavailable)?);
+            // Only grants read from an unchanged file are trusted; a write that
+            // raced the read may have returned the file before a revocation.
+            if Stamp::of(&self.config).map_err(unavailable)? == stamp {
+                *cache = Some((stamp, grants.clone()));
+                return Ok(grants);
+            }
         }
-        *cache = None;
-        let grants = Arc::new(load_grants(&self.config).map_err(|_| Status::SERVICE_UNAVAILABLE)?);
-        // A write that raced the read must not be cached under the older stamp.
-        if Stamp::of(&self.config).map_err(unavailable)? == stamp {
-            *cache = Some((stamp, grants.clone()));
-        }
-        Ok(grants)
+        Err(Status::SERVICE_UNAVAILABLE)
+    }
+
+    /// Takes the database lock with grants that are current as of acquiring it.
+    /// Reading grants first keeps file I/O outside the lock; re-checking after
+    /// is a cheap stat, so a request queued behind the lock never authorizes
+    /// against grants revoked while it waited.
+    fn lock(&self) -> Result<(std::sync::MutexGuard<'_, Connection>, Arc<Vec<Grant>>), Status> {
+        self.grants()?;
+        let db = self.db.lock().map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
+        Ok((db, self.grants()?))
     }
 
     fn authorize(
@@ -223,8 +239,7 @@ impl Server {
             return Err(Status::BAD_REQUEST.into());
         }
         tokio::task::spawn_blocking(move || {
-            let grants = self.grants()?;
-            let mut db = self.db.lock().map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
+            let (mut db, grants) = self.lock()?;
             let role = Self::authorize(&db, &grants, &headers, &share, writing)?;
             let mut response = work(&mut db, share).map_err(|err| {
                 eprintln!("Storage error: {err}");
@@ -253,10 +268,15 @@ async fn no_store(mut response: Response) -> Response {
 async fn health(State(server): State<Arc<Server>>) -> Status {
     tokio::task::spawn_blocking(move || {
         let ready = server.grants().is_ok()
-            && server
-                .db
-                .lock()
-                .is_ok_and(|db| db.query_row("SELECT 1", [], |_| Ok(())).is_ok());
+            && server.db.lock().is_ok_and(|db| {
+                // Touch the application tables, not just the SQL engine.
+                db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM ops), EXISTS(SELECT 1 FROM members_v1)",
+                    [],
+                    |_| Ok(()),
+                )
+                .is_ok()
+            });
         if ready {
             Status::OK
         } else {
@@ -407,7 +427,7 @@ async fn next(
     }).await
 }
 
-fn router(server: Server) -> Router {
+fn router(server: Arc<Server>) -> Router {
     Router::new()
         .route("/healthz", get(health))
         .route(
@@ -418,7 +438,7 @@ fn router(server: Server) -> Router {
         .route("/v1/shares/{share}/next/{cursor}", get(next))
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(axum::middleware::map_response(no_store))
-        .with_state(Arc::new(server))
+        .with_state(server)
 }
 
 #[tokio::main]
@@ -445,7 +465,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ) STRICT;",
     )?;
     membership::initialize(&db)?;
-    let app = router(Server::new(config, db));
+    let app = router(Arc::new(Server::new(config, db)));
     let port = std::env::var("CAIRN_PORT")
         .unwrap_or_else(|_| "47392".into())
         .parse::<u16>()?;

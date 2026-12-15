@@ -58,7 +58,7 @@ impl Fixture {
         )
         .unwrap();
         membership::initialize(&db).unwrap();
-        router(Server::new(self.grants(), db))
+        router(Arc::new(Server::new(self.grants(), db)))
     }
 }
 
@@ -277,10 +277,27 @@ async fn every_response_is_no_store() {
         .await,
         send(
             &app,
-            put_op(SHARE, OP, "nobody").body(Body::empty()).unwrap(),
+            put_op(SHARE, OP, "nobody")
+                .body(Body::from(vec![1; 28]))
+                .unwrap(),
         )
         .await,
         send(&app, Request::get("/healthz").body(Body::empty()).unwrap()).await,
+        send(&app, Request::get("/nowhere").body(Body::empty()).unwrap()).await,
+        send(
+            &app,
+            Request::post(format!("/v1/shares/{SHARE}/next/start"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await,
+        send(
+            &app,
+            put_op(SHARE, OP, "writer")
+                .body(Body::from(vec![0; 2 * 1024 * 1024]))
+                .unwrap(),
+        )
+        .await,
     ];
     for reply in replies {
         assert_eq!(
@@ -520,4 +537,102 @@ fn storage_failures_are_not_conflicts() {
         .unwrap();
     let duplicate = db.execute("INSERT INTO t VALUES('a')", []).unwrap_err();
     assert_eq!(membership::conflict(duplicate), Status::CONFLICT);
+    db.execute_batch("CREATE TABLE c (x INTEGER PRIMARY KEY, y TEXT NOT NULL CHECK(y <> 'bad'))")
+        .unwrap();
+    db.execute("INSERT INTO c VALUES(1, 'ok')", []).unwrap();
+    let key = db.execute("INSERT INTO c VALUES(1, 'ok')", []).unwrap_err();
+    assert_eq!(membership::conflict(key), Status::CONFLICT);
+    for statement in [
+        "INSERT INTO c VALUES(2, NULL)",
+        "INSERT INTO c VALUES(3, 'bad')",
+    ] {
+        let err = db.execute(statement, []).unwrap_err();
+        assert_eq!(
+            membership::conflict(err),
+            Status::INTERNAL_SERVER_ERROR,
+            "{statement}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stale_epoch_is_hidden_from_unauthorized_callers() {
+    let fixture = Fixture::new(&standard());
+    let app = fixture.router();
+    for (token, status) in [
+        (None, Status::UNAUTHORIZED),
+        (Some("stranger"), Status::FORBIDDEN),
+    ] {
+        let mut request = Request::get(format!("/v1/shares/{FOLDER}/next/start"))
+            .header("x-cairn-scope", "folder")
+            .header("x-cairn-epoch", "9");
+        if let Some(token) = token {
+            request = request.header(AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let reply = send(&app, request.body(Body::empty()).unwrap()).await;
+        assert_eq!(reply.status, status);
+        assert!(reply.body.is_empty());
+    }
+}
+
+fn database() -> Connection {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE ops (
+          share TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL,
+          envelope BLOB NOT NULL, PRIMARY KEY(share,seq), UNIQUE(share,id)
+        ) STRICT;",
+    )
+    .unwrap();
+    membership::initialize(&db).unwrap();
+    db
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "the test holds the database lock on purpose to queue a request behind it"
+)]
+async fn requests_queued_behind_the_database_see_revocations() {
+    let fixture = Fixture::new(&standard());
+    let server = Arc::new(Server::new(fixture.grants(), database()));
+    let app = router(server.clone());
+
+    // Hold the database while a reader's request loads the current grants and queues.
+    let held = server.db.lock().unwrap();
+    let request = tokio::spawn({
+        let app = app.clone();
+        async move {
+            let read = Request::get(format!("/v1/shares/{SHARE}/next/start"))
+                .header(AUTHORIZATION, "Bearer reader")
+                .body(Body::empty())
+                .unwrap();
+            send(&app, read).await.status
+        }
+    });
+    for _ in 0..200 {
+        if server.grants.lock().unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        server.grants.lock().unwrap().is_some(),
+        "request never loaded grants"
+    );
+
+    // Revoke the reader while it waits, then release the database.
+    fixture.write(&json!([{"share": SHARE, "token_hash": hash("writer"), "write": true}]));
+    drop(held);
+    assert_eq!(request.await.unwrap(), Status::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn health_needs_the_application_tables() {
+    let fixture = Fixture::new(&standard());
+    let db = Connection::open_in_memory().unwrap();
+    membership::initialize(&db).unwrap();
+    let app = router(Arc::new(Server::new(fixture.grants(), db)));
+    let reply = send(&app, Request::get("/healthz").body(Body::empty()).unwrap()).await;
+    assert_eq!(reply.status, Status::SERVICE_UNAVAILABLE);
 }
