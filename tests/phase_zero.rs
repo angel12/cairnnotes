@@ -89,3 +89,16 @@ fn three_way_preserves_disjoint_edits_and_rejects_overlap() {
     assert_eq!(merge_markdown("abc", "axc", "ayc"), None);
     assert_eq!(merge_markdown("abc", "a1bc", "a2bc"), None);
 }
+
+#[test]
+fn concurrent_edits_must_not_invent_words_or_times() {
+    use cairn::merge_markdown;
+    for (base, left, right) in [
+        ("Meet at 3pm", "Meet at 4pm", "Meet at 3am"),
+        ("cat", "cut", "car"),
+        ("Saturday", "Satuday", "Saturdays"),
+    ] {
+        assert_eq!(merge_markdown(base, left, right), None);
+        assert_eq!(merge_markdown(base, right, left), None);
+    }
+}

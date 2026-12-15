@@ -177,7 +177,8 @@ pub fn merge(state: &[u8], remote: &[u8]) -> Result<Replica, Failure> {
 }
 
 /// Three-way merge edits against a common Markdown revision. Overlaps require
-/// preserving both versions. Diff indices count Unicode scalars, not bytes.
+/// preserving both versions. Keep words intact so edits to different characters
+/// of one word cannot silently synthesize a new value.
 #[uniffi::export]
 pub fn merge_markdown(base: &str, local: &str, remote: &str) -> Option<String> {
     use similar::{DiffTag, TextDiff};
@@ -192,19 +193,25 @@ pub fn merge_markdown(base: &str, local: &str, remote: &str) -> Option<String> {
         return None;
     }
     let mut changes = Vec::new();
+    let mut original = Vec::new();
     for text in [local, remote] {
-        let chars: Vec<_> = text.chars().collect();
         let diff = TextDiff::configure()
             .timeout(std::time::Duration::from_millis(200))
-            .diff_chars(base, text);
+            .diff_words(base, text);
+        if original.is_empty() {
+            original.extend_from_slice(diff.old_slices());
+        }
         for op in diff.ops().iter().filter(|op| op.tag() != DiffTag::Equal) {
             let range = op.old_range();
-            changes.push((range.start, range.end, chars[op.new_range()].to_vec()));
+            changes.push((
+                range.start,
+                range.end,
+                diff.new_slices()[op.new_range()].concat(),
+            ));
         }
     }
     changes.sort_unstable();
     changes.dedup();
-    let original: Vec<_> = base.chars().collect();
     let mut result = String::new();
     let mut cursor = 0;
     let mut previous = None;
@@ -212,11 +219,11 @@ pub fn merge_markdown(base: &str, local: &str, remote: &str) -> Option<String> {
         if start < cursor || previous == Some(start) {
             return None;
         }
-        result.extend(&original[cursor..start]);
-        result.extend(replacement);
+        result.extend(original[cursor..start].iter().copied());
+        result.push_str(&replacement);
         previous = Some(start);
         cursor = end;
     }
-    result.extend(&original[cursor..]);
+    result.extend(original[cursor..].iter().copied());
     Some(result)
 }

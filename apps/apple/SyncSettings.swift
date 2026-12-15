@@ -6,16 +6,16 @@ struct SavedPair: Codable {
   let pair: SyncPair
   let folder: String
 
-  private static func query(_ root: URL) -> [String: Any] {
+  private static func query(_ root: URL) throws -> [String: Any] {
     [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: "com.cairnnotes.private-sync.v1",
-      kSecAttrAccount as String: VaultDisk(root: root).state.lastPathComponent,
+      kSecAttrAccount as String: try SyncIdentity.account(root),
     ]
   }
 
   static func read(_ root: URL) throws -> SavedPair? {
-    var attributes = query(root)
+    var attributes = try query(root)
     attributes[kSecReturnData as String] = true
     var value: CFTypeRef?
     let status = SecItemCopyMatching(attributes as CFDictionary, &value)
@@ -23,7 +23,9 @@ struct SavedPair: Codable {
     guard status == errSecSuccess, let data = value as? Data else {
       throw VaultIssue("Cannot read this device’s Keychain.")
     }
-    return try JSONDecoder().decode(Self.self, from: data)
+    let saved = try JSONDecoder().decode(Self.self, from: data)
+    try updateScopes(root, saved.folder)
+    return saved
   }
 
   private static var registry: URL {
@@ -35,8 +37,8 @@ struct SavedPair: Codable {
     var scopes =
       FileManager.default.fileExists(atPath: url.path)
       ? try JSONDecoder().decode([String: String].self, from: Data(contentsOf: url)) : [:]
-    let account = VaultDisk(root: root).state.lastPathComponent
-    scopes[account] = nil
+    let account = try SyncIdentity.account(root)
+    let prior = scopes.removeValue(forKey: account)
     if let folder {
       let path = linkKey(
         path: root.appending(path: folder).resolvingSymlinksInPath().standardizedFileURL.path)
@@ -47,6 +49,7 @@ struct SavedPair: Codable {
       else {
         throw VaultIssue("This folder overlaps another connected vault. Disconnect it first.")
       }
+      if prior == path { return }
       scopes[account] = path
     }
     try FileManager.default.createDirectory(
@@ -59,7 +62,7 @@ struct SavedPair: Codable {
       throw VaultIssue("This vault is already paired. Reopen Private sync.")
     }
     try Self.updateScopes(root, folder)
-    var attributes = Self.query(root)
+    var attributes = try Self.query(root)
     attributes[kSecValueData as String] = try JSONEncoder().encode(self)
     attributes[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
     let status = SecItemAdd(attributes as CFDictionary, nil)
@@ -70,7 +73,7 @@ struct SavedPair: Codable {
   }
 
   static func remove(_ root: URL) throws {
-    let status = SecItemDelete(query(root) as CFDictionary)
+    let status = SecItemDelete(try query(root) as CFDictionary)
     guard status == errSecSuccess || status == errSecItemNotFound else {
       throw VaultIssue("Could not disconnect Keychain credentials.")
     }
@@ -91,6 +94,8 @@ struct SyncSettings: View {
   @State private var message = "Sync paused · preview to connect"
   @State private var error: String?
   @State private var confirm = false
+  @State private var canReset = false
+  @State private var reset = false
   @State private var disconnect = false
   @State private var ready = false
 
@@ -135,6 +140,24 @@ struct SyncSettings: View {
             .disabled(configuration == nil || !ready)
           if library.busy { ProgressView(message) } else { Text(message) }
           if let error { Text(error).foregroundStyle(.red) }
+          if canReset {
+            Button("Discard pending sync…", role: .destructive) { reset = true }
+              .confirmationDialog(
+                "Keep local files and server history, clear pending transfers and restart from the last installed revision?",
+                isPresented: $reset, titleVisibility: .visible
+              ) {
+                Button("Discard pending sync", role: .destructive) {
+                  guard let engine else { return }
+                  perform("Clearing pending sync…") {
+                    try await engine.discardPendingWork()
+                    preview = nil
+                    selected = nil
+                    canReset = false
+                    message = "Pending sync cleared · preview again"
+                  }
+                }
+              }
+          }
         }
         if let selected {
           Section("Pending changes") {
@@ -206,6 +229,7 @@ struct SyncSettings: View {
     Task { @MainActor in
       defer { library.busy = false }
       do { try await action() } catch {
+        canReset = await engine?.hasPendingWork ?? false
         message = "Needs attention · local changes retained"
         self.error = error.localizedDescription
         selected = nil
@@ -221,6 +245,7 @@ struct SyncSettings: View {
         throw VaultIssue("Save or discard recovered drafts first.")
       }
       let client = try VaultSync(root: root, scope: scope, pair: configuration)
+      engine = client
       let report = try await client.preview(deleteMissing: deletes)
       if saved == nil {
         let device = SavedPair(pair: configuration, folder: scope)
@@ -229,7 +254,7 @@ struct SyncSettings: View {
         code = ""
       }
       preview = report
-      engine = client
+      canReset = await client.hasPendingWork
       selected = report.plan
       message = "\(report.plan.changes.count) changes · \(report.queued) queued transfers"
     }

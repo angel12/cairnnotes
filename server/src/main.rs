@@ -9,6 +9,7 @@ use axum::{
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex},
@@ -19,7 +20,7 @@ use subtle::ConstantTimeEq;
 #[serde(deny_unknown_fields)]
 struct Grant {
     share: String,
-    token: String,
+    token_hash: String,
     write: bool,
 }
 
@@ -42,10 +43,13 @@ impl Server {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .ok_or(Status::UNAUTHORIZED)?;
+        let digest = format!("{:x}", Sha256::digest(token.as_bytes()));
         let grant = self
             .grants
             .iter()
-            .find(|g| g.share == share && bool::from(g.token.as_bytes().ct_eq(token.as_bytes())))
+            .find(|g| {
+                g.share == share && bool::from(g.token_hash.as_bytes().ct_eq(digest.as_bytes()))
+            })
             .ok_or(Status::FORBIDDEN)?;
         if writing && !grant.write {
             return Err(Status::FORBIDDEN);
@@ -189,12 +193,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if grants.is_empty()
         || grants.iter().any(|g| {
             !valid_id(&g.share)
-                || g.token.len() != 64
-                || !g.token.bytes().all(|b| b.is_ascii_hexdigit())
-                || !seen.insert(&g.token)
+                || g.token_hash.len() != 64
+                || !g
+                    .token_hash
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                || !seen.insert(&g.token_hash)
         })
     {
-        return Err("Expected 32 lowercase hex share IDs and unique 64 hex bearer tokens".into());
+        return Err(
+            "Expected 32 lowercase hex share IDs and unique 64 lowercase hex SHA-256 token hashes"
+                .into(),
+        );
     }
     let db = Connection::open(db_path)?;
     db.execute_batch(

@@ -2,6 +2,31 @@ import CryptoKit
 import Darwin
 import Foundation
 
+/// Use the directory's identity rather than its mount path. Include birth time
+/// to avoid associating a reused inode with another vault's credentials.
+enum SyncIdentity {
+  static func account(_ root: URL) throws -> String {
+    let canonical = root.resolvingSymlinksInPath().standardizedFileURL
+    var metadata = stat()
+    guard Darwin.lstat(canonical.path, &metadata) == 0 else { throw NoteError.unavailable }
+    let volume = try canonical.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
+    let birth = metadata.st_birthtimespec
+    let identity: String
+    if let volume, !volume.isEmpty, metadata.st_ino != 0, birth.tv_sec > 0 {
+      identity = "directory/\(volume)/\(metadata.st_ino)/\(birth.tv_sec)/\(birth.tv_nsec)"
+    } else {
+      let home = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath()
+        .standardizedFileURL
+      identity =
+        canonical.pathComponents.starts(with: home.pathComponents)
+        ? "container/"
+          + canonical.pathComponents.dropFirst(home.pathComponents.count).joined(separator: "/")
+        : "provider/" + canonical.path
+    }
+    return SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+  }
+}
+
 struct SyncPair: Codable, Sendable {
   let server: URL
   let share: String
@@ -185,7 +210,10 @@ actor VaultSync {
 
   init(root: URL, scope: String, pair: SyncPair, storage: URL? = nil) throws {
     folder = try SyncFolder(root: root, folder: scope)
-    let location = storage ?? VaultDisk(root: root).state.appending(path: "PrivateSync")
+    let location =
+      try storage
+      ?? URL.applicationSupportDirectory.appending(path: "PrivateSync")
+      .appending(path: SyncIdentity.account(root))
     let binding = Data(SHA256.hash(data: Data((pair.server.absoluteString + "|" + scope).utf8)))
       .map { String(format: "%02x", $0) }.joined()
     let directory = location.appending(path: binding)
@@ -220,6 +248,20 @@ actor VaultSync {
     archive = updated
   }
 
+  var hasPendingWork: Bool {
+    FileManager.default.fileExists(atPath: journal.path)
+  }
+
+  /// Keep both disk contents and downloaded history. The next preview will
+  /// reconcile from the last fully installed snapshot.
+  func discardPendingWork() async throws {
+    let lock = try acquire()
+    defer { Darwin.close(lock) }
+    try await archive.transport.checkOwnership()
+    try await archive.transport.stagePart(nil)
+    if hasPendingWork { try FileManager.default.removeItem(at: journal) }
+  }
+
   func preview(deleteMissing: Bool = false) async throws -> SyncPreview {
     let lock = try acquire()
     defer { Darwin.close(lock) }
@@ -234,22 +276,16 @@ actor VaultSync {
     var notices: [String] = []
     let plan: SyncPlan
     if let pending, archive.history.contains(where: { $0.id == pending.target }),
-      applied != pending.target
+      applied != pending.target, pending.needsReplay(local)
     {
-      // A commit may have succeeded before the process died. Finish that exact
-      // install first, preserving any intervening external edits separately.
-      var output = pending.result
-      let expected = pending.output
-      for (path, bytes) in local where bytes != pending.local[path] && bytes != expected[path] {
-        let name = "Recovered " + UUID().uuidString + " " + (path as NSString).lastPathComponent
-        output.append(SyncRevision(fileID: UUID(), path: name, bytes: bytes))
-        notices.append("External edit saved as " + name)
+      // A newer remote head must never be overwritten by an old recovery.
+      // Keep the journal intact until the user explicitly discards it.
+      guard latest == pending.target else {
+        throw VaultIssue(
+          "A newer revision exists. Back up local files, discard the pending sync and preview again."
+        )
       }
-      plan = SyncPlan(
-        parent: pending.target, target: pending.target, local: local, result: output,
-        changes: ["Finish interrupted sync, then preview again"]
-          + Set(local.keys).union(expected.keys)
-          .filter { local[$0] != expected[$0] }.sorted(), warnings: pending.warnings)
+      plan = pending.recovery(local)
     } else {
       let base = try await archive.files(applied)
       let remote = try await archive.files(latest)
@@ -286,11 +322,7 @@ actor VaultSync {
     try await archive.transport.checkOwnership()
     guard try folder.scan() == plan.local else { throw NoteError.changed }
     try await refresh()
-    if archive.history.last?.id != plan.parent {
-      guard !plan.uploads, try loadPlan()?.target == plan.target,
-        archive.history.contains(where: { $0.id == plan.target })
-      else { throw SyncFault.historyChanged }
-    }
+    guard archive.history.last?.id == plan.parent else { throw SyncFault.historyChanged }
     try record(plan)
     if plan.uploads {
       var updated = archive

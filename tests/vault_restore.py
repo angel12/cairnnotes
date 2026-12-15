@@ -1,5 +1,6 @@
 """Run the real vault client across process death and a cold database restore."""
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import shutil
@@ -55,8 +56,18 @@ with tempfile.TemporaryDirectory() as tmp:
         data["server"] = url
         return base64.b64encode(json.dumps(data).encode()).decode() + "\n"
 
+    missing = subprocess.run(["python3", "deploy/pair.py", "issue", "mac", "--directory", admin],
+                             capture_output=True, text=True)
+    assert missing.returncode == 2 and "Run init" in missing.stderr and "Traceback" not in missing.stderr
     first = pair(admin, "init", "mac", "http://127.0.0.1:47392")
     second = pair(admin, "issue", "phone", "http://127.0.0.1:47392")
+    credentials = json.loads((admin/"recovery.json").read_text())
+    grants = (admin/"grants.json").read_bytes()
+    (admin/"grants.json").unlink()
+    assert subprocess.check_output(["python3","deploy/pair.py","export","--directory",admin]) == b""
+    assert (admin/"grants.json").read_bytes() == grants
+    for grant in credentials["devices"].values():
+        assert grant["token"] not in (admin/"grants.json").read_text()
     with host(db, admin) as url:
         with subprocess.Popen(["target/vault-sync-probe", source, "sync"],
                               stdin=subprocess.PIPE, text=True) as client:

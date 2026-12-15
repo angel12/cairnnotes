@@ -12,6 +12,58 @@ struct SyncPlan: Codable, Sendable {
     Dictionary(uniqueKeysWithValues: result.map { ($0.path, $0.bytes) })
   }
 
+  private static func recoveredName(_ path: String, used: inout Set<String>, local: [String: Data])
+    -> String
+  {
+    let stem = (path as NSString).deletingPathExtension
+    let ext = (path as NSString).pathExtension
+    var n = 1
+    while true {
+      let name = stem + " recovered " + String(n) + (ext.isEmpty ? "" : "." + ext)
+      if local[name] == nil && used.insert(linkKey(path: name)).inserted { return name }
+      n += 1
+    }
+  }
+
+  /// A pull-only plan that never started installing has no committed local
+  /// effects. Reconcile it against the latest head instead of pinning a retry.
+  func needsReplay(_ current: [String: Data]) -> Bool {
+    if uploads { return true }
+    let expected = output
+    return Set(local.keys).union(expected.keys).contains {
+      local[$0] != expected[$0] && current[$0] == expected[$0]
+    }
+  }
+
+  func recovery(_ current: [String: Data]) -> SyncPlan {
+    let expected = output
+    var files = result
+    var notes = warnings
+    var used = Set(expected.keys.map { linkKey(path: $0) })
+    for path in current.keys.sorted() {
+      guard let bytes = current[path], bytes != local[path], bytes != expected[path] else {
+        continue
+      }
+      let name: String
+      if local[path] == nil && used.insert(linkKey(path: path)).inserted {
+        // A new, unrelated file should never be moved to Trash.
+        name = path
+      } else {
+        name = Self.recoveredName(path, used: &used, local: current)
+        notes.append("External edit · preserve as " + name)
+      }
+      files.append(SyncRevision(fileID: UUID(), path: name, bytes: bytes))
+    }
+    let planned = Dictionary(uniqueKeysWithValues: files.map { ($0.path, $0.bytes) })
+    let paths = Set(current.keys).union(planned.keys).filter { current[$0] != planned[$0] }.sorted()
+    return SyncPlan(
+      parent: target, target: target, local: current, result: files,
+      changes: ["Finish interrupted sync, then preview again"]
+        + paths.map {
+          (planned[$0] == nil ? "Move to local Trash · " : "Write locally · ") + $0
+        }, warnings: notes)
+  }
+
   /// Merge by stable identity first. Match external moves by unique unchanged
   /// content only. An ambiguous edit never replaces either writer's bytes.
   static func make(
@@ -99,14 +151,7 @@ struct SyncPlan: Codable, Sendable {
       add(SyncRevision(fileID: UUID(), path: path, bytes: remaining[path]!))
     }
     for (path, data) in recovered {
-      let stem = (path as NSString).deletingPathExtension
-      let ext = (path as NSString).pathExtension
-      var n = 1
-      var name: String
-      repeat {
-        name = stem + " recovered " + String(n) + (ext.isEmpty ? "" : "." + ext)
-        n += 1
-      } while !used.insert(linkKey(path: name)).inserted || local[name] != nil
+      let name = recoveredName(path, used: &used, local: local)
       result.append(SyncRevision(fileID: UUID(), path: name, bytes: data))
       warnings.append("Conflict · keep both · " + name)
     }

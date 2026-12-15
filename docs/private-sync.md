@@ -10,15 +10,17 @@ Cairn syncs a whole vault or one folder between separate local copies. Local edi
 4. On the second device open an empty folder, use its own code, preview and apply. An already populated folder can produce recovered copies. Confirm the scope carefully. Matching names with different contents on first connection keep both versions.
 5. After editing, save, open **Private sync**, preview and apply on the writer, then preview and apply on other devices. Recheck after another writer publishes. There is no continuous background sync.
 
+The app uses the volume identifier, file number and creation time to recognize a vault renamed on the same filesystem. Providers lacking these identifiers use a container-relative or provider path. Moving across volumes, reinstalling or restoring onto a new device can require pairing again. Open the moved vault’s sync settings to refresh its registered scope before connecting another vault.
+
 The app stores one connection per vault and checks for overlapping scopes on the device. **Disconnect device** removes its Keychain item and leaves files and encrypted history in place. Server access continues until the administrator revokes that token. Keep a separate backup of any unshared edits.
 
 ### Conflicts, deletion and restore
 
 - A missing local file normally downloads again. To deliberately propagate a deletion, enable **Publish locally missing files as deletions** for that preview. Check each deletion before applying. Missing folders, unreadable entries, symlinks and detected cloud placeholders stop sync. A provider can still silently omit files.
-- A unique unchanged file moved locally keeps its ID. Ambiguous moves and simultaneous edits can produce a recovered copy. Markdown uses a three-way Unicode diff for disjoint edits up to 512 KiB. Overlaps, larger conflicting documents and binary conflicts preserve both versions. A concurrent delete and edit preserves the edit as a recovered file.
+- A unique unchanged file moved locally keeps its ID. Ambiguous moves and simultaneous edits can produce a recovered copy. Markdown uses a three-way word diff for disjoint edits up to 512 KiB. Concurrent changes to the same word, larger conflicting documents and binary conflicts preserve both versions. A concurrent delete and edit preserves the edit as a recovered file.
 - Files removed during installation move into `.trash/Cairn` under the selected scope. Hidden settings such as `.obsidian` stay local. Empty folders and file metadata do not sync. Check embeds outside the scope manually.
 - To restore, first sync current edits. Preview again and choose **Review restore** under **Revision history**. Review the file list and confirm. This publishes the entire selected revision as a new snapshot. Earlier snapshots remain available.
-- After interruption, reopen **Private sync** and preview again. Accepted chunks can be reused. A pending install can require a second preview to catch up. If history is missing after a server rollback, keep local copies, stop writes and verify the backup. Recover into a fresh empty vault and compare before reconnecting an older device.
+- After interruption, reopen **Private sync** and preview again. Accepted chunks can be reused. A pending install can require a second preview to catch up. If the destination is blocked or history has advanced, back up local edits and choose **Discard pending sync** to clear the pending install and queued transfer. This leaves local files and server history intact. Review the next preview carefully before applying. If history is missing after a server rollback, keep local copies, stop writes and verify the backup. Recover into a fresh empty vault and compare before reconnecting an older device.
 
 ## Provisioning
 
@@ -30,7 +32,7 @@ python3 deploy/pair.py issue phone --server https://notes.example.org
 python3 deploy/pair.py issue ipad --server https://notes.example.org
 ```
 
-Only copy `grants.json` to the server, using a private channel. **Never deploy recovery.json.** It contains the encryption key and device tokens. Protect it separately from the server and refresh its offline backup after changes. The pairing code is base64-encoded JSON, reusable until revoked. It is not a single-use invitation.
+Only copy `grants.json` to the server, using a private channel. It contains SHA-256 hashes of random device tokens, share IDs and permissions. Earlier PR builds used plaintext tokens. Run `python3 deploy/pair.py export` on the trusted administrator machine to regenerate the grants from existing recovery material without rotating credentials. Replace the old file before starting the new server. If you tested an earlier path-based Apple build, disconnect it before upgrading, then pair again and review the initial preview. **Never deploy recovery.json.** It contains the encryption key and device tokens. Protect it separately from the server and refresh its offline backup after changes. The pairing code is base64-encoded JSON, reusable until revoked. It is not a single-use invitation.
 
 For local testing use `--server http://127.0.0.1:47392` when creating codes. Loopback works on the Mac and its simulators. A physical device needs HTTPS and a reachable hostname.
 

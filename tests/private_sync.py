@@ -3,6 +3,7 @@ import base64
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 import json
+import hashlib
 import os
 from pathlib import Path
 import secrets
@@ -37,6 +38,10 @@ def client(url, directory, command, token=reader, secret=key):
                                                    TEST_TOKEN=token, TEST_KEY=secret))
 
 
+def grant(share, token, write):
+    return dict(share=share, token_hash=hashlib.sha256(token.encode()).hexdigest(), write=write)
+
+
 def request(url, path, token, data=None, room=share, expected=None):
     req = Request(f"{url}/v1/shares/{room}/{path}", method="GET" if data is None else "PUT",
                   data=data, headers={"Authorization": f"Bearer {token}"} if token else {})
@@ -52,11 +57,12 @@ def request(url, path, token, data=None, room=share, expected=None):
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     db, grants = root / "log.sqlite", root / "grants.json"
-    grants.write_text(json.dumps([dict(share=share, token=writer, write=True),
-                                  dict(share=share, token=reader, write=False),
-                                  dict(share=other, token=second, write=True)]))
+    grants.write_text(json.dumps([grant(share=share, token=writer, write=True),
+                                  grant(share=share, token=reader, write=False),
+                                  grant(share=other, token=second, write=True)]))
     a, b = root / "A", root / "B"
     with server(db, grants) as url:
+        assert request(url, "next/start", hashlib.sha256(writer.encode()).hexdigest())[0] == 403
         client(url, a, "queue", writer)
         client(url, a, "denied")
         queue = json.loads((a / share / "outbox.json").read_text())
@@ -98,7 +104,7 @@ with tempfile.TemporaryDirectory() as tmp:
         damaged = body[:-1] + bytes([body[-1] ^ 1])
         assert request(url, op, writer, damaged)[0] == 200
         client(url, root / "tampered", "reject")
-    grants.write_text(json.dumps([dict(share=share, token=reader, write=False)]))
+    grants.write_text(json.dumps([grant(share=share, token=reader, write=False)]))
     with server(db, grants) as url:
         client(url, a, "denied", writer)
         assert request(url, "next/start", writer)[0] == 403

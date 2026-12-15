@@ -43,6 +43,14 @@ final class SyncTests: XCTestCase {
         try await two.apply(two.preview().plan)
         XCTFail("Viewer uploaded an edit")
       } catch SyncFault.http(403) {}
+      let rejected = await two.hasPendingWork
+      XCTAssertTrue(rejected)
+      try await two.discardPendingWork()
+      let cleared = await two.hasPendingWork
+      XCTAssertFalse(cleared)
+      let next = try await two.preview()
+      XCTAssertEqual(next.queued, 0)
+      XCTAssertTrue(next.plan.uploads)
       XCTAssertEqual(try Data(contentsOf: b.appending(path: "Trail.md")), Data("private edit".utf8))
       return
     }
@@ -123,6 +131,14 @@ final class SyncTests: XCTestCase {
 
   func testPairingStorage() throws {
     let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    let moved = root.appendingPathExtension("moved")
+    let fm = FileManager.default
+    try fm.createDirectory(
+      at: root.appending(path: "Notes/Child"), withIntermediateDirectories: true)
+    defer {
+      try? fm.removeItem(at: root)
+      try? fm.removeItem(at: moved)
+    }
     let pair = SyncPair(
       server: URL(string: "https://example.invalid")!, share: String(repeating: "a", count: 32),
       token: String(repeating: "b", count: 64), key: Data(repeating: 5, count: 32))
@@ -134,8 +150,15 @@ final class SyncTests: XCTestCase {
     let child = root.appending(path: "Notes/Child")
     defer { try? SavedPair.remove(child) }
     XCTAssertThrowsError(try saved.save(child))
-    try SavedPair.remove(root)
+    let original = try SyncIdentity.account(root)
+    try fm.moveItem(at: root, to: moved)
+    defer { try? SavedPair.remove(moved) }
+    XCTAssertEqual(try SyncIdentity.account(moved), original)
+    XCTAssertEqual(try SavedPair.read(moved)?.pair.key, pair.key)
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
     XCTAssertNil(try SavedPair.read(root))
+    try SavedPair.remove(moved)
+    XCTAssertNil(try SavedPair.read(moved))
   }
 
   func testAbandonedUploadIsNotReplayed() async throws {
@@ -157,6 +180,22 @@ final class SyncTests: XCTestCase {
     try await client.stagePart(nil)
     let empty = await client.pending
     XCTAssertEqual(empty, 0)
+  }
+
+  func testRecoveryPreservesNewFilesAndRelativeLinks() throws {
+    let path = "Trips/Camp.md"
+    let remote = SyncRevision(fileID: UUID(), path: path, bytes: Data("new".utf8))
+    let before = [path: Data("old".utf8)]
+    let version = UUID()
+    let pending = SyncPlan(
+      parent: version, target: version, local: before, result: [remote], changes: [], warnings: [])
+    let local = [path: Data("[map](map.pdf)".utf8), "Trips/Journal.md": Data("today".utf8)]
+    XCTAssertFalse(pending.needsReplay(local))
+    XCTAssertTrue(pending.needsReplay([path: remote.bytes]))
+    let recovery = pending.recovery(local)
+    XCTAssertEqual(recovery.output["Trips/Journal.md"], local["Trips/Journal.md"])
+    XCTAssertEqual(recovery.output["Trips/Camp recovered 1.md"], local[path])
+    XCTAssertEqual(recovery.output[path], remote.bytes)
   }
 
   func testInvalidDestinations() throws {

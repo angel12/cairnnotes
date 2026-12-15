@@ -11,6 +11,7 @@ target/debug/relay --ephemeral > "$work/url" &
 relay=$!
 trap 'kill "$relay" 2>/dev/null || true' EXIT
 # Fresh, disposable test credentials only. Xcode records build settings in its logs.
+token_hash() { printf '%s' "$1" | shasum -a 256 | cut -d' ' -f1; }
 share=$(openssl rand -hex 16)
 token=$(openssl rand -hex 32)
 key=$(openssl rand -hex 32)
@@ -18,8 +19,8 @@ mac_share=$(openssl rand -hex 16)
 mobile_share=$(openssl rand -hex 16)
 mac_token=$(openssl rand -hex 32)
 mobile_token=$(openssl rand -hex 32)
-printf '[{"share":"%s","token":"%s","write":true},{"share":"%s","token":"%s","write":true},{"share":"%s","token":"%s","write":true}]' \
-  "$share" "$token" "$mac_share" "$mac_token" "$mobile_share" "$mobile_token" > "$work/grants.json"
+printf '[{"share":"%s","token_hash":"%s","write":true},{"share":"%s","token_hash":"%s","write":true},{"share":"%s","token_hash":"%s","write":true}]' \
+  "$share" "$(token_hash "$token")" "$mac_share" "$(token_hash "$mac_token")" "$mobile_share" "$(token_hash "$mobile_token")" > "$work/grants.json"
 CAIRN_PORT=0 target/debug/cairn-server "$work/test.sqlite" "$work/grants.json" > "$work/private-url" &
 private=$!
 trap 'kill "$relay" "$private" 2>/dev/null || true' EXIT
@@ -53,8 +54,8 @@ trap 'kill "$relay" 2>/dev/null || true' EXIT
 cp "$work/test.sqlite" "$work/backup.sqlite"
 mac_reader=$(openssl rand -hex 32)
 mobile_reader=$(openssl rand -hex 32)
-printf '[{"share":"%s","token":"%s","write":false},{"share":"%s","token":"%s","write":false}]' \
-  "$mobile_share" "$mac_reader" "$mac_share" "$mobile_reader" > "$work/readers.json"
+printf '[{"share":"%s","token_hash":"%s","write":false},{"share":"%s","token_hash":"%s","write":false}]' \
+  "$mobile_share" "$(token_hash "$mac_reader")" "$mac_share" "$(token_hash "$mobile_reader")" > "$work/readers.json"
 CAIRN_PORT=0 target/debug/cairn-server "$work/backup.sqlite" "$work/readers.json" > "$work/restore-url" &
 private=$!
 trap 'kill "$relay" "$private" 2>/dev/null || true' EXIT
