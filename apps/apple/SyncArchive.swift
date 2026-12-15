@@ -76,7 +76,7 @@ struct SyncArchive: Sendable {
     return bytes
   }
 
-  func files(_ id: UUID?) async throws -> [SyncRevision] {
+  func files(_ id: UUID?, matching path: String? = nil) async throws -> [SyncRevision] {
     guard let id else { return [] }
     guard let version = history.first(where: { $0.id == id }) else {
       throw SyncFault.historyChanged
@@ -90,10 +90,12 @@ struct SyncArchive: Sendable {
       try Task.checkCancellation()
       guard ids.insert(entry.id).inserted, names.insert(linkKey(path: entry.path)).inserted
       else { throw SyncFault.invalidResponse }
+      guard (entry.lineage == nil) == (entry.replica == nil) else { throw SyncFault.invalidResponse }
+      if let path, entry.path != path { continue }
       var file = SyncRevision(fileID: entry.id, path: entry.path, bytes: try await read(entry.parts))
       if let lineage = entry.lineage, let hashes = entry.replica {
         file.document = SyncDocument(lineage: lineage, state: try await read(hashes))
-      } else if entry.lineage != nil || entry.replica != nil { throw SyncFault.invalidResponse }
+      }
       result.append(file)
     }
     return result

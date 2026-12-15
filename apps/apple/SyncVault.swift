@@ -402,7 +402,7 @@ actor VaultSync {
     try await archive.transport.checkOwnership()
     try await refresh()
     guard installed == archive.history.last?.id,
-      let file = try await archive.files(installed).first(where: { $0.path == path })
+      let file = try await archive.files(installed, matching: path).first
     else { return nil }
     return (installed, file, state)
   }

@@ -249,10 +249,11 @@ struct NoteView: View {
           return
         }
         let label = collaborationName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let roleLabel = (report?.role == "viewer" || access == .viewer) ? "Viewer " : "Editor "
         let name =
           label.isEmpty
           ? (entry.pair.owner == true
-            ? "Owner" : "Editor " + (entry.pair.memberID ?? liveSessionID.uuidString).prefix(4)) : label
+            ? "Owner" : roleLabel + (entry.pair.memberID ?? liveSessionID.uuidString).prefix(4)) : label
         let live = try LiveSync(
           pair: entry.pair, report: report, privateAccess: access, version: version,
           file: file, state: state, name: name, sessionID: liveSessionID)
@@ -263,8 +264,17 @@ struct NoteView: View {
           guard active(), SavedPair.generation == generation else { break }
           if !library.locked && !library.noteSheetOpen && !editor.liveComposing {
             try entry.checkFolder(root)
-            let (next, selection) = try live.reconcile(
-              bodyText, selection: editor.liveSelection, disk: original)
+            let next: String
+            let selection: NSRange
+            do {
+              (next, selection) = try live.reconcile(bodyText, selection: editor.liveSelection, disk: original)
+            } catch NoteError.changed where live.viewer {
+              editor.showPeers([])
+              liveStatus = "Coediting paused"
+              library.syncNeedsAttention = true
+              library.syncMessage = "Reconcile this viewer’s local edits in Private sync to resume coediting."
+              return
+            }
             if !next.utf8.elementsEqual(bodyText.utf8) {
               guard editor.applyLiveText(next, selection: selection) else { throw SyncFault.busy }
               update(next)
@@ -276,6 +286,7 @@ struct NoteView: View {
             do { try await live.publish(caret: editor.liveCaret, length: editor.liveSelection.length) } catch SyncFault.http(412) {
               // Another editor won the append, or membership rotated.
               if let report, try await entry.pair.membership().epoch != report.epoch { break }
+              try await live.pull()
               continue
             }
           }
@@ -285,6 +296,11 @@ struct NoteView: View {
           liveStatus = ""
           editor.showPeers([])
         }
+      } catch SyncFault.busy {
+        guard active() else { return }
+        editor.showPeers([])
+        liveStatus = "Waiting for sync"
+        try? await Task.sleep(for: .seconds(1))
       } catch {
         guard active() else { return }
         editor.showPeers([])

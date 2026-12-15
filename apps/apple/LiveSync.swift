@@ -357,10 +357,7 @@ struct LiveHistory: Sendable {
   }
 
   func combine(old: SyncRevision, remote: SyncRevision, path: String, local: Data) throws -> SyncRevision? {
-    guard path.lowercased().hasSuffix(".md"), max(old.bytes.count, local.count, remote.bytes.count) <= 512 * 1024,
-      let original = String(data: old.bytes, encoding: .utf8),
-      let text = String(data: local, encoding: .utf8),
-      let latest = String(data: remote.bytes, encoding: .utf8)
+    guard path.lowercased().hasSuffix(".md"), max(old.bytes.count, local.count, remote.bytes.count) <= 512 * 1024
     else { return nil }
     let lineage = old.document?.lineage ?? version
     if let next = remote.document {
@@ -372,11 +369,16 @@ struct LiveHistory: Sendable {
     let room = Self.room(share: share, key: key, file: old, version: version)
     let cache = state.appending(path: "live-" + room)
     let cached = FileManager.default.fileExists(atPath: cache.path)
-    if !cached, local == old.bytes, remote.document != nil {
+    if !cached, local == old.bytes {
+      guard remote.document != nil else { return nil }
       var file = SyncRevision(fileID: old.fileID, path: path, bytes: remote.bytes)
       file.document = remote.document
       return file
     }
+    guard let original = String(data: old.bytes, encoding: .utf8),
+      let text = String(data: local, encoding: .utf8),
+      let latest = String(data: remote.bytes, encoding: .utf8)
+    else { return nil }
     let base = try Self.replica(old, text: original)
     var localReplica = base
     if cached {
