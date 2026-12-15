@@ -1,0 +1,31 @@
+[package]
+name = "cairn-agent"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "cairn"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+anyhow = "1"
+base64 = "0.23"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
+ring = "0.17"
+walkdir = "2"
+cairn = { path = ".." }
+clap = { version = "4", features = ["derive"] }
+model2vec-rs = { version = "0.6.1", default-features = false, features = ["local-only"] }
+# Enable the pure Rust regex backend without the C++ tokenizer trainer.
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+rmcp = { version = "3.14", features = ["transport-io"] }
+rustix = { version = "1", features = ["fs"] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+uuid = { version = "1", features = ["v4", "serde"] }

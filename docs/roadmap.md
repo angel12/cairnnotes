@@ -30,6 +30,7 @@ Track three promises independently for every format. Can we **preserve** it unto
 | 3 · Daily use beta | Use Live Preview, properties, keyboard commands, daily notes, templates, multi-pane navigation and richer search | Complete a week of work on a backed-up vault, compare results in Obsidian and document remaining gaps |
 | 4 · Shared vaults | Invite another person to a folder, choose viewer or editor, see live changes and revoke access | Verify membership changes offline and online, key rotation if encrypted, and isolation of unshared files |
 | 5 · Broader parity | Work with graphs, Canvas, Bases and advanced workflows | Publish per-feature comparison results and unsupported cases before claiming parity |
+| 6 · [Agent access](phase-6.md) | Find and cite [ranked passages](phase-6.md#phase-6e--semantic-retrieval) through the CLI and MCP, authorize and review agent edits, and [mirror a private share](headless.md) on a headless host | Verify Hermes discovery, folder isolation, unchanged fixtures and Apple-to-headless snapshot recovery. Confirm paraphrase retrieval and refresh after edits. Test conflicts, revocation and rollback before enabling writes |
 
 After the local alpha, run the core tests on Windows and Linux and build a Kotlin binding smoke test. Choose desktop shells after measuring editor portability. Avoid tying the other clients to Apple services.
 

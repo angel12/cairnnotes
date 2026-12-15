@@ -1,0 +1,94 @@
+import Foundation
+
+/// Exercise the real CLI and the same local review code as the Mac sheet.
+@main @MainActor struct AgentReview {
+  static func denied(_ operation: () throws -> Void) {
+    do {
+      try operation()
+      fatalError("Unexpected success")
+    } catch {}
+  }
+
+  static func main() throws {
+    let fm = FileManager.default
+    let temp = fm.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? fm.removeItem(at: temp) }
+    let disk = VaultDisk(
+      root: temp.appending(path: "Vault"), recoveryRoot: temp.appending(path: "Recovery"))
+    try fm.createDirectory(at: disk.root, withIntermediateDirectories: true)
+    let store = AgentStore(disk: disk)
+    let path = "Research/Crête.md"
+    let before = Data("First\r\n".utf8)
+    try disk.create(path, data: before)
+    let file = try disk.file(path)
+    let grant = try store.grant(name: "Hermes", folder: "Research", create: true, append: true)
+    func cli(_ args: String...) throws -> [String: Any] {
+      let process = Process()
+      process.executableURL = URL(fileURLWithPath: CommandLine.arguments[1])
+      process.arguments =
+        [
+          "--vault", try store.scope(grant.folder).path, "--grant", store.directory(grant).path,
+          "--json",
+        ] + args
+      let output = Pipe()
+      process.standardOutput = output
+      try process.run()
+      let data = output.fileHandleForReading.readDataToEndOfFile()
+      process.waitUntilExit()
+      guard process.terminationStatus == 0 else { throw VaultIssue("CLI failed") }
+      return try JSONSerialization.jsonObject(with: data) as! [String: Any]
+    }
+    func request(_ receipt: [String: Any]) throws -> AgentEntry {
+      let active = try store.grants().first!
+      return try store.history(active).first { $0.request.id == receipt["id"] as? String }!
+    }
+    func check(_ condition: Bool) { precondition(condition) }
+    let revision = try cli("read", "Crête.md")["revision"] as! String
+    let receipt = try cli("propose-append", "Crête.md", revision, "🌲\n")
+    let pending = try request(receipt)
+    try check(file.read() == before)
+    let queued = store.directory(grant).appending(path: pending.request.id + ".request")
+    let saved = try Data(contentsOf: queued)
+    try (saved + Data(" ".utf8)).write(to: queued, options: .atomic)
+    denied { try store.decide(pending, .approve) }
+    try saved.write(to: queued, options: .atomic)
+    try disk.checkpoint("unsaved", path: path, original: before)
+    denied { try store.decide(pending, .approve) }
+    try disk.clear(path)
+    try file.replace(Data("external".utf8), expecting: before)
+    denied { try store.decide(pending, .approve) }
+    try file.replace(before, expecting: Data("external".utf8))
+    try store.decide(pending, .approve)
+    denied { try store.decide(pending, .approve) }
+    let after = before + Data("🌲\n".utf8)
+    try check(file.read() == after)
+    let approved = try request(receipt)
+    try file.replace(before, expecting: after)
+    denied { try store.decide(approved, .undo) }
+    try file.replace(after, expecting: before)
+    // Simulate a crash after installing the note and before committing the final status.
+    let journal = store.directory(grant).appending(path: approved.request.id + ".request")
+    var interrupted = approved.request
+    interrupted.status = .applying
+    try JSONEncoder().encode(interrupted).write(to: journal, options: .atomic)
+    try store.decide(request(receipt), .reconcile)
+    try check(request(receipt).request.phase == .applied)
+    try store.decide(request(receipt), .undo)
+    try check(file.read() == before)
+    try check(request(receipt).request.phase == .undone)
+    let create = try cli("propose-create", "New.md", "new note")
+    let collision = try cli("propose-create", "New.md", "conflict")
+    try store.decide(request(create), .approve)
+    denied { try store.decide(request(collision), .approve) }
+    try store.decide(request(collision), .reject)
+    try check(request(collision).request.phase == .rejected)
+    let last = try cli("propose-create", "Denied.md", "denied")
+    try store.revoke(grant)
+    denied { try store.decide(request(last), .approve) }
+    try store.decide(request(create), .undo)
+    try check(disk.trashed().contains { $0.path == "Research/New.md" })
+    print(
+      "Verified Mac grants, CLI proposals, draft and revision conflicts, recovery, revocation, undo and Trash"
+    )
+  }
+}

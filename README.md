@@ -2,6 +2,12 @@
 
 Cairn is a local-first Markdown editor for Mac, iPhone and iPad. It opens an existing Obsidian vault as a folder and stores ordinary Markdown files and attachments. The shared Rust library handles parsing, link resolution and experimental sync. The Apple apps use SwiftUI and TextKit.
 
+**Phase 6E · Semantic retrieval preview.** [Find passages and related notes](docs/phase-6.md#phase-6e--semantic-retrieval) in local vaults and headless replicas. Run `cairn install-model` once for offline English embeddings. Ranked keyword search works without a model.
+
+**Phase 6D · Headless sync preview.** [Set up a viewer replica](docs/headless.md) for agents on Linux or macOS. Pull once or poll a private share and query the last complete snapshot through MCP.
+
+**Phase 6 · Agent access preview.** [Connect Hermes or use the CLI](docs/phase-6.md) to search saved Markdown, read notes, find open tasks and follow links in one local folder. By default agents can only read. On Mac, open **Vault options → AI Agents** to grant folder access, review proposed creations and appends, revoke a connection or undo an approved change.
+
 **Phase 5 · Broader compatibility.** Explore [graphs, Canvas, Bases tables, reading view and saved workspaces](docs/phase-5.md). The guide describes the supported subsets and file safety limits.
 
 **Phase 4 · Shared folders beta.** [Set up a shared folder](docs/shared-folders.md), invite viewers or editors from Cairn and enable live updates while the vault is open. Each folder has its own membership, revision history and keys.

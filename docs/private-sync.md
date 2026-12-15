@@ -1,6 +1,6 @@
 # Phase 2 · Private sync alpha
 
-Cairn syncs a whole vault or one folder between separate local copies. Local editing works offline. Sync is manual. Start with disposable copies and independent backups. The protocol has not had an independent security review.
+Cairn syncs a whole vault or one folder between separate local copies. Local editing works offline. Apple sync is manual. A [headless viewer](headless.md) can poll for published snapshots. Start with disposable copies and independent backups. The protocol has not had an independent security review.
 
 For other people, create a [dedicated shared folder](shared-folders.md) with separate credentials and history.
 

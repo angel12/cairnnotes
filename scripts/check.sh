@@ -20,6 +20,7 @@ fi
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
 cargo doc --workspace --no-deps
+scripts/agent-review.sh
 scripts/private-sync.sh
 cargo build --features relay --bin relay
 swiftc -D DEBUG -Xcc "-fmodule-map-file=$PWD/Generated/cairnFFI.modulemap" Generated/cairn.swift apps/apple/NoteFile.swift tests/Exchange.swift target/debug/libcairn.a -o target/exchange
