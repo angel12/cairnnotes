@@ -64,8 +64,36 @@ struct SyncFileAction: Codable, Sendable {
     try JSONEncoder().encode(item).write(to: state.appending(path: "action-" + item.from), options: .atomic)
   }
 
-  static func read(in state: URL, baseline: UUID, base: [SyncRevision], local: [String: Data])
-    throws -> (Set<String>, [String: String]) {
+  /// Consent covers the disappearance that followed it, nothing later. Drop a
+  /// record once its file is seen again at the old path (restored from Trash or
+  /// recreated), once the baseline it was tied to is no longer installed (the
+  /// sync that consumed it has advanced the baseline), or if it cannot be read.
+  /// A missing record only ever means review, so pruning errs towards asking.
+  static func prune(in state: URL, baseline: UUID?, local: [String: Data]) {
+    let fm = FileManager.default
+    guard let names = try? fm.contentsOfDirectory(atPath: state.path) else { return }
+    let records = names.filter { $0.hasPrefix("action-") }
+    guard !records.isEmpty else { return }
+    let present = Set(local.keys.map(digest))
+    for name in records {
+      let url = state.appending(path: name)
+      if let action = try? JSONDecoder().decode(Self.self, from: Data(contentsOf: url)),
+        "action-" + action.from == name, !present.contains(action.from), let baseline,
+        action.baseline == baseline || action.nextBaseline == baseline
+      {
+        continue
+      }
+      try? fm.removeItem(at: url)
+    }
+  }
+
+  /// `inTrash` reports whether Cairn's Trash still holds a file whose scope-relative
+  /// path has this digest. A trash record is honoured only while it does, so a note
+  /// restored from Trash that later disappears for another reason needs review.
+  static func read(
+    in state: URL, baseline: UUID, base: [SyncRevision], local: [String: Data],
+    inTrash: (String) -> Bool
+  ) throws -> (Set<String>, [String: String]) {
     var trashed = Set<String>()
     var moved: [String: String] = [:]
     let missing = base.filter { local[$0.path] == nil }
@@ -79,7 +107,10 @@ struct SyncFileAction: Codable, Sendable {
         guard FileManager.default.fileExists(atPath: url.path) else { break }
         let action = try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
         guard action.from == path, action.baseline == baseline || action.nextBaseline == baseline else { break }
-        guard let next = action.to else { trashed.insert(file.path); break }
+        guard let next = action.to else {
+          if inTrash(path) { trashed.insert(file.path) }
+          break
+        }
         if let destination = destinations[next] {
           moved[file.path] = destination
           break
@@ -494,12 +525,15 @@ actor VaultSync {
     try await archive.transport.checkOwnership()
     let inventory = try folder.inventory()
     let local = inventory.files
-    try await refresh()
-    let access = await archive.transport.access
-    UserDefaults.standard.set(access?.rawValue ?? "legacy", forKey: roleKey)
+    // The lock keeps the baseline fixed for the rest of the preview.
     let applied =
       FileManager.default.fileExists(atPath: baseline.path)
       ? try JSONDecoder().decode(UUID.self, from: Data(contentsOf: baseline)) : nil
+    // Before the network, so a note restored while offline loses its consent.
+    SyncFileAction.prune(in: state, baseline: applied, local: local)
+    try await refresh()
+    let access = await archive.transport.access
+    UserDefaults.standard.set(access?.rawValue ?? "legacy", forKey: roleKey)
     let latest = archive.history.last?.id
     var pending = try loadPlan()
     if let stale = pending,
@@ -556,7 +590,19 @@ actor VaultSync {
       }
       var actions: (Set<String>, [String: String]) = ([], [:])
       if automatic, access == .editor, let applied {
-        actions = try SyncFileAction.read(in: state, baseline: applied, base: base, local: local)
+        let prefix = folder.folder.isEmpty ? "" : folder.folder + "/"
+        var trash: Set<String>?
+        actions = try SyncFileAction.read(in: state, baseline: applied, base: base, local: local) {
+          // Cairn trashes into the vault's Trash; a folder can also hold its own.
+          // An unreadable Trash grants no consent.
+          if trash == nil {
+            let vaultWide = ((try? folder.vault.trashed()) ?? []).filter { $0.path.hasPrefix(prefix) }
+              .map { String($0.path.dropFirst(prefix.count)) }
+            let scoped = prefix.isEmpty ? [] : ((try? folder.disk.trashed()) ?? []).map(\.path)
+            trash = Set((vaultWide + scoped).map(SyncFileAction.digest))
+          }
+          return trash?.contains($0) == true
+        }
       }
       plan = try SyncPlan.make(
         base: base, remote: remote, local: local, parent: latest,

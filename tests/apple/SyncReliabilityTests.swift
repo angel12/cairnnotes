@@ -169,4 +169,57 @@ final class SyncReliabilityTests: XCTestCase {
     XCTAssertTrue(plan.warnings.isEmpty)
     XCTAssertEqual(plan.result.first?.document, remote.document)
   }
+
+  // MARK: #120 consent records
+
+  private func stateWithBaseline() throws -> (URL, UUID) {
+    let state = try temporaryDirectory()
+    let baseline = UUID()
+    try JSONEncoder().encode(baseline).write(to: state.appending(path: "applied.json"))
+    return (state, baseline)
+  }
+
+  func testTrashConsentNeedsTheFileInTrash() throws {
+    let (state, baseline) = try stateWithBaseline()
+    let base = [SyncRevision(fileID: UUID(), path: "Note.md", bytes: Data())]
+    try SyncFileAction.record(in: state, from: "Note.md", to: nil)
+    SyncFileAction.prune(in: state, baseline: baseline, local: [:])
+    let digest = SyncFileAction.digest("Note.md")
+    let trashed = try SyncFileAction.read(
+      in: state, baseline: baseline, base: base, local: [:], inTrash: { $0 == digest })
+    XCTAssertEqual(trashed.0, ["Note.md"])
+    // Restored from Trash, then lost another way: review instead of propagating.
+    let restored = try SyncFileAction.read(
+      in: state, baseline: baseline, base: base, local: [:], inTrash: { _ in false })
+    XCTAssertTrue(restored.0.isEmpty)
+  }
+
+  func testConsentEndsWhenTheFileReturnsOrTheBaselineMoves() throws {
+    let (state, baseline) = try stateWithBaseline()
+    let base = [SyncRevision(fileID: UUID(), path: "Note.md", bytes: Data())]
+    let record = state.appending(path: "action-" + SyncFileAction.digest("Note.md"))
+    // Trashed, then restored or recreated: seen again at the old path.
+    try SyncFileAction.record(in: state, from: "Note.md", to: nil)
+    SyncFileAction.prune(in: state, baseline: baseline, local: ["Note.md": Data()])
+    XCTAssertFalse(FileManager.default.fileExists(atPath: record.path))
+    let later = try SyncFileAction.read(
+      in: state, baseline: baseline, base: base, local: [:], inTrash: { _ in true })
+    XCTAssertTrue(later.0.isEmpty)
+    // Consumed by a sync that advanced the baseline.
+    try SyncFileAction.record(in: state, from: "Note.md", to: nil)
+    SyncFileAction.prune(in: state, baseline: UUID(), local: [:])
+    XCTAssertFalse(FileManager.default.fileExists(atPath: record.path))
+    // A move record ends the same way once its source returns.
+    try SyncFileAction.record(in: state, from: "Note.md", to: "Moved.md")
+    SyncFileAction.prune(in: state, baseline: baseline, local: ["Note.md": Data(), "Moved.md": Data()])
+    XCTAssertFalse(FileManager.default.fileExists(atPath: record.path))
+    // Unreadable records grant nothing.
+    try Data("damaged".utf8).write(to: record)
+    SyncFileAction.prune(in: state, baseline: baseline, local: [:])
+    XCTAssertFalse(FileManager.default.fileExists(atPath: record.path))
+    // A live record for a missing file stays.
+    try SyncFileAction.record(in: state, from: "Note.md", to: nil)
+    SyncFileAction.prune(in: state, baseline: baseline, local: ["Other.md": Data()])
+    XCTAssertTrue(FileManager.default.fileExists(atPath: record.path))
+  }
 }
