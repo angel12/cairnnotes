@@ -42,15 +42,25 @@ struct SavedPair: Codable, Equatable, Sendable {
   }
 
   private static func query(_ root: URL) throws -> [String: Any] {
+    query(account: try SyncIdentity.account(root))
+  }
+
+  private static func query(account: String) -> [String: Any] {
     [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: "com.cairnnotes.private-sync.v1",
-      kSecAttrAccount as String: try SyncIdentity.account(root),
+      kSecAttrAccount as String: account,
     ]
   }
 
   @MainActor static func read(_ root: URL) throws -> [SavedPair] {
-    var attributes = try query(root)
+    let entries = try saved(account: SyncIdentity.account(root))
+    try updateScopes(root, entries)
+    return entries
+  }
+
+  @MainActor static func saved(account: String) throws -> [SavedPair] {
+    var attributes = query(account: account)
     attributes[kSecReturnData as String] = true
     var value: CFTypeRef?
     let status = SecItemCopyMatching(attributes as CFDictionary, &value)
@@ -58,21 +68,36 @@ struct SavedPair: Codable, Equatable, Sendable {
     guard status == errSecSuccess, let data = value as? Data else {
       throw VaultIssue("Cannot read this device’s Keychain.")
     }
-    let entries = try decode(data)
-    try updateScopes(root, entries)
-    return entries
+    return try decode(data)
+  }
+
+  private static var scopesURL: URL {
+    URL.applicationSupportDirectory.appending(path: "SyncScopes.json")
+  }
+
+  private static func readScopes() throws -> [String: String] {
+    FileManager.default.fileExists(atPath: scopesURL.path)
+      ? try JSONDecoder().decode([String: String].self, from: Data(contentsOf: scopesURL)) : [:]
+  }
+
+  private static func writeScopes(_ scopes: [String: String]) throws {
+    try FileManager.default.createDirectory(
+      at: scopesURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    // Folder paths and share IDs; protected at rest but kept in backups so a
+    // restored device still refuses overlapping connections.
+    try VaultDisk.writePrivately(JSONEncoder().encode(scopes), to: scopesURL)
+  }
+
+  private static func scopePath(_ root: URL, _ folder: String) -> String {
+    linkKey(path: root.appending(path: folder).resolvingSymlinksInPath().standardizedFileURL.path)
   }
 
   private static func updateScopes(_ root: URL, _ entries: [Self], commit: Bool = true) throws {
-    let url = URL.applicationSupportDirectory.appending(path: "SyncScopes.json")
-    let prior =
-      FileManager.default.fileExists(atPath: url.path)
-      ? try JSONDecoder().decode([String: String].self, from: Data(contentsOf: url)) : [:]
+    let prior = try readScopes()
     let account = try SyncIdentity.account(root)
     var scopes = prior.filter { $0.key != account && !$0.key.hasPrefix(account + "/") }
     for entry in entries {
-      let path = linkKey(
-        path: root.appending(path: entry.folder).resolvingSymlinksInPath().standardizedFileURL.path)
+      let path = scopePath(root, entry.folder)
       guard
         !scopes.values.contains(where: {
           path == $0 || path.hasPrefix($0 + "/") || $0.hasPrefix(path + "/")
@@ -83,11 +108,114 @@ struct SavedPair: Codable, Equatable, Sendable {
       scopes[account + "/" + entry.pair.share] = path
     }
     if !commit || prior == scopes { return }
-    try FileManager.default.createDirectory(
-      at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-    // Folder paths and share IDs; protected at rest but kept in backups so a
-    // restored device still refuses overlapping connections.
-    try VaultDisk.writePrivately(JSONEncoder().encode(scopes), to: url)
+    try writeScopes(scopes)
+  }
+
+  /// A connection registered for another vault identity whose folder overlaps this
+  /// vault, while no directory with that identity remains on the recorded path.
+  /// A vault restored from backup, migrated or copied back to the same path gets a
+  /// new identity; its old registration would otherwise refuse every new pairing.
+  struct StaleScope: Equatable, Sendable {
+    /// The previous vault's identity, which is also its Keychain account.
+    let account: String
+    let share: String
+    let path: String
+  }
+
+  /// Never lists an entry whose vault may still be on the recorded path, and never
+  /// changes anything: removing or adopting one is the user's decision, because the
+  /// identity check is what stops a different folder inheriting a connection.
+  static func staleScopes(_ root: URL) throws -> [StaleScope] {
+    let account = try SyncIdentity.account(root)
+    let real = root.resolvingSymlinksInPath().standardizedFileURL
+    let rootKey = scopePath(root, "")
+    var result: [StaleScope] = []
+    for (key, path) in try readScopes() {
+      let parts = key.split(separator: "/", maxSplits: 1).map(String.init)
+      guard parts.count == 2, parts[0] != account,
+        path == rootKey || path.hasPrefix(rootKey + "/") || rootKey.hasPrefix(path + "/"),
+        present(parts[0], along: path, root: real, rootKey: rootKey) == false
+      else { continue }
+      result.append(StaleScope(account: parts[0], share: parts[1], path: path))
+    }
+    return result.sorted { ($0.account, $0.share) < ($1.account, $1.share) }
+  }
+
+  /// Whether a directory with identity `account` lies on the way to `path`: this
+  /// vault, its ancestors, or the folders between it and `path`. Nil when a
+  /// case-folded folder name matches more than one directory.
+  private static func present(_ account: String, along path: String, root: URL, rootKey: String)
+    -> Bool?
+  {
+    let components = root.pathComponents
+    var candidates = components.indices.map {
+      URL(fileURLWithPath: NSString.path(withComponents: Array(components[...$0])))
+    }
+    if path.hasPrefix(rootKey + "/") {
+      var current = root
+      for name in path.dropFirst(rootKey.count + 1).split(separator: "/").map(String.init) {
+        let entries = (try? FileManager.default.contentsOfDirectory(atPath: current.path)) ?? []
+        let matches = entries.filter { linkKey(path: $0) == name }
+        if matches.isEmpty { break }
+        guard matches.count == 1 else { return nil }
+        current = current.appending(path: matches[0])
+        candidates.append(current)
+      }
+    }
+    return candidates.contains { (try? SyncIdentity.account($0)) == account }
+  }
+
+  /// Every registration of `account` must be stale, so a vault that is still
+  /// present keeps all of its connections.
+  private static func staleRegistrations(_ root: URL, account: String) throws -> [String: String] {
+    let stale = try staleScopes(root).filter { $0.account == account }
+    let all = try readScopes().filter { $0.key.hasPrefix(account + "/") }
+    guard !stale.isEmpty, all.count == stale.count else {
+      throw VaultIssue("That connection belongs to a vault that is still here. Reopen sync.")
+    }
+    return all
+  }
+
+  /// Removes a previous copy's registration and its saved credentials. Local files
+  /// and encrypted history stay. If that copy was moved rather than replaced, it
+  /// must be paired again where it is now.
+  @MainActor static func forget(_ root: URL, account: String) throws {
+    let registered = try staleRegistrations(root, account: account)
+    let status = SecItemDelete(query(account: account) as CFDictionary)
+    guard status == errSecSuccess || status == errSecItemNotFound else {
+      throw VaultIssue("Cannot update Keychain (\(status)).")
+    }
+    try writeScopes(try readScopes().filter { registered[$0.key] == nil })
+    generation = UUID()
+  }
+
+  /// Moves a previous copy's saved connections to this vault after the user confirms
+  /// that this folder is that copy. Its sync state does not move: the first sync
+  /// starts without a baseline and needs review, so restored older files are
+  /// merged as a new device, keeping both versions, never published as edits.
+  @MainActor static func adopt(_ root: URL, account: String) throws -> [SavedPair] {
+    let registered = try staleRegistrations(root, account: account)
+    let current = try read(root)
+    let previous = try saved(account: account)
+    guard !previous.isEmpty else {
+      throw VaultIssue("No saved credentials for that connection. Forget it and pair again.")
+    }
+    let adopted = previous.map { entry in
+      var copy = entry
+      copy.folderIdentity =
+        entry.folder.isEmpty ? nil : try? SyncIdentity.account(root.appending(path: entry.folder))
+      return copy
+    }
+    try writeScopes(try readScopes().filter { registered[$0.key] == nil })
+    do {
+      try store(root, replacing: current, with: current + adopted)
+    } catch {
+      try? writeScopes(try readScopes().merging(registered) { kept, _ in kept })
+      throw error
+    }
+    // The credentials now live under this vault. An undeletable old item is inert.
+    _ = SecItemDelete(query(account: account) as CFDictionary)
+    return current + adopted
   }
 
   @MainActor static func preflight(_ root: URL, entries: [Self]) throws {
@@ -155,11 +283,53 @@ struct SyncSettings: View {
   @State private var reset = false
   @State private var disconnect = false
   @State private var ready = false
+  @State private var stale: [SavedPair.StaleScope] = []
+  @State private var adopting: String?
+  @State private var forgetting: String?
 
   private var configuration: SyncPair? { saved?.pair ?? (try? SyncPair(code: code)) }
   var body: some View {
     NavigationStack {
       Form {
+        if !stale.isEmpty {
+          Section("Previous connection") {
+            Text(
+              "This folder was connected under a different identity, usually because it was restored from a backup, migrated or copied back. Its old connection blocks pairing here."
+            )
+            .font(.caption)
+            ForEach(Array(Set(stale.map(\.account))).sorted(), id: \.self) { account in
+              let shares = stale.filter { $0.account == account }.map { String($0.share.prefix(8)) }
+              LabeledContent("Share", value: shares.joined(separator: ", "))
+              HStack {
+                Button("Use with this folder…") { adopting = account }
+                Spacer()
+                Button("Forget…", role: .destructive) { forgetting = account }
+              }.buttonStyle(.borderless)
+            }
+          }
+          .confirmationDialog(
+            "Is this folder the same vault, restored or copied back?",
+            isPresented: Binding(get: { adopting != nil }, set: { if !$0 { adopting = nil } }),
+            titleVisibility: .visible, presenting: adopting
+          ) { account in
+            Button("Use connection with this folder") { resolveStale(account, adopt: true) }
+          } message: { _ in
+            Text(
+              "Its credentials move to this folder. If the vault was moved elsewhere instead, open it there. The first sync needs review and keeps both versions of any file that differs."
+            )
+          }
+          .confirmationDialog(
+            "Forget the previous connection?",
+            isPresented: Binding(get: { forgetting != nil }, set: { if !$0 { forgetting = nil } }),
+            titleVisibility: .visible, presenting: forgetting
+          ) { account in
+            Button("Forget connection", role: .destructive) { resolveStale(account, adopt: false) }
+          } message: { _ in
+            Text(
+              "Removes its saved credentials from this device. Files and encrypted history stay. If the vault was moved elsewhere, pair it again there."
+            )
+          }
+        }
         if !connections.isEmpty {
           Section("Connections") {
             Picker(
@@ -461,6 +631,7 @@ struct SyncSettings: View {
     .task {
       do {
         connections = try SavedPair.read(root)
+        stale = (try? SavedPair.staleScopes(root)) ?? []
         select(connections.first)
         ready = true
         #if os(iOS)
@@ -476,6 +647,21 @@ struct SyncSettings: View {
     var notes = plan.warnings + (preview?.notices ?? [])
     if let skipped = preview?.skippedNotice { notes.append(skipped) }
     return notes
+  }
+
+  private func resolveStale(_ account: String, adopt: Bool) {
+    do {
+      if adopt {
+        connections = try SavedPair.adopt(root, account: account)
+        select(connections.first)
+        message = "Connection restored · preview to review the first sync"
+      } else {
+        try SavedPair.forget(root, account: account)
+        message = "Previous connection removed"
+      }
+      library.syncGeneration = UUID()
+    } catch { self.error = error.localizedDescription }
+    stale = (try? SavedPair.staleScopes(root)) ?? []
   }
 
   private func select(_ entry: SavedPair?) {

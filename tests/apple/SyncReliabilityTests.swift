@@ -222,4 +222,52 @@ final class SyncReliabilityTests: XCTestCase {
     SyncFileAction.prune(in: state, baseline: baseline, local: ["Other.md": Data()])
     XCTAssertTrue(FileManager.default.fileExists(atPath: record.path))
   }
+
+  // MARK: #114 stale registrations
+
+  @MainActor func testRestoredVaultCanAdoptOrForgetItsPreviousConnection() throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appending(path: UUID().uuidString)
+    try fm.createDirectory(at: root.appending(path: "Notes/Child"), withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: root) }
+    let pair = SyncPair(
+      server: try XCTUnwrap(URL(string: "https://example.invalid")), share: hex(32), token: hex(64),
+      key: Data(repeating: 7, count: 32))
+    let saved = SavedPair(pair: pair, folder: "Notes")
+    try SavedPair.store(root, replacing: [], with: [saved])
+    let original = try SyncIdentity.account(root)
+    XCTAssertTrue(try SavedPair.staleScopes(root).isEmpty)
+    // A vault that is still present is never offered, even to a nested vault it blocks.
+    let child = root.appending(path: "Notes/Child")
+    XCTAssertTrue(try SavedPair.staleScopes(child).isEmpty)
+    XCTAssertThrowsError(try SavedPair.forget(child, account: original))
+    XCTAssertThrowsError(try SavedPair.adopt(child, account: original))
+
+    // Restored from a backup to the same path: a new directory identity.
+    func replaceRoot() throws {
+      try fm.removeItem(at: root)
+      try fm.createDirectory(at: root.appending(path: "Notes"), withIntermediateDirectories: true)
+    }
+    try replaceRoot()
+    XCTAssertNotEqual(try SyncIdentity.account(root), original)
+    XCTAssertTrue(try SavedPair.read(root).isEmpty)
+    XCTAssertThrowsError(try SavedPair.preflight(root, entries: [saved]))
+    XCTAssertEqual(try SavedPair.staleScopes(root).map(\.share), [pair.share])
+
+    let adopted = try SavedPair.adopt(root, account: original)
+    XCTAssertEqual(adopted.map(\.pair), [saved.pair])
+    XCTAssertEqual(try SavedPair.read(root).map(\.pair), [saved.pair])
+    XCTAssertNotNil(try SavedPair.read(root).first?.folderIdentity)
+    XCTAssertTrue(try SavedPair.saved(account: original).isEmpty)
+    XCTAssertTrue(try SavedPair.staleScopes(root).isEmpty)
+
+    // Restored again, and this time forgotten.
+    let second = try SyncIdentity.account(root)
+    try replaceRoot()
+    XCTAssertEqual(try SavedPair.staleScopes(root).map(\.account), [second])
+    try SavedPair.forget(root, account: second)
+    XCTAssertTrue(try SavedPair.saved(account: second).isEmpty)
+    XCTAssertTrue(try SavedPair.staleScopes(root).isEmpty)
+    try SavedPair.preflight(root, entries: [saved])
+  }
 }
