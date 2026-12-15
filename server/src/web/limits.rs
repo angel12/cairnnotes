@@ -5,8 +5,8 @@
 //! account (the normalized email, whether or not it exists) and the whole
 //! instance. The instance ceiling is far above any one client's share, so one
 //! noisy address cannot lock everyone out. An address that recently signed in
-//! to an account keeps trying that account while strangers have exhausted its
-//! budget, so guessing cannot lock out its owner either.
+//! to an account has its own budget for that account, separate from the one
+//! strangers share, so guessing cannot lock out its owner either.
 use axum::http::HeaderMap;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -30,7 +30,13 @@ pub(super) struct Limiter {
     global: Vec<i64>,
     addresses: HashMap<String, Vec<i64>>,
     accounts: HashMap<String, Vec<i64>>,
+    /// Failures by a known address against its account, keyed by both.
+    vouched: HashMap<String, Vec<i64>>,
     known: HashMap<String, Vec<(String, i64)>>,
+}
+
+fn pair(account: &str, address: &str) -> String {
+    format!("{account}\n{address}")
 }
 
 fn recent(list: &mut Vec<i64>, now: i64, window: i64) -> usize {
@@ -64,11 +70,18 @@ impl Limiter {
         let Some(account) = account else {
             return true;
         };
+        if self.knows(now, address, account) {
+            let key = pair(account, address);
+            return count(&mut self.vouched, &key, now, ACCOUNT_WINDOW) < ACCOUNT_FAILURES;
+        }
         count(&mut self.accounts, account, now, ACCOUNT_WINDOW) < ACCOUNT_FAILURES
-            || self.known.get(account).is_some_and(|list| {
-                list.iter()
-                    .any(|(a, at)| a == address && *at > now - KNOWN_TTL)
-            })
+    }
+
+    fn knows(&self, now: i64, address: &str, account: &str) -> bool {
+        self.known.get(account).is_some_and(|list| {
+            list.iter()
+                .any(|(a, at)| a == address && *at > now - KNOWN_TTL)
+        })
     }
 
     pub(super) fn fail(&mut self, now: i64, address: &str, account: Option<&str>) {
@@ -78,11 +91,19 @@ impl Limiter {
             .or_default()
             .push(now);
         if let Some(account) = account {
-            self.accounts
-                .entry(account.to_owned())
-                .or_default()
-                .push(now);
+            // A known address spends its own budget, not the strangers' one.
+            let (map, key) = if self.knows(now, address, account) {
+                (&mut self.vouched, pair(account, address))
+            } else {
+                (&mut self.accounts, account.to_owned())
+            };
+            map.entry(key).or_default().push(now);
         }
+    }
+
+    /// Forgets which addresses vouch for `account`, after its password changed.
+    pub(super) fn forget(&mut self, account: &str) {
+        self.known.remove(account);
     }
 
     /// Remembers that `address` proved the password of `account`.
@@ -139,7 +160,7 @@ impl Proxies {
                 length.parse::<u8>().map_err(|_| invalid())?
             };
             // A mapped IPv6 range is stored as its IPv4 equivalent.
-            let length = if max == 32 && address.contains(':') {
+            let length = if max == 32 && address.contains(':') && item.contains('/') {
                 length.checked_sub(96).ok_or_else(invalid)?
             } else {
                 length
@@ -246,6 +267,31 @@ mod tests {
     }
 
     #[test]
+    fn a_known_address_has_its_own_account_budget_until_the_password_changes() {
+        let mut limits = Limiter::default();
+        limits.succeed(0, "203.0.113.9", "ops@example.org");
+        // Spread over several minutes so the per-address limit stays out of it.
+        for i in 0..ACCOUNT_FAILURES as i64 {
+            let now = 100 + i * ADDRESS_WINDOW;
+            assert!(limits.allows(now, "203.0.113.9", Some("ops@example.org")));
+            limits.fail(now, "203.0.113.9", Some("ops@example.org"));
+        }
+        let now = 100 + ACCOUNT_FAILURES as i64 * ADDRESS_WINDOW;
+        assert!(!limits.allows(now, "203.0.113.9", Some("ops@example.org")));
+        // Its guesses did not spend the budget other addresses share.
+        assert!(limits.allows(now, "198.51.100.1", Some("ops@example.org")));
+
+        let mut limits = Limiter::default();
+        limits.succeed(0, "203.0.113.9", "ops@example.org");
+        for i in 0..ACCOUNT_FAILURES {
+            limits.fail(10, &format!("198.51.100.{i}"), Some("ops@example.org"));
+        }
+        assert!(limits.allows(10, "203.0.113.9", Some("ops@example.org")));
+        limits.forget("ops@example.org");
+        assert!(!limits.allows(10, "203.0.113.9", Some("ops@example.org")));
+    }
+
+    #[test]
     fn global_ceiling_stops_distributed_guessing() {
         let mut limits = Limiter::default();
         for i in 0..GLOBAL_FAILURES {
@@ -305,6 +351,10 @@ mod tests {
         assert!(p.trusts("2001:db8:ffff::1".parse().unwrap()));
         assert!(p.trusts("192.0.2.5".parse().unwrap()));
         assert!(!p.trusts("192.0.2.6".parse().unwrap()));
+        let mapped = Proxies::parse(Some("::ffff:10.0.0.1, ::ffff:10.2.0.0/112")).unwrap();
+        assert!(mapped.trusts("10.0.0.1".parse().unwrap()));
+        assert!(!mapped.trusts("10.0.0.2".parse().unwrap()));
+        assert!(mapped.trusts("10.2.9.9".parse().unwrap()));
         for bad in ["10.0.0.0/33", "example.org", "10.0.0.0/x", "::/129"] {
             assert!(Proxies::parse(Some(bad)).is_err(), "{bad}");
         }

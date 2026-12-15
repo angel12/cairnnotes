@@ -741,7 +741,19 @@ impl Console {
         {
             return Err(Status::CONFLICT);
         }
+        // An address that knew the old password no longer vouches for itself.
+        let stale = (action == "password")
+            .then(|| {
+                tx.query_row("SELECT email FROM console_users WHERE id=?", [id], |r| {
+                    r.get::<_, String>(0)
+                })
+            })
+            .transpose()
+            .map_err(internal)?;
         tx.commit().map_err(internal)?;
+        if let Some(email) = stale {
+            self.limits.forget(&limits::account_key(&email));
+        }
         // The revision changed, so the account's web sessions are dead. Drop
         // them now rather than leaving them in the table until they expire.
         self.sessions.retain(|_, s| s.user != id);

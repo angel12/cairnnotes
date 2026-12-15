@@ -74,7 +74,7 @@ async function request(url, body, headers, method = body ? "POST" : "GET") {
         403: "Access denied. Check your credentials and permissions.",
         409: "This change conflicts with existing data. Refresh and check your changes.",
         412: "Membership changed. Refresh before trying again.",
-        429: "Too many attempts. Wait a minute and try again.",
+        429: "Too many attempts. Wait up to 15 minutes and try again.",
         503: "Server is busy. Try again shortly.",
       }[r.status] ||
         "Operation failed. Check the server logs and file permissions.",
