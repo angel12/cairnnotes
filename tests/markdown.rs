@@ -101,6 +101,22 @@ fn table_floods_are_capped_with_notices() {
     assert!(cells <= 10_000, "{cells} cells");
     assert_eq!(result.tables.len(), 1);
     assert!(result.notices.iter().any(|n| n.contains("cell limit")));
+    assert!(result.notices.iter().any(|n| n.contains("Stopped reading")));
+
+    // A table cut only by the global limit does not blame the per-table limit.
+    let small = "| a | b |\n|---|---|\n| 1 | 2 |\n\n";
+    let result = cairn::markdown_tables(&format!("{small}{flood}"));
+    assert_eq!(result.tables[0].len(), 2);
+    assert!(!result.notices.iter().any(|n| n.starts_with("Table 1 ")));
+
+    // Clipped cells stay within 4 KiB even when built from several fragments.
+    let fragments = format!(
+        "| h |\n|---|\n| {}`{}` |\n",
+        "a".repeat(4_095),
+        "b".repeat(10)
+    );
+    let cell = &cairn::markdown_tables(&fragments).tables[0][1][0];
+    assert!(cell.len() <= 4_096 && cell.ends_with('…'), "{}", cell.len());
 
     let many = "| a |\n|---|\n| b |\n\n".repeat(150);
     let result = cairn::markdown_tables(&many);
@@ -110,7 +126,7 @@ fn table_floods_are_capped_with_notices() {
     let long = format!("| h |\n|---|\n| {} |\n", "山".repeat(5_000));
     let result = cairn::markdown_tables(&long);
     let cell = &result.tables[0][1][0];
-    assert!(cell.len() <= 4_096 + '…'.len_utf8() && cell.ends_with('…'));
+    assert!(cell.len() <= 4_096 && cell.ends_with('…'));
     assert!(result.notices.iter().any(|n| n.contains("shortened")));
 
     let endless = "| a | b |\n|---|---|\n".repeat(60_000);

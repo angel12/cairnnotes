@@ -12,7 +12,9 @@ use serde::de::{
 use serde_yaml_ng::{Mapping, Value, value::TaggedValue};
 use std::cell::Cell;
 
-/// Without aliases a document has at most about one node per byte; allow
+/// Every node costs one unit and every scalar or tag costs its length, so
+/// replaying a long anchored string is charged for the bytes it copies.
+/// Without aliases a document costs at most about twice its size; allow
 /// generous reuse of anchors on top of that.
 fn budget(source: &str) -> usize {
     source.len().saturating_mul(4).saturating_add(256)
@@ -26,9 +28,12 @@ pub(crate) fn value(source: &str) -> Result<Value, String> {
         .map_err(|e| e.to_string())
 }
 
-/// Parse `source` into `T` through a budgeted `Value`.
+/// Parse `source` into `T` once the budgeted pass has shown its expansion is
+/// bounded. The typed parse runs on the source itself so scalars keep
+/// serde_yaml_ng's typed semantics (for example `name: 2026` as a string).
 pub(crate) fn from_str<T: DeserializeOwned>(source: &str) -> Result<T, String> {
-    serde_yaml_ng::from_value(value(source)?).map_err(|e| e.to_string())
+    value(source)?;
+    serde_yaml_ng::from_str(source).map_err(|e| e.to_string())
 }
 
 #[derive(Clone, Copy)]
@@ -36,7 +41,12 @@ struct Node<'a>(&'a Cell<usize>);
 
 impl Node<'_> {
     fn charge<E: de::Error>(self) -> Result<(), E> {
-        match self.0.get().checked_sub(1) {
+        self.charge_bytes(0)
+    }
+
+    /// One unit for the node plus one per byte it copies.
+    fn charge_bytes<E: de::Error>(self, bytes: usize) -> Result<(), E> {
+        match self.0.get().checked_sub(bytes.saturating_add(1)) {
             Some(left) => {
                 self.0.set(left);
                 Ok(())
@@ -79,11 +89,11 @@ impl<'de> Visitor<'de> for Node<'_> {
         Ok(Value::Number(v.into()))
     }
     fn visit_str<E: de::Error>(self, v: &str) -> Result<Value, E> {
-        self.charge()?;
+        self.charge_bytes(v.len())?;
         Ok(Value::String(v.to_owned()))
     }
     fn visit_string<E: de::Error>(self, v: String) -> Result<Value, E> {
-        self.charge()?;
+        self.charge_bytes(v.len())?;
         Ok(Value::String(v))
     }
     fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
@@ -138,6 +148,7 @@ impl<'de> Visitor<'de> for Node<'_> {
         if tag.is_empty() {
             return Err(A::Error::custom("empty YAML tag"));
         }
+        self.charge_bytes(tag.len())?;
         let value = contents.newtype_variant_seed(self)?;
         Ok(Value::Tagged(Box::new(TaggedValue {
             tag: serde_yaml_ng::value::Tag::new(tag),
@@ -186,6 +197,34 @@ mod tests {
         let error = value(&laughs(10)).unwrap_err();
         assert!(error.contains("expands too far"), "{error}");
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn long_scalar_replays_are_charged_by_size() {
+        // An 8 KiB anchored string replayed 1,000 times would copy ~8 MiB.
+        let long = "x".repeat(8 * 1024);
+        let mut source = format!("a: &s {long}\nb: [");
+        source.push_str(&vec!["*s"; 1_000].join(", "));
+        source.push_str("]\n");
+        assert!(value(&source).unwrap_err().contains("expands too far"));
+        #[derive(serde::Deserialize)]
+        struct Any {}
+        assert!(from_str::<Any>(&source).is_err());
+    }
+
+    #[test]
+    fn typed_parsing_keeps_plain_scalar_strings() {
+        #[derive(serde::Deserialize)]
+        struct View {
+            name: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct Def {
+            views: Vec<View>,
+        }
+        let def: Def = from_str("views: [{name: 2026}, {name: true}, {name: 1.5}]").unwrap();
+        let names: Vec<_> = def.views.into_iter().map(|v| v.name).collect();
+        assert_eq!(names, ["2026", "true", "1.5"]);
     }
 
     #[test]

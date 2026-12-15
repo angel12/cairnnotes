@@ -122,7 +122,34 @@ fn restore(bytes: &[u8]) -> Result<Doc, Failure> {
     Ok(doc)
 }
 
+/// Read the client count that opens a v1 update. yrs reserves a hash map of
+/// that size before checking the rest of the input, so a few bytes declaring
+/// billions of clients would commit gigabytes. Every client needs at least
+/// three bytes (block count, client ID, clock), so a larger count is invalid.
+fn plausible(bytes: &[u8]) -> Result<(), Failure> {
+    let mut clients: u64 = 0;
+    for (i, byte) in bytes.iter().take(5).enumerate() {
+        clients |= u64::from(byte & 0x7f) << (7 * i);
+        if byte & 0x80 == 0 {
+            return if clients.saturating_mul(3) <= bytes.len() as u64 {
+                Ok(())
+            } else {
+                Err(Failure::Invalid {
+                    reason: format!(
+                        "decoding {} bytes: update declares {clients} clients",
+                        bytes.len()
+                    ),
+                })
+            };
+        }
+    }
+    Err(Failure::Invalid {
+        reason: format!("decoding {} bytes: malformed client count", bytes.len()),
+    })
+}
+
 fn apply(doc: &Doc, bytes: &[u8]) -> Result<(), Failure> {
+    plausible(bytes)?;
     let update = Update::decode_v1(bytes).map_err(|e| Failure::Invalid {
         reason: format!("decoding {} bytes: {e}", bytes.len()),
     })?;

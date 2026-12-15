@@ -22,7 +22,7 @@ required-features = ["relay"]
 uniffi = "0.32"
 walkdir = "2"
 thiserror = "2"
-yrs = "0.28"
+yrs = { version = "0.28", features = ["small-client"] }
 similar = "2"
 axum = {version="0.8",optional=true}
 tokio = {version="1",features=["macros","rt-multi-thread","net"],optional=true}
@@ -40,3 +40,6 @@ resolver = "3"
 
 [dev-dependencies]
 proptest = "1"
+# The version shipped before yrs 0.28, to test that replicas still round-trip
+# through older installs (see tests/compatibility.rs).
+yrs_025 = { package = "yrs", version = "=0.25.0" }

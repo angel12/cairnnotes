@@ -193,21 +193,55 @@ const MAX_CELL_EVENTS: usize = 200_000;
 /// Bytes kept per cell; longer text ends with an ellipsis.
 const MAX_CELL_BYTES: usize = 4_096;
 
-fn push_bounded(cell: &mut String, text: &str) {
-    if cell.len() >= MAX_CELL_BYTES {
-        return;
+/// Append `text` within `MAX_CELL_BYTES`, ending a clipped cell with an
+/// ellipsis inside the limit. Returns whether anything was cut.
+fn push_bounded(cell: &mut String, text: &str) -> bool {
+    const MORE: char = '…';
+    if cell.ends_with(MORE) && cell.len() + text.len() > MAX_CELL_BYTES {
+        return !text.is_empty();
     }
-    let room = MAX_CELL_BYTES - cell.len();
-    if text.len() <= room {
+    if cell.len() + text.len() <= MAX_CELL_BYTES {
         cell.push_str(text);
-    } else {
-        let mut end = room;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        cell.push_str(&text[..end]);
-        cell.push('…');
+        return false;
     }
+    let mut end = MAX_CELL_BYTES.saturating_sub(cell.len() + MORE.len_utf8());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    cell.push_str(&text[..end]);
+    // An earlier fragment may already fill the room for the ellipsis.
+    while cell.len() + MORE.len_utf8() > MAX_CELL_BYTES {
+        cell.pop();
+    }
+    cell.push(MORE);
+    true
+}
+
+/// pulldown-cmark pads every table row to its header width while building its
+/// first-pass tree, before any event reaches us. Estimate that padding from
+/// the source (delimiter-row width times following non-blank lines, which
+/// over-counts safely) and return the length of the prefix that stays within
+/// the read limit, so a wide header over many short rows never reaches it.
+fn table_budget_prefix(source: &str) -> usize {
+    let mut cells = 0usize;
+    let mut width = 0usize;
+    let mut offset = 0;
+    for line in source.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            width = 0;
+        } else if trimmed.contains('-') && trimmed.chars().all(|c| "|:- \t".contains(c)) {
+            width = trimmed.split('|').filter(|cell| cell.contains('-')).count();
+            cells = cells.saturating_add(width);
+        } else {
+            cells = cells.saturating_add(width);
+        }
+        if cells > MAX_CELL_EVENTS {
+            return offset;
+        }
+        offset += line.len();
+    }
+    source.len()
 }
 
 /// Extract text cells for the read-only table viewer, ignoring fenced examples.
@@ -218,6 +252,8 @@ pub fn markdown_tables(source: &str) -> MarkdownTables {
     use pulldown_cmark::TagEnd;
     let options = Options::ENABLE_TABLES | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
     let mut result = MarkdownTables::default();
+    let readable = table_budget_prefix(source);
+    let mut stopped = readable < source.len();
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut row = Vec::new();
     let mut cell: Option<String> = None;
@@ -226,7 +262,21 @@ pub fn markdown_tables(source: &str) -> MarkdownTables {
     let mut truncated = false;
     let mut clipped = false;
     let mut skipped = 0;
-    for event in Parser::new_ext(source, options) {
+    let mut finish = |rows: Vec<Vec<String>>, truncated: bool, result: &mut MarkdownTables| {
+        if result.tables.len() >= MAX_TABLES {
+            skipped += 1;
+            return;
+        }
+        if truncated {
+            result.notices.push(format!(
+                "Table {} shows its first {} rows ({MAX_TABLE_CELLS} cell limit).",
+                result.tables.len() + 1,
+                rows.len()
+            ));
+        }
+        result.tables.push(rows);
+    };
+    for event in Parser::new_ext(&source[..readable], options) {
         match event {
             Event::Start(Tag::Table(_)) => {
                 cells = 0;
@@ -235,26 +285,14 @@ pub fn markdown_tables(source: &str) -> MarkdownTables {
             Event::Start(Tag::TableCell) => {
                 events += 1;
                 if events > MAX_CELL_EVENTS {
-                    // Keep what was read of the table in progress.
-                    if !rows.is_empty() && result.tables.len() < MAX_TABLES {
-                        result.notices.push(format!(
-                            "Table {} shows its first {} rows ({MAX_TABLE_CELLS} cell limit).",
-                            result.tables.len() + 1,
-                            rows.len()
-                        ));
-                        result.tables.push(std::mem::take(&mut rows));
-                    }
-                    result.notices.push(format!(
-                        "Stopped reading tables after {MAX_CELL_EVENTS} cells."
-                    ));
-                    return result;
+                    stopped = true;
+                    break;
                 }
                 cell = Some(String::new());
             }
             Event::Text(text) | Event::Code(text) => {
                 if let Some(value) = cell.as_mut() {
-                    clipped |= value.len() + text.len() > MAX_CELL_BYTES;
-                    push_bounded(value, &text);
+                    clipped |= push_bounded(value, &text);
                 }
             }
             Event::End(TagEnd::TableCell) => row.push(cell.take().unwrap_or_default()),
@@ -267,23 +305,13 @@ pub fn markdown_tables(source: &str) -> MarkdownTables {
                     rows.push(row);
                 }
             }
-            Event::End(TagEnd::Table) => {
-                let rows = std::mem::take(&mut rows);
-                if result.tables.len() >= MAX_TABLES {
-                    skipped += 1;
-                    continue;
-                }
-                if truncated {
-                    result.notices.push(format!(
-                        "Table {} shows its first {} rows ({MAX_TABLE_CELLS} cell limit).",
-                        result.tables.len() + 1,
-                        rows.len()
-                    ));
-                }
-                result.tables.push(rows);
-            }
+            Event::End(TagEnd::Table) => finish(std::mem::take(&mut rows), truncated, &mut result),
             _ => {}
         }
+    }
+    // Keep what was read of a table cut off by the read limit.
+    if !rows.is_empty() {
+        finish(std::mem::take(&mut rows), truncated, &mut result);
     }
     if skipped > 0 {
         result.notices.push(format!(
@@ -293,6 +321,11 @@ pub fn markdown_tables(source: &str) -> MarkdownTables {
     if clipped {
         result.notices.push(format!(
             "Some cells are shortened to {MAX_CELL_BYTES} bytes."
+        ));
+    }
+    if stopped {
+        result.notices.push(format!(
+            "Stopped reading tables after about {MAX_CELL_EVENTS} cells."
         ));
     }
     result

@@ -86,11 +86,20 @@ enum SampleSync {
     var request = URLRequest(url: server.appending(path: "fixture/welcome"))
     request.httpMethod = "POST"
     request.timeoutInterval = 5
-    let (data, response) = try await URLSession.shared.upload(for: request, from: local.bytes)
+    let (data, response) = try await URLSession.shared.upload(
+      for: request, from: local.bytes, delegate: NoRedirects())
     guard (response as? HTTPURLResponse)?.statusCode == 200 else {
       throw URLError(.badServerResponse)
     }
     return try merge(state: local.bytes, remote: data)
+  }
+
+  /// A loopback service must not bounce the sample to another host.
+  private final class NoRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+      _ session: URLSession, task: URLSessionTask,
+      willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest
+    ) async -> URLRequest? { nil }
   }
 }
 #endif

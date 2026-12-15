@@ -186,6 +186,27 @@ fn found_by_fuzzing() {
     );
 }
 
+/// A few bytes declaring billions of clients made yrs reserve gigabytes.
+#[test]
+fn huge_declared_client_counts_are_refused_quickly() {
+    let started = std::time::Instant::now();
+    for count in [0x7fff_ffffu32, 0x00ff_ffff, 1 << 20] {
+        let mut bytes = Vec::new();
+        let mut n = count;
+        loop {
+            let byte = (n & 0x7f) as u8;
+            n >>= 7;
+            bytes.push(if n == 0 { byte } else { byte | 0x80 });
+            if n == 0 {
+                break;
+            }
+        }
+        bytes.extend_from_slice(&[1, 1, 0, 0]);
+        assert!(merge(&[], &bytes).is_err());
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+}
+
 /// Nested and unterminated wikilinks, deep emphasis and bracket floods.
 #[test]
 fn pathological_markdown_finishes() {
