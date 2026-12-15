@@ -118,7 +118,7 @@ actor PrivateSync {
 
   private func persist(_ next: [Envelope]) throws {
     try JSONEncoder().encode(next).write(
-      to: directory.appending(path: "outbox.json"), options: [.atomic, .completeFileProtectionUnlessOpen])
+      to: directory.appending(path: "outbox.json"), options: stateWrite)
     queue = next
   }
 
@@ -249,11 +249,11 @@ actor PrivateSync {
       guard try JSONDecoder().decode(Envelope.self, from: Data(contentsOf: file)) == envelope
       else { throw SyncFault.historyChanged }
     } else {
-      try JSONEncoder().encode(envelope).write(to: file, options: [.atomic, .completeFileProtectionUnlessOpen])
+      try JSONEncoder().encode(envelope).write(to: file, options: stateWrite)
     }
     let next = Cursor(id: id, sequence: sequence)
     try JSONEncoder().encode(next).write(
-      to: directory.appending(path: "cursor.json"), options: [.atomic, .completeFileProtectionUnlessOpen])
+      to: directory.appending(path: "cursor.json"), options: stateWrite)
     cursor = next
     return revision
   }
@@ -264,3 +264,11 @@ actor PrivateSync {
     return try open(JSONDecoder().decode(Envelope.self, from: Data(contentsOf: file)))
   }
 }
+
+/// Matches `VaultDisk.privateWrite`, repeated because this file is also built
+/// on its own: protected while locked on iOS, FileVault on macOS.
+#if os(iOS)
+  private let stateWrite: Data.WritingOptions = [.atomic, .completeFileProtectionUnlessOpen]
+#else
+  private let stateWrite: Data.WritingOptions = [.atomic]
+#endif

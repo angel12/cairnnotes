@@ -209,21 +209,32 @@ struct VaultDisk: Sendable {
   }
 
   /// Apply the same protection to state written before it existed, such as
-  /// drafts and archived moves from an earlier version. Best effort: macOS
-  /// and some volumes do not support per-file protection.
+  /// drafts and archived moves from an earlier version. Best effort; see
+  /// `privateWrite` for why macOS only gets the backup exclusion.
   func protectExistingState() {
     guard fm.fileExists(atPath: state.path) else { return }
     try? prepareState()
     guard let items = try? fm.contentsOfDirectory(at: state, includingPropertiesForKeys: nil)
     else { return }
-    for item in items {
-      try? fm.setAttributes(
-        [.protectionKey: FileProtectionType.completeUnlessOpen], ofItemAtPath: item.path)
-    }
+    #if os(iOS)
+      for item in items {
+        try? fm.setAttributes(
+          [.protectionKey: FileProtectionType.completeUnlessOpen], ofItemAtPath: item.path)
+      }
+    #endif
   }
 
+  /// iOS: unreadable while locked unless already open; the app is not running
+  /// then. macOS keeps apps (and share polling) running on a locked screen and
+  /// enforces this class there, so the Mac relies on FileVault instead.
+  #if os(iOS)
+    static let privateWrite: Data.WritingOptions = [.atomic, .completeFileProtectionUnlessOpen]
+  #else
+    static let privateWrite: Data.WritingOptions = [.atomic]
+  #endif
+
   static func writePrivately(_ data: Data, to url: URL) throws {
-    try data.write(to: url, options: [.atomic, .completeFileProtectionUnlessOpen])
+    try data.write(to: url, options: privateWrite)
   }
 
   func checkpoint(_ text: String, path: String, original: Data) throws {
