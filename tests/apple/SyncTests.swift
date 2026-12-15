@@ -27,6 +27,23 @@ final class SyncTests: XCTestCase {
     try Data([2]).write(to: scope.appending(path: ".private"))
     let blob = Data(repeating: 255, count: 1_200_001) + Data([53])
     try blob.write(to: scope.appending(path: "Photo.png"))
+    let ink = try Data(
+      contentsOf: XCTUnwrap(
+        Bundle(for: SyncTests.self).url(forResource: "Example", withExtension: "cairnink")))
+    try ink.write(to: scope.appending(path: "Diagram.cairnink"))
+    // Use distinct chunks so deduplication cannot reduce the upload to one record.
+    var maximum = ink
+    while maximum.count < InkDocument.byteLimit {
+      let count = min(384 * 1024, InkDocument.byteLimit - maximum.count)
+      let start = maximum.count
+      maximum.append(Data(repeating: 32, count: count))
+      maximum[start + start / (384 * 1024)] = 10
+    }
+    _ = try inspectInk(data: maximum)
+    let large = "Maximum.cairnink"
+    try maximum.write(to: scope.appending(path: large))
+    try Data("[[Diagram.cairnink#^diagram|view]]".utf8).write(
+      to: scope.appending(path: "Summary.md"))
     let one = try VaultSync(
       root: a, scope: "Share", pair: pair, storage: root.appending(path: "sa"))
     let two = try VaultSync(
@@ -40,6 +57,12 @@ final class SyncTests: XCTestCase {
       try await two.apply(clean.plan)
       XCTAssertEqual(try Data(contentsOf: b.appending(path: "Trail.md")), original)
       XCTAssertEqual(try Data(contentsOf: b.appending(path: "Photo.png")), blob)
+      XCTAssertEqual(try Data(contentsOf: b.appending(path: "Diagram.cairnink")), ink)
+      let restored = try Data(contentsOf: b.appending(path: large))
+      XCTAssertEqual(restored, maximum)
+      _ = try InkDocument.read(restored)
+      XCTAssertEqual(
+        try VaultIndex(VaultDisk(root: b)).backlinks("Diagram.cairnink"), ["Summary.md"])
       try Data("private edit".utf8).write(to: b.appending(path: "Trail.md"))
       do {
         try await two.apply(two.preview().plan)
@@ -62,7 +85,7 @@ final class SyncTests: XCTestCase {
     let plan = try await one.preview()
     XCTAssertFalse(plan.liveSafe)
     XCTAssertEqual(plan.access, .editor)
-    XCTAssertEqual(plan.plan.result.count, 2)
+    XCTAssertEqual(plan.plan.result.count, 5)
     XCTAssertFalse(plan.notices.isEmpty)
     try await one.apply(plan.plan)
     do {
@@ -77,6 +100,11 @@ final class SyncTests: XCTestCase {
     XCTAssertEqual(try Data(contentsOf: other), original)
     XCTAssertEqual(try Data(contentsOf: b.appending(path: "Photo.png")), blob)
     XCTAssertFalse(fm.fileExists(atPath: b.appending(path: "outside.png").path))
+    XCTAssertEqual(try Data(contentsOf: b.appending(path: large)), maximum)
+    try fm.removeItem(at: scope.appending(path: large))
+    try await one.apply(one.preview(deleteMissing: true).plan)
+    try await two.apply(two.preview().plan)
+    try await exerciseDrawingSync(one: one, two: two, a: scope, b: b, original: ink)
     try Data("🌲 lake 🐟 at sunrise\r\n![[../outside.png]]".utf8).write(to: note)
     try Data("🌲 lake at dawn\r\n![[../outside.png]]".utf8).write(to: other)
     let stale = try await two.preview()
@@ -117,6 +145,7 @@ final class SyncTests: XCTestCase {
     let clean = try await two.preview()
     XCTAssertTrue(clean.plan.changes.isEmpty)
     try await two.apply(two.restore(first))
+    XCTAssertEqual(try Data(contentsOf: b.appending(path: large)), maximum)
     XCTAssertEqual(try Data(contentsOf: other), original)
     let reopened = try VaultSync(
       root: b, scope: "", pair: pair, storage: root.appending(path: "sb"))
@@ -134,6 +163,87 @@ final class SyncTests: XCTestCase {
       _ = try await one.preview(deleteMissing: true)
       XCTFail("lost folder")
     } catch {}
+  }
+
+  private func exerciseDrawingSync(one: VaultSync, two: VaultSync, a: URL, b: URL, original: Data)
+    async throws
+  {
+    let diskA = VaultDisk(root: a)
+    let diskB = VaultDisk(root: b)
+    let path = "Diagram.cairnink"
+    let moved = "Sketches/Map.cairnink"
+    let index = try VaultIndex(diskA)
+    XCTAssertEqual(try diskB.file(path).read(), original)
+    try diskA.move(index.plan(from: path, to: moved))
+    try await one.apply(one.preview().plan)
+    try await two.apply(two.preview().plan)
+    let after = try VaultIndex(diskB)
+    XCTAssertEqual(after.backlinks(moved), ["Summary.md"])
+    XCTAssertEqual(after.links["Summary.md"]?.first?.fragment, "^diagram")
+    XCTAssertEqual(try diskB.file(moved).read(), original)
+
+    func edit(_ label: String) throws -> Data {
+      var drawing = try InkDocument.read(original)
+      drawing.pages[0].boxes[0].text = label
+      return try writeInk(original: original, edited: drawing.encoded())
+    }
+
+    // Independent edits converge on one drawing across both clients.
+    var pinned = try InkDocument.read(original)
+    pinned.pages[0].pins[0].x += 5
+    let pinEdit = try writeInk(original: original, edited: pinned.encoded())
+    let textEdit = try edit("Contour")
+    try diskA.file(moved).replace(pinEdit, expecting: original)
+    try diskB.file(moved).replace(textEdit, expecting: original)
+    try await one.apply(one.preview().plan)
+    let combined = try await two.preview()
+    XCTAssertTrue(combined.plan.warnings.isEmpty)
+    try await two.apply(combined.plan)
+    try await one.apply(one.preview().plan)
+    let merged = try diskA.file(moved).read()
+    XCTAssertEqual(try diskB.file(moved).read(), merged)
+    let page = try InkDocument.read(merged).pages[0]
+    XCTAssertEqual(page.pins, pinned.pages[0].pins)
+    XCTAssertEqual(page.boxes[0].text, "Contour")
+
+    // Both devices edit the same base before either publishes.
+    let first = try edit("Summit")
+    let second = try edit("Meadow")
+    try diskA.file(moved).replace(first, expecting: merged)
+    try diskB.file(moved).replace(second, expecting: merged)
+    try await one.apply(one.preview().plan)
+    let conflict = try await two.preview()
+    XCTAssertFalse(conflict.liveSafe)
+    XCTAssertFalse(conflict.plan.warnings.isEmpty)
+    try await two.apply(conflict.plan)
+    try await one.apply(one.preview().plan)
+    let copy = "Sketches/Map recovered 1.cairnink"
+    for disk in [diskA, diskB] {
+      XCTAssertEqual(try disk.file(moved).read(), first)
+      XCTAssertEqual(try disk.file(copy).read(), second)
+      let rebuilt = try VaultIndex(disk)
+      XCTAssertEqual(rebuilt.search("content:Meadow"), [copy])
+      XCTAssertEqual(rebuilt.backlinks(moved), ["Summary.md"])
+      XCTAssertTrue(rebuilt.backlinks(copy).isEmpty)
+    }
+
+    // The deleted version goes to local Trash. A concurrent edit survives
+    // on both devices without reusing the existing recovery name.
+    try diskA.trash(moved, expecting: first)
+    let late = try edit("Pond")
+    try diskB.file(moved).replace(late, expecting: first)
+    try await one.apply(one.preview(deleteMissing: true).plan)
+    let deleted = try await two.preview()
+    XCTAssertFalse(deleted.liveSafe)
+    try await two.apply(deleted.plan)
+    try await one.apply(one.preview().plan)
+    for disk in [diskA, diskB] {
+      let rebuilt = try VaultIndex(disk)
+      XCTAssertFalse(rebuilt.drawings.contains(moved))
+      XCTAssertEqual(try disk.file("Sketches/Map recovered 2.cairnink").read(), late)
+      XCTAssertEqual(try disk.file(copy).read(), second)
+      XCTAssertTrue(rebuilt.trash.contains { $0.path == moved })
+    }
   }
 
   @MainActor func testPairingStorage() throws {

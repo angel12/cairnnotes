@@ -121,7 +121,7 @@ struct ExploreButtons: View {
   @ObservedObject var library: Library
   var body: some View {
     Group {
-      if library.selection != nil {
+      if let path = library.selection, !VaultIndex.isInk(path) {
         Button("Reading view…", systemImage: "book") { library.action = .reader }
       }
       Button("Graph…", systemImage: "point.3.connected.trianglepath.dotted") {

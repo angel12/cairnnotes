@@ -128,6 +128,10 @@ struct SyncPlan: Codable, Sendable {
         merged = bytes
       } else if bytes == old.bytes {
         merged = other.bytes
+      } else if name.lowercased().hasSuffix(".cairnink"),
+        let drawing = mergeInk(base: old.bytes, local: bytes, remote: other.bytes)
+      {
+        merged = drawing
       } else if name.lowercased().hasSuffix(".md"),
         let a = String(data: old.bytes, encoding: .utf8),
         let b = String(data: bytes, encoding: .utf8),

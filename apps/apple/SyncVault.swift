@@ -37,6 +37,12 @@ struct SyncPair: Codable, Sendable, Equatable {
   let memberID: String?
   let invitation: Bool?
 
+  // Cache only the last role, never the token. The server still checks each upload.
+  var roleKey: String {
+    let identity = Data((server.absoluteString + "/" + share + "/" + token).utf8)
+    return "cairn.role." + Data(SHA256.hash(data: identity)).base64EncodedString()
+  }
+
   func validate() throws {
     guard share.utf8.count == 32, share.utf8.allSatisfy({ "0123456789abcdef".utf8.contains($0) }),
       token.utf8.count == 64, token.utf8.allSatisfy({ "0123456789abcdefABCDEF".utf8.contains($0) }),
@@ -227,6 +233,7 @@ struct SyncPreview: Sendable {
 }
 
 actor VaultSync {
+  private let roleKey: String
   private let folder: SyncFolder
   private let state: URL
   private let key: SymmetricKey
@@ -266,6 +273,7 @@ actor VaultSync {
       throw VaultIssue("Select a dedicated folder for this invitation.")
     }
     guard (pair.folderOnly == true) == !keys.isEmpty else { throw SyncFault.invalidConfiguration }
+    roleKey = pair.roleKey
     folder = try SyncFolder(root: root, folder: scope, expectedIdentity: expectedIdentity)
     let location =
       try storage
@@ -326,6 +334,7 @@ actor VaultSync {
     let local = try folder.scan()
     try await refresh()
     let access = await archive.transport.access
+    UserDefaults.standard.set(access?.rawValue ?? "legacy", forKey: roleKey)
     let applied =
       FileManager.default.fileExists(atPath: baseline.path)
       ? try JSONDecoder().decode(UUID.self, from: Data(contentsOf: baseline)) : nil
@@ -360,9 +369,18 @@ actor VaultSync {
     }
     try folder.checkDestinations(plan.result)
     for file in plan.result {
-      if !folder.folder.isEmpty && file.path.lowercased().hasSuffix(".md"),
+      guard !folder.folder.isEmpty else { continue }
+      let sources: [String]
+      if file.path.lowercased().hasSuffix(".cairnink") {
+        sources = InkDocument.markdownSources(file.bytes)
+      } else if file.path.lowercased().hasSuffix(".md"),
         let text = String(data: file.bytes, encoding: .utf8)
       {
+        sources = [text]
+      } else {
+        continue
+      }
+      for text in sources {
         for link in noteLinks(source: text) where link.embed {
           let target = link.target.components(separatedBy: "#")[0]
           let decoded = target.removingPercentEncoding ?? target

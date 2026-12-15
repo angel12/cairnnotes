@@ -25,18 +25,33 @@ struct MovePlan: Codable, Identifiable {
     let path: String
     let before: Data
     let after: Data
+
+    var linkPreview: [String] {
+      func parsed(_ bytes: Data) -> [NoteLink] {
+        if path.lowercased().hasSuffix(".cairnink") {
+          return InkDocument.markdownSources(bytes).flatMap { noteLinks(source: $0) }
+        }
+        return noteLinks(source: String(decoding: bytes, as: UTF8.self))
+      }
+      let old = parsed(before)
+      let new = parsed(after)
+      return zip(old, new).compactMap { a, b in
+        a.target == b.target ? nil : a.target + " → " + b.target
+      }
+    }
   }
   var id: String { from }
   let from: String
   let to: String
   let changes: [Change]
+  var drawingDigest: String?
 }
 
 /// Disk mutations are scoped to visible relative paths. Only our trash has a hidden prefix.
 struct VaultDisk: Sendable {
   let root: URL
   private var fm: FileManager { .default }
-  private static func digest(_ bytes: Data) -> String {
+  static func digest(_ bytes: Data) -> String {
     SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
   }
   let state: URL
@@ -144,6 +159,9 @@ struct VaultDisk: Sendable {
   }
 
   func trash(_ path: String, expecting original: Data? = nil) throws {
+    if path.lowercased().hasSuffix(".cairnink"), fm.fileExists(atPath: draftURL(path).path) {
+      throw VaultIssue("Save or discard the drawing draft before moving it to Trash.")
+    }
     let source = try file(path)
     let bytes = try source.read()
     if let original, original != bytes { throw NoteError.changed }
@@ -170,7 +188,7 @@ struct VaultDisk: Sendable {
   func trashed() throws -> [TrashEntry] {
     let dir = try location("placeholder", trash: true).deletingLastPathComponent()
     guard fm.fileExists(atPath: dir.path) else { return [] }
-    return try scan(root: dir.path).compactMap { item in
+    return try scanTrash(root: dir.path).compactMap { item in
       let pair = item.split(separator: "/", maxSplits: 1)
       guard pair.count == 2, UUID(uuidString: String(pair[0])) != nil else { return nil }
       return TrashEntry(id: item, path: String(pair[1]))
@@ -178,8 +196,19 @@ struct VaultDisk: Sendable {
   }
 
   func restore(_ entry: TrashEntry) throws {
+    guard !fm.fileExists(atPath: draftURL(entry.path).path) else {
+      throw VaultIssue("Save or discard the draft at the restore location first.")
+    }
     let src = try location(entry.id, trash: true)
+    guard entry.id.split(separator: "/", maxSplits: 1).last.map(String.init) == entry.path,
+      try fm.attributesOfItem(atPath: src.path)[.type] as? FileAttributeType == .typeRegular
+    else {
+      throw NoteError.unsafePath
+    }
     let dest = try location(entry.path, createParents: true)
+    guard !fm.fileExists(atPath: dest.path) else {
+      throw VaultIssue("A file already exists at " + entry.path)
+    }
     try fm.moveItem(at: src, to: dest)
     // rmdir never removes a sibling file, even if one appears during cleanup.
     var directory = src.deletingLastPathComponent()
@@ -238,9 +267,12 @@ struct VaultDisk: Sendable {
   }
 
   func checkpoint(_ text: String, path: String, original: Data) throws {
+    try checkpoint(Self.draft(text, path: path, original: original))
+  }
+
+  func checkpoint(_ draft: Draft) throws {
     try prepareState()
-    let draft = Self.draft(text, path: path, original: original)
-    try Self.writePrivately(JSONEncoder().encode(draft), to: draftURL(path))
+    try Self.writePrivately(JSONEncoder().encode(draft), to: draftURL(draft.path))
   }
 
   func clear(_ path: String) throws {
@@ -248,7 +280,24 @@ struct VaultDisk: Sendable {
     if fm.fileExists(atPath: url.path) { try fm.removeItem(at: url) }
   }
 
-  func drafts(warnings: inout [String]) -> [Draft] {
+  func draftDigest(_ path: String) throws -> String {
+    Self.digest(try Data(contentsOf: draftURL(path)))
+  }
+
+  // Quarantine only the exact revision the user reviewed. Never overwrite a
+  // newer checkpoint or the saved drawing to make recovery possible.
+  @discardableResult func archiveDrawingDraft(_ path: String, expecting digest: String) throws
+    -> URL
+  {
+    guard path.lowercased().hasSuffix(".cairnink"), try draftDigest(path) == digest else {
+      throw NoteError.changed
+    }
+    let target = state.appending(path: UUID().uuidString + ".archived-draft")
+    try fm.moveItem(at: draftURL(path), to: target)
+    return target
+  }
+
+  func drafts(warnings: inout [String], unreadable: (String) -> Void = { _ in }) -> [Draft] {
     guard fm.fileExists(atPath: state.path) else { return [] }
     do {
       let files = try fm.contentsOfDirectory(at: state, includingPropertiesForKeys: nil)
@@ -261,6 +310,7 @@ struct VaultDisk: Sendable {
           }
           drafts.append(draft)
         } catch {
+          unreadable(url.deletingPathExtension().lastPathComponent)
           warnings.append(
             "Unreadable draft retained at \(url.path) · \(error.localizedDescription)")
         }
@@ -274,6 +324,13 @@ struct VaultDisk: Sendable {
 
   // A concurrent external save must never be replaced by a recovered draft.
   func recover(_ draft: Draft) throws -> String {
+    // Ink conflicts are resolved on explicit Save, after checking write access.
+    if draft.path.lowercased().hasSuffix(".cairnink") {
+      do { _ = try inspectInk(data: Data(draft.body.utf8)) } catch Failure.Invalid(let reason) {
+        throw VaultIssue(reason)
+      }
+      return draft.path
+    }
     let current = try file(draft.path)
     let bytes = fm.fileExists(atPath: current.url.path) ? try current.read() : nil
     if bytes == Data(draft.body.utf8) {
@@ -299,13 +356,39 @@ struct VaultDisk: Sendable {
     guard !fm.fileExists(atPath: destination.path) else {
       throw VaultIssue("This destination already exists.")
     }
+    if let digest = plan.drawingDigest {
+      let source = try file(plan.from).read(limit: 16 * 1024 * 1024)
+      guard Self.digest(source) == digest else { throw NoteError.changed }
+    }
+    for path in [plan.from, plan.to] + plan.changes.map(\.path) {
+      guard !fm.fileExists(atPath: draftURL(path).path) else {
+        throw VaultIssue("Save or discard the draft for " + path + " before moving.")
+      }
+    }
     for change in plan.changes {
       guard try file(change.path).read() == change.before else { throw NoteError.changed }
     }
     try prepareState()
     try Self.writePrivately(JSONEncoder().encode(plan), to: journal)
     do {
-      try fm.moveItem(at: location(plan.from), to: location(plan.to, createParents: true))
+      let source = try location(plan.from)
+      let target = try location(plan.to, createParents: true)
+      var error: NSError?
+      var result: Result<Void, Error>?
+      NSFileCoordinator().coordinate(
+        writingItemAt: source, options: .forMoving,
+        writingItemAt: target, options: [], error: &error
+      ) { old, new in
+        result = Result {
+          if let digest = plan.drawingDigest {
+            guard Self.digest(try Data(contentsOf: old)) == digest else { throw NoteError.changed }
+          }
+          try fm.moveItem(at: old, to: new)
+        }
+      }
+      if let error { throw error }
+      guard let result else { throw NoteError.unavailable }
+      try result.get()
     } catch {
       try? fm.removeItem(at: journal)
       throw error
@@ -341,6 +424,13 @@ struct VaultDisk: Sendable {
         throw VaultIssue("Cannot determine move state for " + plan.from + " → " + plan.to)
       }
       if destExists {
+        if let digest = plan.drawingDigest {
+          let bytes = try file(plan.to).read(limit: 16 * 1024 * 1024)
+          let rewritten = plan.changes.first { $0.path == plan.from }?.after
+          guard Self.digest(bytes) == digest || bytes == rewritten else {
+            throw VaultIssue("Drawing changed before links could be updated · " + plan.to)
+          }
+        }
         for change in plan.changes {
           let path = change.path == plan.from ? plan.to : change.path
           do {
@@ -422,5 +512,43 @@ struct VaultDisk: Sendable {
   func clear(disk: VaultDisk, path: String) throws {
     cancel()
     try queue.sync { try disk.clear(path) }
+  }
+}
+
+extension VaultDisk {
+  func recognitionURL(_ digest: String) -> URL {
+    state.appending(path: "Recognition").appending(path: digest + ".txt")
+  }
+
+  private func recognitionMarker(_ path: String) -> URL {
+    state.appending(path: "Recognition").appending(path: Self.digest(Data(path.utf8)) + ".version")
+  }
+
+  func trackRecognition(path: String, digest: String?) throws {
+    let url = recognitionMarker(path)
+    if let digest {
+      if (try? String(contentsOf: url, encoding: .utf8)) != digest {
+        try Data(digest.utf8).write(to: url, options: .atomic)
+      }
+    } else if fm.fileExists(atPath: url.path) {
+      try fm.removeItem(at: url)
+    }
+  }
+
+  func hasOlderRecognition(path: String, digest: String) -> Bool {
+    guard let prior = try? String(contentsOf: recognitionMarker(path), encoding: .utf8),
+      prior != digest, prior.count == 64, prior.allSatisfy(\.isHexDigit)
+    else { return false }
+    return fm.fileExists(atPath: recognitionURL(prior).path)
+  }
+
+  func storeRecognition(_ text: String, for bytes: Data) throws {
+    let url = recognitionURL(Self.digest(bytes))
+    if text.isEmpty {
+      if fm.fileExists(atPath: url.path) { try fm.removeItem(at: url) }
+    } else {
+      try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try Data(text.utf8).write(to: url, options: .atomic)
+    }
   }
 }

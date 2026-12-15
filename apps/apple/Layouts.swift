@@ -25,6 +25,25 @@ struct WorkspaceSettings: Codable {
     "workspace."
       + ((try? SyncIdentity.account(root)) ?? VaultDisk(root: root).state.lastPathComponent)
   }
+  static func moved(_ plan: MovePlan, root: URL) {
+    let storageKey = key(root)
+    guard let data = UserDefaults.standard.data(forKey: storageKey),
+      var settings = try? JSONDecoder().decode(Self.self, from: data)
+    else { return }
+    func remap(_ paths: [String]) -> [String] {
+      var seen = Set<String>()
+      return paths.map { $0 == plan.from ? plan.to : $0 }.filter { seen.insert($0).inserted }
+    }
+    settings.bookmarks = remap(settings.bookmarks)
+    for i in settings.layouts.indices {
+      settings.layouts[i].tabs = remap(settings.layouts[i].tabs)
+      if settings.layouts[i].selection == plan.from { settings.layouts[i].selection = plan.to }
+      if settings.layouts[i].reference == plan.from { settings.layouts[i].reference = plan.to }
+    }
+    if let encoded = try? JSONEncoder().encode(settings) {
+      UserDefaults.standard.set(encoded, forKey: storageKey)
+    }
+  }
   static func decode(_ data: Data) -> Self {
     (try? JSONDecoder().decode(Self.self, from: data)) ?? Self()
   }
@@ -71,7 +90,7 @@ struct LayoutsView: View {
               Button(path) {
                 library.action = nil
                 library.navigate(path)
-              }.disabled(!library.index.paths.contains(path))
+              }.disabled(!library.index.documents.contains(path))
               Spacer()
               remove { update { $0.bookmarks.removeAll { $0 == path } } }
             }
@@ -112,7 +131,7 @@ struct LayoutsView: View {
             HStack {
               Button(layout.name) {
                 guard !library.locked else { return }
-                let next = layout.available(in: library.index.paths)
+                let next = layout.available(in: library.index.documents)
                 guard library.select(next.selection) else { return }
                 library.tabs = next.tabs
                 library.reference = next.reference

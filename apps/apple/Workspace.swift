@@ -12,6 +12,7 @@ enum VaultAction: String, Identifiable {
   case quick = "Quick switcher"
   case capture = "Daily notes and templates"
   case note = "New note"
+  case ink = "New handwritten note"
   case folder = "New folder"
   case move = "Rename or move"
   case trash = "Trash"
@@ -61,7 +62,10 @@ enum VaultAction: String, Identifiable {
   @Published var tabs: [String] = []
   @Published var reference: String?
   @Published private(set) var selection: String? {
-    didSet { trackTab(selection) }
+    didSet {
+      if oldValue != selection { inkJump = nil }
+      trackTab(selection)
+    }
   }
   @Published var search = ""
   @Published var dirty = false {
@@ -162,6 +166,8 @@ enum VaultAction: String, Identifiable {
   @Published var revision = UUID()
   private(set) var editorRevision = UUID()
   @Published var anchor: String?
+  @Published var inkJump: InkJump?
+  var newDrawing: String?
   var syncGeneration = UUID()
   static var pollingVaults = Set<String>()
   private static var installs: [String: UUID] = [:]
@@ -175,7 +181,7 @@ enum VaultAction: String, Identifiable {
 
   @Published var syncMessage: String?
   @Published var busy = false
-  var locked: Bool { busy || loading }
+  var locked: Bool { busy || loading || (noteSheetOpen && selection.map(VaultIndex.isInk) == true) }
   let demo = URL.applicationSupportDirectory.appending(path: "Trail journal")
   private var scope: URL?
   deinit { scope?.stopAccessingSecurityScopedResource() }
@@ -227,8 +233,8 @@ enum VaultAction: String, Identifiable {
           tabs = []
           reference = nil
         } else {
-          tabs.removeAll { !result.paths.contains($0) }
-          if let reference, !result.paths.contains(reference) { self.reference = nil }
+          tabs.removeAll { !result.documents.contains($0) }
+          if let reference, !result.documents.contains(reference) { self.reference = nil }
         }
         // A live update to another file should leave the native editor and undo stack intact.
         if liveSync, root == url, let path = selection, path == preferred,
@@ -249,9 +255,10 @@ enum VaultAction: String, Identifiable {
         capture = CaptureSettings.load(url)
         search = ""
         anchor = nil
-        let choices = [preferred, result.restored.first, "Welcome.md", index.paths.first].compactMap
-        { $0 }
-        selection = choices.first(where: index.paths.contains)
+        inkJump = nil
+        let choices = [preferred, result.restored.first, "Welcome.md", index.documents.first]
+          .compactMap { $0 }
+        selection = choices.first(where: index.documents.contains)
         revision = UUID()
         await onOpened?()
         if report { action = .report }
@@ -273,12 +280,20 @@ enum VaultAction: String, Identifiable {
   }
 
   func navigate(_ path: String, fragment: String? = nil) {
+    let source = selection
     guard select(path) else { return }
     search = ""
-    anchor = fragment
+    if VaultIndex.isInk(path) {
+      anchor = nil
+      inkJump = InkJump(fragment: fragment, source: source == path ? inkJump?.source : source)
+    } else {
+      anchor = fragment
+    }
   }
 
-  func perform(_ work: @escaping @Sendable (VaultDisk) throws -> String?) {
+  func perform(
+    moving plan: MovePlan? = nil, _ work: @escaping @Sendable (VaultDisk) throws -> String?
+  ) {
     guard let root, !locked, autosave() else { return }
     busy = true
     Task {
@@ -288,6 +303,12 @@ enum VaultAction: String, Identifiable {
         }.value
         busy = false
         action = nil
+        if let plan {
+          tabs = tabs.map { $0 == plan.from ? plan.to : $0 }
+          if reference == plan.from { reference = plan.to }
+          WorkspaceSettings.moved(plan, root: root)
+        }
+        syncGeneration = UUID()
         open(root, select: next)
       } catch {
         busy = false
@@ -333,6 +354,11 @@ struct Workspace: View {
                   Image(systemName: "folder").foregroundStyle(.tint)
                 }
                 .contextMenu {
+                  Button("New handwritten note here") {
+                    library.search = ""
+                    prefix = node.id + "/"
+                    library.action = .ink
+                  }
                   Button("New note here") {
                     library.search = ""
                     prefix = node.id + "/"
@@ -350,7 +376,7 @@ struct Workspace: View {
           let results = library.index.search(library.search)
           Section(results.isEmpty ? "No matches" : "\(results.count) matches") {
             ForEach(results, id: \.self) { path in
-              NavigationLink(value: path) { pathLabel(path, systemImage: "doc.text") }
+              NavigationLink(value: path) { pathLabel(path, systemImage: VaultIndex.icon(path)) }
             }
           }
         }
@@ -379,7 +405,7 @@ struct Workspace: View {
         }
       #endif
     } detail: {
-      if let root = library.root, let path = library.selection, library.index.paths.contains(path) {
+      if let root = library.root, let path = library.selection, library.index.documents.contains(path) {
         NotePanes(library: library, root: root, path: path).environmentObject(sidebarInset)
       } else {
         ContentUnavailableView {
@@ -471,7 +497,7 @@ struct Workspace: View {
   }
   @State private var prefix = ""
   func row(_ path: String, label: String) -> some View {
-    NavigationLink(value: path) { Label(label, systemImage: "doc.text") }
+    NavigationLink(value: path) { Label(label, systemImage: VaultIndex.icon(path)) }
   }
 
   func noteName(_ path: String) -> String {
@@ -498,7 +524,7 @@ struct Workspace: View {
       Text(library.root == library.demo ? "Sample vault" : "Notes")
       Spacer()
       if library.root != nil {
-        Text("\(library.index.paths.count)").monospacedDigit()
+        Text("\(library.index.documents.count)").monospacedDigit()
       }
     }
   }
@@ -534,6 +560,7 @@ struct Workspace: View {
       Button("Private sync…", systemImage: "arrow.triangle.2.circlepath") { library.action = .sync }
         .disabled(library.dirty)
       if let message = library.syncMessage { Text(message) }
+      Button("New handwritten note", systemImage: "pencil.and.scribble") { library.action = .ink }
       Button("New folder", systemImage: "folder.badge.plus") { library.action = .folder }
       Button("Refresh", systemImage: "arrow.clockwise") {
         library.open(root, select: library.selection)
@@ -677,6 +704,8 @@ struct VaultSheet: View {
   @State var name: String
   @State private var template = ""
   @State private var plan: MovePlan?
+  @State private var previews: [String: [String]] = [:]
+  @State private var reviewing = false
   @Environment(\.dismiss) var dismiss
   var body: some View {
     NavigationStack {
@@ -684,12 +713,12 @@ struct VaultSheet: View {
         switch action {
         case .report:
           Section {
-            LabeledContent("Notes", value: "\(library.index.paths.count)")
+            LabeledContent("Notes", value: "\(library.index.documents.count)")
             LabeledContent("Folders", value: "\(library.index.folders.count)")
             LabeledContent("Other files", value: "\(library.index.assets.count)")
           } footer: {
             Text(
-              "Cairn can edit Markdown and supported Canvas documents. Hidden settings and plugin files stay untouched."
+              "Cairn supports Markdown, handwritten notes and Canvas documents. Hidden settings and plugin files stay untouched."
             )
           }
           Section(library.index.warnings.isEmpty ? "No warnings" : "Warnings") {
@@ -722,9 +751,15 @@ struct VaultSheet: View {
           }
           ForEach(library.index.trash) { entry in
             HStack {
-              Label(entry.path, systemImage: "doc.text")
+              Label(entry.path, systemImage: VaultIndex.icon(entry.path))
               Spacer()
               Button("Restore") {
+                if VaultIndex.isInk(entry.path), let root = library.root {
+                  do { try SavedPair.requireInkAccess(root, path: entry.path) } catch {
+                    library.error = error.localizedDescription
+                    return
+                  }
+                }
                 library.perform { disk in
                   try disk.restore(entry)
                   return entry.path
@@ -744,9 +779,20 @@ struct VaultSheet: View {
               }
             }
           }
+          if reviewing { ProgressView("Checking links…") }
           if let plan {
             Section {
-              ForEach(plan.changes, id: \.path) { Label($0.path, systemImage: "link") }
+              if plan.changes.isEmpty { Text("No links need updating.") }
+              ForEach(plan.changes, id: \.path) { change in
+                DisclosureGroup {
+                  let preview = previews[change.path] ?? []
+                  ForEach(preview.indices, id: \.self) { i in
+                    Text(verbatim: preview[i]).font(.callout.monospaced()).textSelection(.enabled)
+                  }
+                } label: {
+                  Label(change.path, systemImage: "link")
+                }
+              }
             } header: {
               Text("Move to \(plan.to) and update links in \(plan.changes.count) files")
             }
@@ -760,6 +806,7 @@ struct VaultSheet: View {
       .navigationTitle(action.rawValue)
       .onChange(of: name) { _, _ in
         plan = nil
+        previews = [:]
         library.error = nil
       }
       .toolbar {
@@ -778,18 +825,64 @@ struct VaultSheet: View {
       }
     }
     .frame(minWidth: 300, minHeight: 320)
-    .disabled(library.busy)
-    .interactiveDismissDisabled(library.busy)
+    .disabled(library.busy || reviewing)
+    .interactiveDismissDisabled(library.busy || reviewing)
   }
   func submit() {
+    guard !reviewing else { return }
     if action == .move, plan == nil, let source = library.selection {
-      do { plan = try library.index.plan(from: source, to: VaultDisk.notePath(name)) } catch {
+      do {
+        let destination =
+          try VaultIndex.isInk(source) ? VaultDisk.inkPath(name) : VaultDisk.notePath(name)
+        reviewing = true
+        Task { [index = library.index, revision = library.revision] in
+          defer { reviewing = false }
+          do {
+            let reviewed = try await Task.detached(priority: .userInitiated) {
+              let result = try index.plan(from: source, to: destination)
+              return (
+                result,
+                Dictionary(uniqueKeysWithValues: result.changes.map { ($0.path, $0.linkPreview) })
+              )
+            }.value
+            guard revision == library.revision, library.selection == source else {
+              throw NoteError.changed
+            }
+            previews = reviewed.1
+            plan = reviewed.0
+          } catch { library.error = error.localizedDescription }
+        }
+      } catch {
         library.error = error.localizedDescription
       }
       return
     }
+    if action == .ink {
+      do {
+        let path = try VaultDisk.inkPath(name)
+        guard let root = library.root else { return }
+        try SavedPair.requireInkAccess(root, path: path)
+        library.newDrawing = path
+        library.perform { disk in
+          try disk.createInk(path)
+          return path
+        }
+      } catch { library.error = error.localizedDescription }
+      return
+    }
     let selected = library.selection
-    library.perform { [plan, action, name, template] disk in
+    if let plan, let root = library.root,
+      VaultIndex.isInk(plan.from) || plan.changes.contains(where: { VaultIndex.isInk($0.path) })
+    {
+      do {
+        try SavedPair.requireInkAccess(
+          root, paths: [plan.from, plan.to] + plan.changes.map(\.path))
+      } catch {
+        library.error = error.localizedDescription
+        return
+      }
+    }
+    library.perform(moving: plan) { [plan, action, name, template] disk in
       if let plan {
         try disk.move(plan)
         return plan.to

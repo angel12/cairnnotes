@@ -49,7 +49,10 @@ targets:
     type: bundle.unit-test
     platform: macOS
     deploymentTarget: "14.0"
-    sources: [tests/apple]
+    sources:
+      - tests/apple
+      - path: tests/fixtures/Ink/Example.cairnink
+        buildPhase: resources
     dependencies:
       - target: CairnMac
     settings:
@@ -61,7 +64,10 @@ targets:
     type: bundle.unit-test
     platform: iOS
     deploymentTarget: "17.0"
-    sources: [tests/apple]
+    sources:
+      - tests/apple
+      - path: tests/fixtures/Ink/Example.cairnink
+        buildPhase: resources
     dependencies:
       - target: CairnMobile
     settings:

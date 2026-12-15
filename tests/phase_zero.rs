@@ -3,6 +3,16 @@ const SEED: &[u8] = include_bytes!("fixtures/Welcome.yrs");
 const BODY: &str = include_str!("fixtures/Vault/Welcome.md");
 
 #[test]
+fn trash_includes_drawings_without_exposing_them_as_markdown() {
+    let root = "tests/fixtures/Ink";
+    assert_eq!(scan(root).unwrap(), ["Summary.md"]);
+    assert_eq!(
+        cairn::scan_trash(root).unwrap(),
+        ["Example.cairnink", "Summary.md"]
+    );
+}
+
+#[test]
 fn vault_links() {
     let notes = scan("tests/fixtures/Vault").unwrap();
     assert_eq!(notes.len(), 5);

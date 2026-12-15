@@ -1,0 +1,375 @@
+import PDFKit
+import XCTest
+
+@testable import Cairn
+
+final class InkVaultTests: XCTestCase {
+  private let drawing = "Field/Creek.cairnink"
+  private let summary = "Notes/Summary.md"
+
+  private func vault() throws -> VaultDisk {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+    let disk = VaultDisk(root: root, recoveryRoot: root.appending(path: ".state"))
+    let fixture = try XCTUnwrap(
+      Bundle(for: InkVaultTests.self).url(forResource: "Example", withExtension: "cairnink"))
+    try disk.create(drawing, data: Data(contentsOf: fixture))
+    let body =
+      "🏔 [[Creek.cairnink#^diagram|slope]] [gap](../Field/Creek.cairnink#page=p1&x=145&y=100)\r\n[[/Field/Creek.cairnink#^diagram]] \u{60}[[Creek.cairnink]]\u{60}\r\n"
+    try disk.create(summary, data: Data(body.utf8))
+    return disk
+  }
+
+  func testMoveDrawingThenSource() throws {
+    let disk = try vault()
+    let original = try disk.file(drawing).read()
+    let destination = "Projects/Day #1/Grade 5%.cairnink"
+    let index = try VaultIndex(disk)
+    let plan = try index.plan(from: drawing, to: destination)
+    XCTAssertEqual(plan.changes.map(\.path), [summary])
+    XCTAssertEqual(plan.changes.first?.linkPreview.count, 3)
+    XCTAssertEqual(try disk.file(summary).read(), plan.changes.first?.before)
+    try disk.move(plan)
+    let moved = try VaultIndex(disk)
+    XCTAssertEqual(
+      moved.text[summary],
+      "🏔 [[Grade 5%25.cairnink#^diagram|slope]] [gap](../Projects/Day%20%231/Grade%205%25.cairnink#page=p1&x=145&y=100)\r\n[[/Projects/Day%20%231/Grade%205%25.cairnink#^diagram]] \u{60}[[Creek.cairnink]]\u{60}\r\n"
+    )
+    XCTAssertEqual(moved.backlinks(destination), [summary])
+    XCTAssertEqual(moved.search("content:Δy"), [destination])
+    let relocated = "Notes/Archive/Summary.md"
+    try disk.move(moved.plan(from: summary, to: relocated))
+    let final = try VaultIndex(disk)
+    XCTAssertEqual(final.backlinks(destination), [relocated])
+    XCTAssertEqual(
+      final.links[relocated]?[1].target,
+      "../../Projects/Day%20%231/Grade%205%25.cairnink#page=p1&x=145&y=100")
+    let doc = try InkDocument.read(disk.file(destination).read())
+    for link in try XCTUnwrap(final.links[relocated]) {
+      XCTAssertEqual(final.target(link, from: relocated), destination)
+      XCTAssertFalse(doc.location(link.fragment).missing)
+    }
+    XCTAssertEqual(try disk.file(destination).read(), original)
+  }
+
+  func testShadowingAndDuplicateNames() throws {
+    let disk = try vault()
+    try disk.createInk("Other/Lake.cairnink")
+    try disk.create(
+      "Notes/Existing.md", data: Data("[[Lake.cairnink|prior]] [prior](Lake.cairnink)".utf8))
+    let target = "Notes/Lake.cairnink"
+    let index = try VaultIndex(disk)
+    XCTAssertThrowsError(try index.plan(from: drawing, to: "OTHER/lake.cairnink"))
+    XCTAssertThrowsError(try index.plan(from: drawing, to: "Notes/Converted.md"))
+    try disk.move(index.plan(from: drawing, to: target))
+    let after = try VaultIndex(disk)
+    XCTAssertEqual(after.backlinks(target), [summary])
+    XCTAssertEqual(after.backlinks("Other/Lake.cairnink"), ["Notes/Existing.md"])
+    for link in try XCTUnwrap(after.links["Notes/Existing.md"]) {
+      XCTAssertEqual(after.target(link, from: "Notes/Existing.md"), "Other/Lake.cairnink")
+    }
+  }
+
+  func testTrashRestoreAndCollision() throws {
+    let disk = try vault()
+    let original = try disk.file(drawing).read()
+    let prose = try disk.file(summary).read()
+    try disk.trash(drawing, expecting: original)
+    let removed = try VaultIndex(disk)
+    XCTAssertTrue(removed.drawings.isEmpty)
+    XCTAssertTrue(removed.backlinks(drawing).isEmpty)
+    XCTAssertEqual(removed.trash.map(\.path), [drawing])
+    let entry = try XCTUnwrap(removed.trash.first)
+    try disk.createInk(drawing)
+    XCTAssertThrowsError(try disk.restore(entry))
+    XCTAssertNotEqual(try disk.file(drawing).read(), original)
+    try disk.trash(drawing)
+    try disk.restore(entry)
+    let restored = try VaultIndex(disk)
+    XCTAssertEqual(restored.backlinks(drawing), [summary])
+    XCTAssertEqual(restored.search("content:Δy"), [drawing])
+    XCTAssertEqual(try disk.file(drawing).read(), original)
+    XCTAssertEqual(try disk.file(summary).read(), prose)
+    XCTAssertEqual(try scan(root: disk.root.path), [summary])
+  }
+
+  func testReviewRejectsCompetingEditsAndDrafts() throws {
+    let disk = try vault()
+    let plan = try VaultIndex(disk).plan(from: drawing, to: "New.cairnink")
+    let original = try disk.file(drawing).read()
+    try disk.checkpoint("Unsaved", path: summary, original: disk.file(summary).read())
+    XCTAssertThrowsError(try disk.move(plan))
+    try disk.clear(summary)
+    let edited = try InkDocument(pages: [.blank()]).encoded()
+    try disk.checkpoint(String(decoding: edited, as: UTF8.self), path: drawing, original: original)
+    XCTAssertThrowsError(try disk.trash(drawing))
+    XCTAssertThrowsError(try VaultIndex(disk).plan(from: drawing, to: plan.to))
+    try disk.clear(drawing)
+    try disk.file(drawing).replace(edited, expecting: original)
+    XCTAssertThrowsError(try disk.move(plan))
+    XCTAssertThrowsError(try disk.trash(drawing, expecting: original))
+    XCTAssertEqual(try disk.file(summary).read(), plan.changes.first?.before)
+    XCTAssertEqual(try disk.file(drawing).read(), edited)
+  }
+
+  func testInterruptedMoveReplay() throws {
+    let disk = try vault()
+    let plan = try VaultIndex(disk).plan(from: drawing, to: "Relocated.cairnink")
+    let fm = FileManager.default
+    try fm.createDirectory(at: disk.state, withIntermediateDirectories: true)
+    let journal = disk.state.appending(path: "move.json")
+    try JSONEncoder().encode(plan).write(to: journal)
+    try fm.moveItem(at: disk.file(plan.from).url, to: disk.file(plan.to).url)
+    let after = try VaultIndex(disk)
+    XCTAssertEqual(after.backlinks(plan.to), [summary])
+    XCTAssertFalse(fm.fileExists(atPath: journal.path))
+  }
+
+  func testInterruptedMoveWithReplacedDestination() throws {
+    let disk = try vault()
+    let plan = try VaultIndex(disk).plan(from: drawing, to: "Relocated.cairnink")
+    let fm = FileManager.default
+    try fm.createDirectory(at: disk.state, withIntermediateDirectories: true)
+    let journal = disk.state.appending(path: "move.json")
+    try JSONEncoder().encode(plan).write(to: journal)
+    try fm.moveItem(at: disk.file(plan.from).url, to: disk.file(plan.to).url)
+    let replacement = try InkDocument(pages: [.blank()]).encoded()
+    try disk.file(plan.to).replace(replacement, expecting: disk.file(plan.to).read())
+    let after = try VaultIndex(disk)
+    XCTAssertTrue(after.warnings.contains { $0.contains("Drawing changed") })
+    XCTAssertEqual(try disk.file(summary).read(), plan.changes.first?.before)
+    XCTAssertEqual(try disk.file(plan.to).read(), replacement)
+    XCTAssertFalse(fm.fileExists(atPath: journal.path))
+  }
+
+  func testInterruptedSyncKeepsLateDrawing() throws {
+    let disk = try vault()
+    let folder = try SyncFolder(root: disk.root, folder: "")
+    let current = try folder.scan()
+    let newer = try InkDocument(pages: [.blank()]).encoded()
+    let original = current.map { SyncRevision(fileID: UUID(), path: $0.key, bytes: $0.value) }
+    let remote = original.map { item in
+      item.path == drawing ? SyncRevision(fileID: item.fileID, path: drawing, bytes: newer) : item
+    }
+    let plan = try SyncPlan.make(
+      base: original, remote: remote, local: current, parent: UUID(), deleteMissing: false)
+    let late = try InkDocument(pages: [.blank(), .blank()]).encoded()
+    try disk.file(drawing).replace(late, expecting: current[drawing]!)
+    XCTAssertThrowsError(try folder.install(plan))
+    let replay = plan.recovery(try folder.scan())
+    try folder.install(replay)
+    XCTAssertEqual(try disk.file(drawing).read(), newer)
+    XCTAssertEqual(try disk.file("Field/Creek recovered 1.cairnink").read(), late)
+    XCTAssertEqual(try VaultIndex(disk).drawings.count, 2)
+  }
+
+  func testMarkdownBoxesAndGraph() throws {
+    let disk = try vault()
+    let original = try disk.file(drawing).read()
+    var doc = try InkDocument.read(original)
+    doc.pages[0].boxes[0].markdown = true
+    doc.pages[0].boxes[0].text = "**See** [notes](../Notes/Summary.md#Intro) #field"
+    var plain = doc.pages[0].boxes[0]
+    plain.id = "literal"
+    plain.markdown = nil
+    doc.pages[0].boxes.append(plain)
+    let bytes = try writeInk(original: original, edited: doc.encoded())
+    try disk.file(drawing).replace(bytes, expecting: original)
+    let index = try VaultIndex(disk)
+    XCTAssertEqual(index.backlinks(summary), [drawing])
+    XCTAssertEqual(index.links[drawing]?.count, 1)
+    XCTAssertEqual(index.search("tag:field"), [drawing])
+    let graph = index.map(query: "", focus: drawing, depth: 1, isolates: false)
+    XCTAssertEqual(graph.total, 2)
+    XCTAssertFalse(graph.edges.isEmpty)
+    let renamed = "Notes/Trip log.md"
+    let plan = try index.plan(from: summary, to: renamed)
+    XCTAssertEqual(plan.changes.first { $0.path == drawing }?.linkPreview.count, 1)
+    try disk.move(plan)
+    let moved = "Notes/Maps/Route.cairnink"
+    let next = try VaultIndex(disk)
+    XCTAssertEqual(next.backlinks(renamed), [drawing])
+    try disk.move(next.plan(from: drawing, to: moved))
+    let final = try VaultIndex(disk)
+    XCTAssertEqual(final.backlinks(renamed), [moved])
+    XCTAssertEqual(final.backlinks(moved), [renamed])
+    let boxes = try InkDocument.read(disk.file(moved).read()).pages[0].boxes
+    XCTAssertEqual(boxes[0].text, "**See** [notes](../Trip%20log.md#Intro) #field")
+    XCTAssertEqual(boxes[1], plain)
+    let line = ReadingLine(boxes[0].text, index: final, path: moved, includeNotes: true)
+    XCTAssertEqual(line.drawings.values.first?.path, renamed)
+    XCTAssertEqual(line.drawings.values.first?.fragment, "Intro")
+  }
+
+  func testRecognitionIsLocalAndVersioned() throws {
+    let disk = try vault()
+    let bytes = try disk.file(drawing).read()
+    try disk.storeRecognition("Limestone", for: bytes)
+    XCTAssertEqual(try VaultIndex(disk).search("content:Limestone"), [drawing])
+    XCTAssertEqual(try disk.file(drawing).read(), bytes)
+    try disk.storeRecognition("", for: bytes)
+    XCTAssertTrue(try VaultIndex(disk).search("content:Limestone").isEmpty)
+    try disk.storeRecognition("Limestone", for: bytes)
+    try disk.file(drawing).replace(InkDocument(pages: [.blank()]).encoded(), expecting: bytes)
+    XCTAssertTrue(try VaultIndex(disk).search("content:Limestone").isEmpty)
+    XCTAssertTrue(try VaultIndex(disk).outdatedRecognition.contains(drawing))
+    XCTAssertEqual(try InkDocument.Page.blank().recognizeInk(), "")
+  }
+
+  func testIndependentEditsAndConflicts() throws {
+    let disk = try vault()
+    let base = try disk.file(drawing).read()
+    func edit(_ change: (inout InkDocument.Page) -> Void) throws -> Data {
+      var doc = try InkDocument.read(base)
+      change(&doc.pages[0])
+      return try writeInk(original: base, edited: doc.encoded())
+    }
+    let erased = try edit { $0.strokes.removeFirst() }
+    let moved = try edit { $0.strokes[0].transform[4] += 10 }
+    let otherMove = try edit { $0.strokes[0].transform[5] += 10 }
+    let label = try edit { $0.boxes[0].text = "Hill" }
+    let renamed = try edit { $0.boxes[0].text = "Cliff" }
+    for (a, b) in [(erased, moved), (moved, otherMove), (label, renamed)] {
+      XCTAssertNil(mergeInk(base: base, local: a, remote: b))
+      XCTAssertNil(mergeInk(base: base, local: b, remote: a))
+    }
+    let combined = try XCTUnwrap(mergeInk(base: base, local: moved, remote: label))
+    XCTAssertEqual(mergeInk(base: base, local: label, remote: moved), combined)
+    let page = try InkDocument.read(combined).pages[0]
+    XCTAssertEqual(page.boxes[0].text, "Hill")
+    XCTAssertEqual(page.strokes, try InkDocument.read(moved).pages[0].strokes)
+    let addA = try edit { $0.pins.append(.init(id: "left", x: 1, y: 1)) }
+    let addB = try edit { $0.pins.append(.init(id: "right", x: 2, y: 2)) }
+    let added = try XCTUnwrap(mergeInk(base: base, local: addA, remote: addB))
+    XCTAssertEqual(try InkDocument.read(added).pages[0].pins.count, 3)
+    XCTAssertEqual(mergeInk(base: base, local: addB, remote: addA), added)
+    let id = UUID()
+    let plan = try SyncPlan.make(
+      base: [.init(fileID: id, path: drawing, bytes: base)],
+      remote: [.init(fileID: id, path: drawing, bytes: moved)], local: [drawing: label],
+      parent: UUID(), deleteMissing: false)
+    XCTAssertEqual(plan.output, [drawing: combined])
+  }
+
+  @MainActor func testExtendAndReorder() throws {
+    let disk = try vault()
+    let bytes = try disk.file(drawing).read()
+    let session = InkSession(
+      disk: disk, path: drawing, bytes: bytes, document: try InkDocument.read(bytes), index: 0)
+    session.edit {
+      $0.page.height += 1024
+      $0.document.pages.append(.blank())
+    }
+    session.movePage(1)
+    XCTAssertEqual(session.current.document.location("^diagram").page, 1)
+    session.undo()
+    XCTAssertEqual(session.current.document.location("^diagram").page, 0)
+    session.redo()
+    try session.flush()
+    try session.discard()
+    #if os(macOS)
+      let stroke = try InkDocument.Stroke.pointer(
+        [.zero, CGPoint(x: 10, y: 42)], color: .black, marker: false)
+      XCTAssertEqual(try stroke.pencilStroke().path.count, 2)
+      XCTAssertEqual(stroke.tool, .pen)
+      XCTAssertTrue(stroke.hit(CGPoint(x: 5, y: 21)))
+      XCTAssertFalse(stroke.hit(CGPoint(x: 0, y: 42)))
+    #endif
+  }
+
+  @MainActor func testExportAndRecognition() async throws {
+    let disk = try vault()
+    var doc = try InkDocument.read(disk.file(drawing).read())
+    doc.pages.append(.blank())
+    let export = try await InkPDF(document: doc, index: VaultIndex(disk), path: drawing)
+    let pdf = try XCTUnwrap(PDFDocument(data: export.data))
+    XCTAssertEqual(pdf.pageCount, 2)
+    XCTAssertEqual(pdf.page(at: 0)?.bounds(for: .mediaBox), doc.pages[0].bounds)
+    XCTAssertEqual(pdf.page(at: 1)?.bounds(for: .mediaBox), doc.pages[1].bounds)
+    XCTAssertTrue(pdf.string?.contains("Slope") == true)
+    #if os(macOS)
+      // Exercise the actual Vision request without assuming a transcription of a diagram.
+      _ = try doc.pages[0].recognizeInk()
+    #endif
+  }
+
+  func testUnreadableDraftArchiveAndCoordinates() throws {
+    let disk = try vault()
+    let saved = try disk.file(drawing).read()
+    let point = InkDocument.Pin(id: "point", x: 40, y: 100)
+    let fixed = try disk.fixedLink(path: drawing, pageID: "p1", pin: point)
+    XCTAssertEqual(noteLinks(source: fixed).first?.fragment, "page=p1&x=40.0&y=100.0")
+    XCTAssertThrowsError(try disk.fixedLink(path: drawing, pageID: "unsaved", pin: point))
+    XCTAssertThrowsError(
+      try disk.fixedLink(path: drawing, pageID: "p1", pin: .init(id: "new", x: 40, y: 1100)))
+    try disk.checkpoint("incompatible", path: drawing, original: saved)
+    let index = try VaultIndex(disk)
+    let digest = try XCTUnwrap(index.incompatibleDrawings[drawing])
+    XCTAssertEqual(try VaultIndex.readDrawing(disk.file(drawing)).data, saved)
+    try disk.checkpoint("later", path: drawing, original: saved)
+    XCTAssertThrowsError(try disk.archiveDrawingDraft(drawing, expecting: digest))
+    let archived = try disk.archiveDrawingDraft(drawing, expecting: disk.draftDigest(drawing))
+    XCTAssertEqual(
+      try JSONDecoder().decode(Draft.self, from: Data(contentsOf: archived)).body, "later")
+    XCTAssertTrue(try VaultIndex(disk).incompatibleDrawings.isEmpty)
+    XCTAssertEqual(try disk.file(drawing).read(), saved)
+  }
+
+  @MainActor func testSavedDrawingExportWithPendingDraft() async throws {
+    let disk = try vault()
+    let saved = try disk.file(drawing).read()
+    var draft = try InkDocument.read(saved)
+    draft.pages.append(.blank())
+    try disk.checkpoint(
+      String(decoding: draft.encoded(), as: UTF8.self), path: drawing, original: saved)
+    let index = try VaultIndex(disk)
+    let original = try InkDocument.read(VaultIndex.readDrawing(disk.file(drawing)).data)
+    let pdf = try await InkPDF(document: original, index: index, path: drawing)
+    XCTAssertEqual(PDFDocument(data: pdf.data)?.pageCount, 1)
+    let recovered = try XCTUnwrap(VaultIndex(disk).drafts.first)
+    XCTAssertEqual(try InkDocument.read(Data(recovered.body.utf8)).pages.count, 2)
+    XCTAssertThrowsError(try index.plan(from: drawing, to: "Moved.cairnink"))
+  }
+
+  @MainActor func testLinkedDrawingPreviewAndCheckpointCost() async throws {
+    let disk = try vault()
+    var doc = try InkDocument.read(disk.file(drawing).read())
+    let sample = doc.pages[0].strokes[0]
+    doc.pages[0].boxes[0].markdown = true
+    doc.pages[0].boxes[0].text = "[notes](../Notes/Summary.md#Intro)"
+    let count = 1_048_576 / (try JSONEncoder().encode(sample).count)
+    doc.pages[0].strokes = (0..<count).map { n in
+      var item = sample
+      item.id = "s-\(n)"
+      return item
+    }
+    let data = try doc.encoded()
+    for i in 0..<8 { try disk.create("Maps/Sheet-\(i).cairnink", data: data) }
+    let index = try VaultIndex(disk)
+    let start = Date()
+    let plan = try await Task.detached { [summary] in
+      try index.plan(from: summary, to: "Notes/New.md")
+    }.value
+    XCTAssertEqual(plan.changes.filter { VaultIndex.isInk($0.path) }.count, 8)
+    print("Ink timing · preview · 8 × \(data.count) bytes · \(Date().timeIntervalSince(start)) s")
+    let session = InkSession(
+      disk: disk, path: "Maps/Sheet-0.cairnink", bytes: data, document: doc, index: 0)
+    session.edit { state in
+      for i in 1...3 {
+        var p = doc.pages[0]
+        p.id = "page-\(i)"
+        p.boxes = []
+        p.pins = []
+        for j in p.strokes.indices { p.strokes[j].id = "copy-\(i)-\(j)" }
+        state.document.pages.append(p)
+      }
+    }
+    let checkpointStart = Date()
+    await session.flushOnInactive()
+    XCTAssertEqual(session.status, "Draft protected")
+    print("Ink timing · dense checkpoint · \(Date().timeIntervalSince(checkpointStart)) s")
+    XCTAssertEqual(try VaultIndex(disk).drafts.count, 1)
+    try session.discard()
+  }
+}

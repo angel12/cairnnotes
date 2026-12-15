@@ -3,13 +3,13 @@ import SwiftUI
 extension VaultIndex {
   func quickMatches(_ input: String) -> [String] {
     let query = input.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    guard !query.isEmpty else { return paths }
+    guard !query.isEmpty else { return documents }
     let words = query.split(whereSeparator: \.isWhitespace)
     var exact: [String] = []
     var prefix: [String] = []
     var title: [String] = []
     var folder: [String] = []
-    for path in paths {
+    for path in documents {
       let folded = path.lowercased()
       guard words.allSatisfy({ folded.contains($0) }) else { continue }
       let name = ((folded as NSString).lastPathComponent as NSString).deletingPathExtension
@@ -73,7 +73,7 @@ struct QuickSwitcher: View {
                       Text(path).font(.caption).foregroundStyle(.secondary)
                     }
                   } icon: {
-                    Image(systemName: "doc.text").foregroundStyle(.tint)
+                    Image(systemName: VaultIndex.icon(path)).foregroundStyle(.tint)
                   }
                   .padding(10).frame(maxWidth: .infinity, alignment: .leading)
                   .background(
