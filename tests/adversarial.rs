@@ -4,8 +4,9 @@
 //! these entry points may panic, hang or allocate without bound on hostile
 //! input. Raise PROPTEST_CASES to search harder (CI uses a larger value).
 use cairn::{
-    BaseInput, base_table, base_views, edit, index_note, markdown_spans, markdown_tables, merge,
-    merge_markdown, note_links, resolve, resolve_asset,
+    BaseInput, base_table, base_views, edit, index_note, live_anchor, live_delta, live_offset,
+    live_seed, markdown_spans, markdown_tables, merge, merge_markdown, note_links, resolve,
+    resolve_asset,
 };
 use proptest::prelude::*;
 
@@ -119,6 +120,45 @@ proptest! {
             bytes[i] = value;
         }
         let _ = merge(&seed.bytes, &bytes);
+    }
+
+    #[test]
+    fn live_cursors_reject_or_accept_arbitrary_bytes(
+        state in prop::collection::vec(any::<u8>(), 0..512),
+        anchor in prop::collection::vec(any::<u8>(), 0..64),
+        offset in any::<u32>(),
+    ) {
+        let seed = live_seed("seed 🌲 camp");
+        let real = live_anchor(&seed.bytes, 3).unwrap();
+        let _ = live_delta(&state, &seed.bytes);
+        let _ = live_delta(&seed.bytes, &state);
+        let _ = live_anchor(&state, offset);
+        let _ = live_offset(&state, &real);
+        let _ = live_offset(&seed.bytes, &anchor);
+        let _ = live_offset(&state, &anchor);
+    }
+
+    #[test]
+    fn live_cursors_survive_corrupted_real_input(
+        flips in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..6),
+        anchor_flips in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..3),
+    ) {
+        let seed = live_seed("camp 山 🌲");
+        let mut bytes = edit(&seed.bytes, "camp at the lake 山 🌲", "Lake.md").unwrap().bytes;
+        let mut anchor = live_anchor(&bytes, 7).unwrap();
+        for (at, value) in flips {
+            let i = at.index(bytes.len());
+            bytes[i] = value;
+        }
+        for (at, value) in anchor_flips {
+            let i = at.index(anchor.len());
+            anchor[i] = value;
+        }
+        let _ = live_delta(&bytes, &seed.bytes);
+        let _ = live_delta(&seed.bytes, &bytes);
+        let _ = live_anchor(&bytes, 7);
+        let _ = live_offset(&bytes, &anchor);
+        let _ = live_offset(&seed.bytes, &anchor);
     }
 
     #[test]
@@ -259,6 +299,32 @@ fn pathological_markdown_finishes() {
         let _ = index_note(source);
     }
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
+}
+
+/// A corrupted replica on which yrs overflows while integrating (debug
+/// builds, which the apps link). Found by fuzzing; the live cursor functions
+/// panicked through UniFFI instead of reporting an invalid replica.
+#[test]
+fn live_cursors_report_yrs_panics_as_invalid() {
+    let corrupted: &[u8] = &[
+        2, 2, 241, 213, 220, 209, 12, 0, 168, 210, 174, 183, 155, 1, 0, 1, 119, 7, 76, 97, 107,
+        101, 46, 109, 100, 196, 210, 174, 183, 155, 1, 5, 210, 174, 183, 155, 1, 6, 12, 97, 116,
+        32, 116, 104, 101, 32, 108, 97, 107, 101, 32, 3, 210, 174, 118, 155, 1, 0, 33, 1, 4, 109,
+        101, 116, 97, 4, 110, 97, 109, 101, 1, 4, 1, 4, 98, 111, 100, 121, 5, 99, 97, 109, 112, 32,
+        132, 210, 174, 183, 155, 1, 5, 8, 229, 177, 177, 32, 240, 159, 140, 178, 247, 210, 227,
+        183, 155, 1, 1, 0, 1,
+    ];
+    let seed = live_seed("camp");
+    let anchor = live_anchor(&seed.bytes, 2).unwrap();
+    let results = [
+        live_delta(corrupted, &[]).map(drop),
+        live_delta(&seed.bytes, corrupted).map(drop),
+        live_anchor(corrupted, 1).map(drop),
+        live_offset(corrupted, &anchor).map(drop),
+    ];
+    if cfg!(debug_assertions) {
+        assert!(results.iter().all(Result::is_err));
+    }
 }
 
 /// The classic alias bomb, as a base definition and as note frontmatter.

@@ -1,6 +1,6 @@
 //! Each room starts with the same installed snapshot. Only the seed uses a
 //! fixed actor ID. Every subsequent edit uses an independent Yrs actor.
-use super::{Failure, Replica, apply, restore, snapshot};
+use super::{Failure, Replica, apply, guarded, restore, snapshot};
 use yrs::{
     Assoc, Doc, IndexedSequence, OffsetKind, Options, ReadTxn, StickyIndex, Text, Transact,
     updates::{decoder::Decode, encoder::Encode},
@@ -23,8 +23,10 @@ pub fn live_seed(body: &str) -> Replica {
 /// Rejects invalid Yrs state.
 #[uniffi::export]
 pub fn live_delta(state: &[u8], acknowledged: &[u8]) -> Result<Vec<u8>, Failure> {
-    let base = restore(acknowledged)?.transact().state_vector();
-    Ok(restore(state)?.transact().encode_state_as_update_v1(&base))
+    guarded(|| {
+        let base = restore(acknowledged)?.transact().state_vector();
+        Ok(restore(state)?.transact().encode_state_as_update_v1(&base))
+    })
 }
 
 // Native selections and Yrs item clocks count UTF-16 code units.
@@ -44,16 +46,18 @@ fn cursor_doc(state: &[u8]) -> Result<Doc, Failure> {
 /// Rejects invalid state or offsets outside the text.
 #[uniffi::export]
 pub fn live_anchor(state: &[u8], offset: u32) -> Result<Vec<u8>, Failure> {
-    let doc = cursor_doc(state)?;
-    let text = doc.get_or_insert_text("body");
-    let txn = doc.transact();
-    if offset <= text.len(&txn)
-        && let Some(anchor) = text.sticky_index(&txn, offset, Assoc::Before)
-    {
-        return Ok(anchor.encode_v1());
-    }
-    Err(Failure::Invalid {
-        reason: format!("invalid cursor offset {offset}"),
+    guarded(|| {
+        let doc = cursor_doc(state)?;
+        let text = doc.get_or_insert_text("body");
+        let txn = doc.transact();
+        if offset <= text.len(&txn)
+            && let Some(anchor) = text.sticky_index(&txn, offset, Assoc::Before)
+        {
+            return Ok(anchor.encode_v1());
+        }
+        Err(Failure::Invalid {
+            reason: format!("invalid cursor offset {offset}"),
+        })
     })
 }
 
@@ -63,11 +67,13 @@ pub fn live_anchor(state: &[u8], offset: u32) -> Result<Vec<u8>, Failure> {
 /// Rejects invalid state or malformed anchors.
 #[uniffi::export]
 pub fn live_offset(state: &[u8], anchor: &[u8]) -> Result<Option<u32>, Failure> {
-    let doc = cursor_doc(state)?;
-    let pos = StickyIndex::decode_v1(anchor).map_err(|e| Failure::Invalid {
-        reason: e.to_string(),
-    })?;
-    Ok(pos.get_offset(&doc.transact()).map(|p| p.index))
+    guarded(|| {
+        let doc = cursor_doc(state)?;
+        let pos = StickyIndex::decode_v1(anchor).map_err(|e| Failure::Invalid {
+            reason: e.to_string(),
+        })?;
+        Ok(pos.get_offset(&doc.transact()).map(|p| p.index))
+    })
 }
 
 #[cfg(test)]
