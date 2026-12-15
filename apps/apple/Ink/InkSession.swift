@@ -1,4 +1,5 @@
 import Foundation
+import PencilKit
 import SwiftUI
 
 extension SavedPair {
@@ -28,8 +29,44 @@ extension SavedPair {
 }
 
 extension InkDocument.Page {
-  static func blank() -> Self {
-    .init(id: UUID().uuidString, width: 768, height: 1024, strokes: [], boxes: [], pins: [])
+  static func blank(like source: Self? = nil) -> Self {
+    .init(
+      id: UUID().uuidString, width: standard.width, height: standard.height,
+      strokes: [], boxes: [], pins: [], paperTemplate: source?.paperTemplate,
+      infiniteCanvas: source?.infiniteCanvas)
+  }
+
+  // Panning alone never changes the saved sheet or creates undo history.
+  mutating func expandForLabelsAndPins() {
+    for pin in pins { expand(to: CGRect(x: pin.x, y: pin.y, width: 0, height: 0)) }
+    for box in boxes {
+      expand(to: CGRect(x: box.x, y: box.y, width: box.width, height: box.height))
+    }
+  }
+
+  mutating func expandForInk(previous: Self) throws {
+    for (i, stroke) in strokes.enumerated() {
+      if previous.isInfinite, previous.id == id, previous.strokes.indices.contains(i),
+        previous.strokes[i] == stroke
+      {
+        continue
+      }
+      let rect = try stroke.pencilStroke().renderBounds
+      expand(to: rect)
+    }
+  }
+
+  private mutating func expand(to rect: CGRect) {
+    guard !rect.isNull else { return }
+    let old = bounds
+    let left = min(old.minX, max(-Self.limit, floor(rect.minX / 256) * 256))
+    let top = min(old.minY, max(-Self.limit, floor(rect.minY / 256) * 256))
+    let right = max(old.maxX, min(Self.limit, ceil(rect.maxX / 256) * 256))
+    let bottom = max(old.maxY, min(Self.limit, ceil(rect.maxY / 256) * 256))
+    if left < old.minX { canvasLeft = left }
+    if top < old.minY { canvasTop = top }
+    width = right - left
+    height = bottom - top
   }
 }
 
@@ -42,9 +79,14 @@ extension VaultDisk {
     return VaultIndex.isInk(value) ? value : value + ".cairnink"
   }
 
-  func createInk(_ path: String) throws {
+  func createInk(
+    _ path: String, paper: InkDocument.Paper = .blank, infiniteCanvas: Bool = false
+  ) throws {
     guard VaultIndex.isInk(path) else { throw NoteError.unsafePath }
-    let data = try InkDocument(pages: [.blank()]).encoded()
+    var page = InkDocument.Page.blank()
+    if paper != .blank { page.paperTemplate = paper }
+    if infiniteCanvas { page.infiniteCanvas = true }
+    let data = try InkDocument(pages: [page]).encoded()
     _ = try inspectInk(data: data)
     try installNew(path, data: data)
   }
@@ -162,7 +204,13 @@ private final class InkCheckpoint: @unchecked Sendable {
     var candidate = current
     change(&candidate)
     do {
+      if candidate.page.isInfinite {
+        candidate.page.expandForLabelsAndPins()
+      }
       try candidate.document.validate(previous: current.document)
+      if candidate.page.isInfinite {
+        try candidate.page.expandForInk(previous: current.page)
+      }
       // Include original metadata in the budget. Only do the expensive full
       // encoding when the conservative projection approaches the file limit.
       let bound = candidate.document.encodingBound() + original.count
@@ -209,7 +257,14 @@ private final class InkCheckpoint: @unchecked Sendable {
     else { return }
     var restored = current
     restored.page.boxes.remove(at: i)
-    guard restored.index == old.index, restored.document == old.document else { return }
+    guard restored.index == old.index else { return }
+    if restored.page.isInfinite {
+      restored.page.canvasLeft = old.page.canvasLeft
+      restored.page.canvasTop = old.page.canvasTop
+      restored.page.width = old.page.width
+      restored.page.height = old.page.height
+    }
+    guard restored.document == old.document else { return }
     current = old
     undoStack.removeLast()
     changed(false)
@@ -226,6 +281,48 @@ private final class InkCheckpoint: @unchecked Sendable {
   func removeBox(_ id: String) {
     guard let i = current.page.boxes.firstIndex(where: { $0.id == id }) else { return }
     edit { $0.page.boxes.remove(at: i) }
+  }
+
+  func setInfiniteCanvas(_ enabled: Bool) {
+    let page = current.page
+    let size = InkDocument.Page.standard
+    if !enabled {
+      do {
+        for stroke in page.strokes {
+          let rect = try stroke.pencilStroke().renderBounds
+          if (page.bounds.minX < 0 && rect.minX < 0) || (page.bounds.minY < 0 && rect.minY < 0)
+            || (page.bounds.maxX > size.width && rect.maxX > size.width)
+            || (page.bounds.maxY > size.height && rect.maxY > size.height)
+          {
+            throw InkError.limit("Move ink inside the default page before resizing.")
+          }
+        }
+        guard
+          page.boxes.allSatisfy({
+            $0.x >= 0 && $0.y >= 0 && $0.x + $0.width <= size.width
+              && $0.y + $0.height <= size.height
+          }
+          ),
+          page.pins.allSatisfy({
+            $0.x >= 0 && $0.y >= 0 && $0.x <= size.width && $0.y <= size.height
+          })
+        else {
+          throw InkError.limit("Move labels and pins inside the default page before resizing.")
+        }
+      } catch {
+        issue = error.localizedDescription
+        return
+      }
+    }
+    edit(resetCanvas: true) {
+      $0.page.infiniteCanvas = enabled
+      if !enabled {
+        $0.page.canvasLeft = 0
+        $0.page.canvasTop = 0
+        $0.page.width = size.width
+        $0.page.height = size.height
+      }
+    }
   }
 
   func movePage(_ delta: Int) {

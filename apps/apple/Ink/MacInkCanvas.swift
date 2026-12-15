@@ -104,27 +104,46 @@
     @State private var preview: CGImage?
     @State private var bounds: [CGRect] = []
     @State private var displayed: UUID?
+    @State private var previewBounds = CGRect.zero
     @State private var previewPage: String?
     @State private var pending: [InkDocument.Stroke] = []
     @State private var zoom = 1.0
     private var page: InkDocument.Page { session.current.page }
 
+    // Center the original sheet within the extra paper on first open.
+    private func initialAnchor(viewport: CGSize, scale: CGFloat) -> UnitPoint {
+      guard page.isInfinite, scale > 0 else { return .topLeading }
+      func fraction(_ extent: CGFloat, _ visible: CGFloat, _ center: CGFloat) -> CGFloat {
+        let span = extent - visible / scale
+        guard span > 0 else { return 0.5 }
+        return min(1, max(0, 0.5 + center / span))
+      }
+      return UnitPoint(
+        x: fraction(page.editorSize.width, viewport.width, page.fitSize.width / 2),
+        y: fraction(page.editorSize.height, viewport.height, page.fitSize.height / 2))
+    }
+
     var body: some View {
       GeometryReader { geo in
         let scale =
-          zoom * min(geo.size.width / page.width, geo.size.height / min(page.height, 1024))
+          zoom * min(geo.size.width / page.fitSize.width, geo.size.height / page.fitSize.height)
         ScrollView([.horizontal, .vertical]) {
           paper.scaleEffect(scale, anchor: .topLeading)
-            .frame(width: page.width * scale, height: page.height * scale, alignment: .topLeading)
+            .frame(
+              width: page.editorSize.width * scale, height: page.editorSize.height * scale,
+              alignment: .topLeading
+            )
             .frame(minWidth: geo.size.width, minHeight: geo.size.height)
-        }.id(page.id)
-          .overlay(alignment: .bottomTrailing) {
-            HStack {
-              Button("Zoom out", systemImage: "minus.magnifyingglass") { zoom = max(1, zoom / 1.5) }
-              Button("Zoom in", systemImage: "plus.magnifyingglass") { zoom = min(4, zoom * 1.5) }
-            }.labelStyle(.iconOnly).padding(6).background(.regularMaterial, in: Capsule()).padding(
-              6)
-          }
+        }
+        .defaultScrollAnchor(initialAnchor(viewport: geo.size, scale: scale))
+        .id(page.id).id(page.isInfinite)
+        .overlay(alignment: .bottomTrailing) {
+          HStack {
+            Button("Zoom out", systemImage: "minus.magnifyingglass") { zoom = max(1, zoom / 1.5) }
+            Button("Zoom in", systemImage: "plus.magnifyingglass") { zoom = min(4, zoom * 1.5) }
+          }.labelStyle(.iconOnly).padding(6).background(.regularMaterial, in: Capsule()).padding(
+            6)
+        }
       }
       .onAppear {
         session.prepareCanvas = { [weak pointer = pointer] in try pointer?.requireFinished() }
@@ -145,6 +164,7 @@
           displayed = revision
           previewPage = page.id
           pending.removeAll()
+          previewBounds = page.bounds
           preview = result.image
           bounds = result.drawing.strokes.map(\.renderBounds)
         } catch is CancellationError {} catch { session.issue = error.localizedDescription }
@@ -153,13 +173,23 @@
 
     private var paper: some View {
       ZStack(alignment: .topLeading) {
-        Color.white
-        if let preview, previewPage == page.id { Image(decorative: preview, scale: 1).resizable() }
+        InkPaper(template: page.paperTemplate, origin: page.editorBounds.origin)
+        if let preview, previewPage == page.id {
+          Image(decorative: preview, scale: 1).resizable()
+            .frame(width: previewBounds.width, height: previewBounds.height)
+            .offset(
+              x: previewBounds.minX - page.editorBounds.minX,
+              y: previewBounds.minY - page.editorBounds.minY)
+        }
         ForEach(patches) { patch in
           if patch.pageID == page.id {
-            Image(decorative: patch.image, scale: 1).resizable().background(.white)
-              .frame(width: patch.rect.width, height: patch.rect.height)
-              .offset(x: patch.rect.minX, y: patch.rect.minY)
+            Image(decorative: patch.image, scale: 1).resizable().background(
+              InkPaper(template: page.paperTemplate, origin: patch.rect.origin)
+            )
+            .frame(width: patch.rect.width, height: patch.rect.height)
+            .offset(
+              x: patch.rect.minX - page.editorBounds.minX,
+              y: patch.rect.minY - page.editorBounds.minY)
           }
         }
         ForEach(pending, id: \.id) { item in
@@ -172,36 +202,42 @@
                 .sRGB, red: stroke.rgba[0], green: stroke.rgba[1], blue: stroke.rgba[2],
                 opacity: stroke.tool == .marker ? 0.45 : 1),
               style: StrokeStyle(
-                lineWidth: stroke.tool == .marker ? 18 : 3, lineCap: .round, lineJoin: .round))
+                lineWidth: stroke.tool == .marker ? 18 : 3, lineCap: .round, lineJoin: .round)
+            )
+            .offset(x: -page.editorBounds.minX, y: -page.editorBounds.minY)
           }
         }
         if mode == .pen || mode == .marker {
           LiveInk(pointer: pointer, marker: mode == .marker, color: color)
+            .offset(x: -page.editorBounds.minX, y: -page.editorBounds.minY)
         }
         ForEach(page.boxes, id: \.id) { box in
           Text(verbatim: box.text).font(.system(size: box.fontSize)).foregroundStyle(.black)
             .frame(width: box.width, height: box.height, alignment: .topLeading)
-            .clipped().border(mode == .text ? .teal : .clear).offset(x: box.x, y: box.y)
+            .clipped().border(mode == .text ? .teal : .clear).offset(
+              x: box.x - page.editorBounds.minX, y: box.y - page.editorBounds.minY)
         }
         if mode == .pin {
           ForEach(page.pins, id: \.id) { item in
             Image(systemName: "mappin.circle.fill").font(.title).foregroundStyle(.orange)
-              .position(x: item.x, y: item.y)
+              .position(x: item.x - page.editorBounds.minX, y: item.y - page.editorBounds.minY)
           }
         }
-      }.frame(width: page.width, height: page.height).clipped().contentShape(Rectangle())
-        .gesture(
-          DragGesture(minimumDistance: 0).updating($dragging) { _, active, _ in active = true }
-            .onChanged { event in
-              pointer.append(clamp(event.location))
-            }.onEnded { event in
-              defer { pointer.clear() }
-              finish(event.startLocation, clamp(event.location))
-            })
+      }.frame(width: page.editorSize.width, height: page.editorSize.height).clipped().contentShape(
+        Rectangle()
+      )
+      .gesture(
+        DragGesture(minimumDistance: 0).updating($dragging) { _, active, _ in active = true }
+          .onChanged { event in
+            pointer.append(clamp(event.location))
+          }.onEnded { event in
+            defer { pointer.clear() }
+            finish(clamp(event.startLocation), clamp(event.location))
+          })
     }
 
     private func clamp(_ p: CGPoint) -> CGPoint {
-      CGPoint(x: min(page.width, max(0, p.x)), y: min(page.height, max(0, p.y)))
+      page.clamped(CGPoint(x: p.x + page.editorBounds.minX, y: p.y + page.editorBounds.minY))
     }
 
     private func finish(_ start: CGPoint, _ end: CGPoint) {
@@ -226,8 +262,10 @@
           return
         }
         var box = page.boxes[i]
-        box.x = min(page.width - box.width, max(0, box.x + dx))
-        box.y = min(page.height - box.height, max(0, box.y + dy))
+        let p = page.clamped(
+          CGPoint(x: box.x + dx, y: box.y + dy), size: CGSize(width: box.width, height: box.height))
+        box.x = p.x
+        box.y = p.y
         session.edit { $0.page.boxes[i] = box }
       case .pin:
         let hit = page.pins.lastIndex { hypot($0.x - start.x, $0.y - start.y) <= 20 }

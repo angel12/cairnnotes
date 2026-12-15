@@ -18,6 +18,12 @@ struct Page {
     id: String,
     width: f64,
     height: f64,
+    #[serde(rename = "infiniteCanvas")]
+    infinite_canvas: Option<bool>,
+    #[serde(rename = "canvasLeft")]
+    canvas_left: Option<f64>,
+    #[serde(rename = "canvasTop")]
+    canvas_top: Option<f64>,
     boxes: Vec<TextBox>,
     pins: Vec<Pin>,
     strokes: Vec<Stroke>,
@@ -212,8 +218,19 @@ fn inspect(data: &[u8]) -> Result<String, Failure> {
     let mut text = Vec::new();
     for page in document.pages {
         register(page.id)?;
-        if !(1.0..=16384.).contains(&page.width)
-            || !(1.0..=16384.).contains(&page.height)
+        let left = page.canvas_left.unwrap_or_default();
+        let top = page.canvas_top.unwrap_or_default();
+        let right = left + page.width;
+        let bottom = top + page.height;
+        let minimum = if page.infinite_canvas == Some(true) {
+            -16384.
+        } else {
+            0.
+        };
+        if !(minimum..=0.).contains(&left)
+            || !(minimum..=0.).contains(&top)
+            || !(1.0..=16384.).contains(&right)
+            || !(1.0..=16384.).contains(&bottom)
             || page.strokes.len() > 10000
             || page.boxes.len() > 1024
             || page.pins.len() > 4096
@@ -222,18 +239,18 @@ fn inspect(data: &[u8]) -> Result<String, Failure> {
         }
         for pin in page.pins {
             register(pin.id)?;
-            if !(0.0..=page.width).contains(&pin.x) || !(0.0..=page.height).contains(&pin.y) {
+            if !(left..=right).contains(&pin.x) || !(top..=bottom).contains(&pin.y) {
                 return Err(invalid("Pin outside page"));
             }
         }
         for item in page.boxes {
             register(item.id)?;
-            if item.x < 0.
-                || item.y < 0.
+            if item.x < left
+                || item.y < top
                 || item.width <= 0.
                 || item.height <= 0.
-                || item.x + item.width > page.width
-                || item.y + item.height > page.height
+                || item.x + item.width > right
+                || item.y + item.height > bottom
                 || !(1.0..=512.).contains(&item.font_size)
                 || item.text.len() > 65536
             {
@@ -817,6 +834,23 @@ mod tests {
                 assert!(output.is_err());
             }
         }
+    }
+
+    #[test]
+    fn signed_coordinates_require_an_expanded_canvas() {
+        let mut doc: Value = serde_json::from_slice(SAMPLE).unwrap();
+        let page = &mut doc["pages"][0];
+        page["canvasLeft"] = json!(-256);
+        page["canvasTop"] = json!(-256);
+        page["width"] = json!(576);
+        page["height"] = json!(456);
+        page["pins"][0]["x"] = json!(-256);
+        page["boxes"][0]["y"] = json!(-80);
+        assert!(inspect(&serde_json::to_vec(&doc).unwrap()).is_err());
+        doc["pages"][0]["infiniteCanvas"] = json!(true);
+        assert!(inspect(&serde_json::to_vec(&doc).unwrap()).is_ok());
+        doc["pages"][0]["pins"][0]["x"] = json!(-257);
+        assert!(inspect(&serde_json::to_vec(&doc).unwrap()).is_err());
     }
 
     #[test]
