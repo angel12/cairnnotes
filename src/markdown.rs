@@ -55,6 +55,8 @@ pub fn markdown_spans(source: &str) -> Vec<MarkdownSpan> {
         }
     }
     let position = |byte: usize| {
+        // Never slice inside a character, even if a range is miscomputed.
+        let byte = source.floor_char_boundary(byte.min(source.len()));
         if prefixes.is_empty() {
             return byte as u64;
         }
@@ -99,7 +101,13 @@ pub fn markdown_spans(source: &str) -> Vec<MarkdownSpan> {
             Event::Start(Tag::Strikethrough) => {
                 (Style::Strike, if raw.starts_with("~~") { 2 } else { 1 })
             }
-            Event::Code(_) => (Style::Code, raw.len() - raw.trim_start_matches('`').len()),
+            Event::Code(_) => {
+                // Inside links pulldown-cmark can report a range whose opening
+                // and closing backtick runs differ; only mark what both share.
+                let opening = raw.len() - raw.trim_start_matches('`').len();
+                let closing = raw.len() - raw.trim_end_matches('`').len();
+                (Style::Code, opening.min(closing))
+            }
             Event::Start(Tag::CodeBlock(_)) => {
                 literal_end = end;
                 (Style::Code, 0)
@@ -168,28 +176,124 @@ pub fn markdown_spans(source: &str) -> Vec<MarkdownSpan> {
     spans
 }
 
+/// Tables for the read-only viewer, plus notices when limits cut them short.
+#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
+pub struct MarkdownTables {
+    pub tables: Vec<Vec<Vec<String>>>,
+    pub notices: Vec<String>,
+}
+
+/// Tables kept per document.
+const MAX_TABLES: usize = 100;
+/// Cells kept per table. Rows are padded to the header width, so a wide
+/// header followed by many short rows multiplies a small file into many cells.
+const MAX_TABLE_CELLS: usize = 10_000;
+/// Cells read across the document before giving up, kept or not.
+const MAX_CELL_EVENTS: usize = 200_000;
+/// Bytes kept per cell; longer text ends with an ellipsis.
+const MAX_CELL_BYTES: usize = 4_096;
+
+fn push_bounded(cell: &mut String, text: &str) {
+    if cell.len() >= MAX_CELL_BYTES {
+        return;
+    }
+    let room = MAX_CELL_BYTES - cell.len();
+    if text.len() <= room {
+        cell.push_str(text);
+    } else {
+        let mut end = room;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        cell.push_str(&text[..end]);
+        cell.push('…');
+    }
+}
+
 /// Extract text cells for the read-only table viewer, ignoring fenced examples.
+/// Shared folders can deliver hostile Markdown, so tables, cells per table,
+/// total cells read and cell length are all capped; a notice reports each cut.
 #[uniffi::export]
-pub fn markdown_tables(source: &str) -> Vec<Vec<Vec<String>>> {
+pub fn markdown_tables(source: &str) -> MarkdownTables {
     use pulldown_cmark::TagEnd;
     let options = Options::ENABLE_TABLES | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
-    let mut tables = Vec::new();
-    let mut rows = Vec::new();
+    let mut result = MarkdownTables::default();
+    let mut rows: Vec<Vec<String>> = Vec::new();
     let mut row = Vec::new();
-    let mut cell = None;
+    let mut cell: Option<String> = None;
+    let mut cells = 0;
+    let mut events = 0;
+    let mut truncated = false;
+    let mut clipped = false;
+    let mut skipped = 0;
     for event in Parser::new_ext(source, options) {
         match event {
-            Event::Start(Tag::TableCell) => cell = Some(String::new()),
+            Event::Start(Tag::Table(_)) => {
+                cells = 0;
+                truncated = false;
+            }
+            Event::Start(Tag::TableCell) => {
+                events += 1;
+                if events > MAX_CELL_EVENTS {
+                    // Keep what was read of the table in progress.
+                    if !rows.is_empty() && result.tables.len() < MAX_TABLES {
+                        result.notices.push(format!(
+                            "Table {} shows its first {} rows ({MAX_TABLE_CELLS} cell limit).",
+                            result.tables.len() + 1,
+                            rows.len()
+                        ));
+                        result.tables.push(std::mem::take(&mut rows));
+                    }
+                    result.notices.push(format!(
+                        "Stopped reading tables after {MAX_CELL_EVENTS} cells."
+                    ));
+                    return result;
+                }
+                cell = Some(String::new());
+            }
             Event::Text(text) | Event::Code(text) => {
                 if let Some(value) = cell.as_mut() {
-                    value.push_str(&text)
+                    clipped |= value.len() + text.len() > MAX_CELL_BYTES;
+                    push_bounded(value, &text);
                 }
             }
             Event::End(TagEnd::TableCell) => row.push(cell.take().unwrap_or_default()),
-            Event::End(TagEnd::TableHead | TagEnd::TableRow) => rows.push(std::mem::take(&mut row)),
-            Event::End(TagEnd::Table) => tables.push(std::mem::take(&mut rows)),
+            Event::End(TagEnd::TableHead | TagEnd::TableRow) => {
+                let row = std::mem::take(&mut row);
+                if truncated || cells + row.len() > MAX_TABLE_CELLS {
+                    truncated = true;
+                } else {
+                    cells += row.len();
+                    rows.push(row);
+                }
+            }
+            Event::End(TagEnd::Table) => {
+                let rows = std::mem::take(&mut rows);
+                if result.tables.len() >= MAX_TABLES {
+                    skipped += 1;
+                    continue;
+                }
+                if truncated {
+                    result.notices.push(format!(
+                        "Table {} shows its first {} rows ({MAX_TABLE_CELLS} cell limit).",
+                        result.tables.len() + 1,
+                        rows.len()
+                    ));
+                }
+                result.tables.push(rows);
+            }
             _ => {}
         }
     }
-    tables
+    if skipped > 0 {
+        result.notices.push(format!(
+            "Showing the first {MAX_TABLES} tables; {skipped} more not shown."
+        ));
+    }
+    if clipped {
+        result.notices.push(format!(
+            "Some cells are shortened to {MAX_CELL_BYTES} bytes."
+        ));
+    }
+    result
 }

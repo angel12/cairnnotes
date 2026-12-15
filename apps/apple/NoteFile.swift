@@ -74,8 +74,15 @@ struct NoteFile {
   }
 }
 
+#if DEBUG
+/// Exchanges the bundled sample with the development fixture relay. The relay
+/// is unauthenticated, so this path exists only in debug builds and only talks
+/// to loopback.
 enum SampleSync {
   static func exchange(_ local: Replica, server: URL) async throws -> Replica {
+    guard server.scheme == "http", server.host() == "127.0.0.1" else {
+      throw URLError(.unsupportedURL)
+    }
     var request = URLRequest(url: server.appending(path: "fixture/welcome"))
     request.httpMethod = "POST"
     request.timeoutInterval = 5
@@ -86,6 +93,7 @@ enum SampleSync {
     return try merge(state: local.bytes, remote: data)
   }
 }
+#endif
 
 /// The file and Yrs checkpoint live in different directories. Keep the exact
 /// remote operations until BOTH replacements have completed, even across restart.
