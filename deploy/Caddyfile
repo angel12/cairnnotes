@@ -1,0 +1,3 @@
+{$CAIRN_HOST} {
+    reverse_proxy cairn:47392
+}

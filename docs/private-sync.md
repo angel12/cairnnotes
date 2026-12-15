@@ -1,0 +1,76 @@
+# Phase 2 · Private sync alpha
+
+Cairn syncs a whole vault or one folder between separate local copies. Local editing works offline. Sync is manual. Start with disposable copies and independent backups. The protocol has not had an independent security review.
+
+## Pair two devices
+
+1. Set up a server and create a separate pairing code for each device as described below. Keep the recovery file offline. Anyone with a code has that device’s credentials and the share key.
+2. Open a local vault. Save or discard edits and recovered drafts. Choose **Private sync** in Vault options or the note’s ☰ menu. Paste the code, verify the displayed server and share, then choose **Entire vault** or one folder. A folder becomes the root of the share. Avoid placing two sync services on the same files.
+3. Select **Pair and preview**. Review the upload, local write, Trash and conflict lists. A preview reads encrypted history and saves credentials in Keychain. Only **Apply reviewed changes** followed by confirmation changes the vault or publishes a snapshot.
+4. On the second device open an empty folder, use its own code, preview and apply. An already populated folder can produce recovered copies. Confirm the scope carefully. Matching names with different contents on first connection keep both versions.
+5. After editing, save, open **Private sync**, preview and apply on the writer, then preview and apply on other devices. Recheck after another writer publishes. There is no continuous background sync.
+
+The app stores one connection per vault and checks for overlapping scopes on the device. **Disconnect device** removes its Keychain item and leaves files and encrypted history in place. Server access continues until the administrator revokes that token. Keep a separate backup of any unshared edits.
+
+### Conflicts, deletion and restore
+
+- A missing local file normally downloads again. To deliberately propagate a deletion, enable **Publish locally missing files as deletions** for that preview. Check each deletion before applying. Missing folders, unreadable entries, symlinks and detected cloud placeholders stop sync. A provider can still silently omit files.
+- A unique unchanged file moved locally keeps its ID. Ambiguous moves and simultaneous edits can produce a recovered copy. Markdown uses a three-way Unicode diff for disjoint edits up to 512 KiB. Overlaps, larger conflicting documents and binary conflicts preserve both versions. A concurrent delete and edit preserves the edit as a recovered file.
+- Files removed during installation move into `.trash/Cairn` under the selected scope. Hidden settings such as `.obsidian` stay local. Empty folders and file metadata do not sync. Check embeds outside the scope manually.
+- To restore, first sync current edits. Preview again and choose **Review restore** under **Revision history**. Review the file list and confirm. This publishes the entire selected revision as a new snapshot. Earlier snapshots remain available.
+- After interruption, reopen **Private sync** and preview again. Accepted chunks can be reused. A pending install can require a second preview to catch up. If history is missing after a server rollback, keep local copies, stop writes and verify the backup. Recover into a fresh empty vault and compare before reconnecting an older device.
+
+## Provisioning
+
+Run these commands from the repository root on a trusted administrator machine. The tool prints a different secret pairing code each time. Transfer each privately. The default directory is `~/.cairn-admin`. Use a separate `--directory` per share.
+
+```sh
+python3 deploy/pair.py init mac --server https://notes.example.org
+python3 deploy/pair.py issue phone --server https://notes.example.org
+python3 deploy/pair.py issue ipad --server https://notes.example.org
+```
+
+Only copy `grants.json` to the server, using a private channel. **Never deploy recovery.json.** It contains the encryption key and device tokens. Protect it separately from the server and refresh its offline backup after changes. The pairing code is base64-encoded JSON, reusable until revoked. It is not a single-use invitation.
+
+For local testing use `--server http://127.0.0.1:47392` when creating codes. Loopback works on the Mac and its simulators. A physical device needs HTTPS and a reachable hostname.
+
+```sh
+umask 077
+mkdir -p "$HOME/.cairn-server"
+cargo run --locked -p cairn-server -- "$HOME/.cairn-server/log.sqlite" "$HOME/.cairn-admin/grants.json"
+```
+
+The process listens on loopback by default. Keep the raw HTTP port private. Restart after replacing grants. Use `python3 deploy/pair.py revoke phone` to remove a device and distribute the updated grants file. Issue a replacement with `issue` and the original server URL. The server rejects an empty grants file. Stop the service if all devices are revoked. Revocation cannot retract existing keys or copies. To replace a compromised share key, provision a new share and database from verified local files.
+
+### Docker Compose and HTTPS
+
+Point a DNS hostname at the host. Allow Caddy to accept HTTP and HTTPS on ports 80 and 443. Run the following on the Docker host, substituting the actual hostname and the securely transferred grants file. The container runs as UID 10001. The named volume stores the SQLite database.
+
+```sh
+mkdir -p deploy/config
+sudo install -m 600 -o 10001 grants.json deploy/config/grants.json
+export CAIRN_HOST=notes.example.org
+docker compose -f deploy/compose.yaml up -d --build
+docker compose -f deploy/compose.yaml logs https cairn
+```
+
+After updating grants, restart the cairn service. The Compose setup publishes only Caddy’s ports. The server uses plaintext HTTP on the internal network. Use a dedicated host or trusted Docker network and apply host-level capacity and access controls.
+
+### Backup and recovery
+
+Stop the writer before copying the database. In Compose use `docker compose -f deploy/compose.yaml stop cairn`, then `docker compose -f deploy/compose.yaml cp cairn:/data/log.sqlite ./log.sqlite.backup` and start the service again. All committed attachment chunks are in SQLite. Keep a protected copy of grants and a separate offline recovery file. Never copy an active SQLite file on its own.
+
+To test restore, use a **new** data directory and a copy of the stopped database. Set ownership for the service user. Generate a fresh device grant with the original recovery file and the restored server URL. Install updated grants, start the restored service, and pair a clean client to an empty folder. Verify filenames, links and hashes before redirecting other clients. Do not run two writable copies of the same share.
+
+## Protocol and limits
+
+The versioned endpoints require a share-specific bearer token. The server enforces viewer and writer access. The Apple client allows HTTPS and explicit IPv4 loopback HTTP, rejects redirects, and encrypts revisions with CryptoKit AES-256-GCM. The server sees share and operation identifiers, access grants, order, sizes and timing. Filenames, note bytes, attachment contents and manifest references are inside encrypted envelopes. The vault, local drafts, recovery files and local scope registry remain readable on the device.
+
+- `PUT /v1/shares/{share}/ops/{id}` accepts up to 1 MiB. A SQLite transaction allocates the next sequence per share. The server acknowledges after commit. Identical retries return the original sequence. Reusing an ID with different data returns 409. A missing prior cursor also returns 409. Conditional snapshot publication uses `X-Cairn-Expected` and returns 412 on a race.
+- `GET /v1/shares/{share}/next/{cursor}` returns the next envelope with `X-Cairn-Id` and `X-Cairn-Sequence`, or 204 at the end. The initial cursor is `start`. Subsequent cursors identify the last authenticated envelope captured on disk. Captured and installed revisions have separate checkpoints.
+- Each envelope authenticates `cairn/v1/{share}/{id}`. A snapshot references an ordered, hash-verified manifest containing stable UUIDs, paths and file chunk hashes. Clients split files and manifests into 384 KiB parts. Only a committed snapshot makes parts visible. Removal from a successor manifest represents deletion. Readers verify the parent chain and hashes before installation.
+- The client scans in memory, keeps local encrypted history and rebuilds its chunk index on connection. Use small vaults for this alpha. Large histories require more memory, storage and round trips. The log has no quota or compaction. The protocol detects missing anchors and some restores but cannot establish completeness against a malicious server. Key rotation, continuous foreground updates, presence, automatic background scheduling and retention policies remain future work.
+
+## Verification
+
+After the normal Apple build preparation, run `scripts/check.sh` and `scripts/roundtrip.sh <simulator-UDID>`. The first exercises process death mid-upload, replay, altered ciphertext, denied access, stale cursors and a cold restore. The second runs app-hosted Mac and mobile tests, then starts a different server from a stopped database copy. Each platform restores the other’s snapshot with fresh viewer credentials and checks that writes are refused. Disposable test credentials appear in build logs. Never supply real credentials to test scripts.

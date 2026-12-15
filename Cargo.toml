@@ -30,3 +30,7 @@ pulldown-cmark = { version = "0.13", default-features = false }
 percent-encoding = "2"
 unicode-normalization = "0.1.26"
 unicode-casefold = "0.2.0"
+
+[workspace]
+members = ["server"]
+resolver = "3"

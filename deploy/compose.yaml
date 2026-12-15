@@ -1,0 +1,25 @@
+services:
+  cairn:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    read_only: true
+    volumes:
+      - data:/data
+      - ./config:/run/cairn:ro
+  https:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      CAIRN_HOST: ${CAIRN_HOST:?Set CAIRN_HOST to your DNS name}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - certificates:/data
+    depends_on: [cairn]
+volumes:
+  data:
+  certificates:

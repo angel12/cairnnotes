@@ -175,3 +175,48 @@ pub fn merge(state: &[u8], remote: &[u8]) -> Result<Replica, Failure> {
     apply(&doc, remote)?;
     Ok(snapshot(&doc))
 }
+
+/// Three-way merge edits against a common Markdown revision. Overlaps require
+/// preserving both versions. Diff indices count Unicode scalars, not bytes.
+#[uniffi::export]
+pub fn merge_markdown(base: &str, local: &str, remote: &str) -> Option<String> {
+    use similar::{DiffTag, TextDiff};
+    if local == remote || remote == base {
+        return Some(local.to_owned());
+    }
+    if local == base {
+        return Some(remote.to_owned());
+    }
+    // Bound the cost of diffing unrelated documents. Larger conflicts keep a copy.
+    if [base, local, remote].iter().any(|s| s.len() > 512 * 1024) {
+        return None;
+    }
+    let mut changes = Vec::new();
+    for text in [local, remote] {
+        let chars: Vec<_> = text.chars().collect();
+        let diff = TextDiff::configure()
+            .timeout(std::time::Duration::from_millis(200))
+            .diff_chars(base, text);
+        for op in diff.ops().iter().filter(|op| op.tag() != DiffTag::Equal) {
+            let range = op.old_range();
+            changes.push((range.start, range.end, chars[op.new_range()].to_vec()));
+        }
+    }
+    changes.sort_unstable();
+    changes.dedup();
+    let original: Vec<_> = base.chars().collect();
+    let mut result = String::new();
+    let mut cursor = 0;
+    let mut previous = None;
+    for (start, end, replacement) in changes {
+        if start < cursor || previous == Some(start) {
+            return None;
+        }
+        result.extend(&original[cursor..start]);
+        result.extend(replacement);
+        previous = Some(start);
+        cursor = end;
+    }
+    result.extend(&original[cursor..]);
+    Some(result)
+}

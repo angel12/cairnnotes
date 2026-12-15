@@ -68,7 +68,7 @@ struct NoteView: View {
       // Menu items only register shortcuts while open on iPad; keep ⌘S live.
       .background {
         Button("Save", action: save).keyboardShortcut("s").disabled(!dirty || busy)
-          .frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
+        .frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
       }
     #endif
     .sheet(isPresented: $showingTables) { TableViewer(tables: tables) }
@@ -148,6 +148,8 @@ struct NoteView: View {
           .keyboardShortcut("s")
         #endif
         .disabled(!dirty || busy)
+      Button("Private sync…", systemImage: "lock.icloud") { library.action = .sync }
+        .disabled(library.locked)
       if sample {
         Button("Sync sample", systemImage: "arrow.triangle.2.circlepath") {
           Task { await sync() }

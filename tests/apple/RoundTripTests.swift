@@ -1,3 +1,4 @@
+import CryptoKit
 import XCTest
 
 @testable import Cairn
@@ -9,6 +10,46 @@ import XCTest
 #endif
 
 final class RoundTripTests: XCTestCase {
+  func testPrivateExchange() async throws {
+    let fields = (ProcessInfo.processInfo.environment["CAIRN_TEST_PAIR"] ?? "")
+      .components(separatedBy: ":")
+    guard fields.count >= 4, let port = UInt16(fields[0]) else {
+      throw XCTSkip("Start paired clients with scripts/roundtrip.sh")
+    }
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let key = SymmetricKey(data: SHA256.hash(data: Data(fields[3].utf8)))
+    let client = try PrivateSync(
+      root: root, port: port, share: fields[1], token: fields[2], key: key)
+    let mac = SyncRevision(
+      fileID: UUID(uuidString: "52731A51-AF3E-457B-BA05-ADFFBF428A1E")!,
+      path: "Journal.md", bytes: Data("Lake 🌲\r\n![[Flag.png]]".utf8))
+    let mobile = SyncRevision(
+      fileID: UUID(uuidString: "59743845-844A-4D2E-A5D3-6DDC4DEB4072")!,
+      path: "Flag.png",
+      bytes: try Data(
+        contentsOf: XCTUnwrap(Bundle.main.resourceURL).appending(path: "Vault/Flag.png")))
+    #if os(macOS)
+      try await client.enqueue(mac)
+    #else
+      try await client.enqueue(mobile)
+    #endif
+    try await client.push()
+    let deadline = Date().addingTimeInterval(90)
+    var revisions: [SyncRevision] = []
+    while revisions.count < 2 && Date() < deadline {
+      if let next = try await client.pullOne() {
+        revisions.append(next)
+      } else {
+        try await Task.sleep(for: .milliseconds(250))
+      }
+    }
+    XCTAssertTrue(revisions.contains(mac))
+    XCTAssertTrue(revisions.contains(mobile))
+    let pending = await client.pending
+    XCTAssertEqual(pending, 0)
+  }
+
   @MainActor func testLinkedNote() async throws {
     guard let address = ProcessInfo.processInfo.environment["CAIRN_RELAY"],
       address.hasPrefix("http://127.0.0.1:"), let server = URL(string: address)
