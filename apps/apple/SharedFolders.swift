@@ -213,8 +213,12 @@ extension Library {
               issues.append(message)
               continue
             }
+            // Report unsyncable names without holding back everything else.
+            let skipped = preview.skippedNotice
+            if let skipped { issues.append(label + " · " + skipped) }
             if preview.plan.changes.isEmpty && !preview.needsBaseline {
-              automaticSyncResults[entry.folder] = syncedMessage
+              automaticSyncResults[entry.folder] = [syncedMessage, skipped].compactMap { $0 }
+                .joined(separator: " · ")
               continue
             }
             try entry.checkFolder(vault)
@@ -281,7 +285,8 @@ extension Library {
               break
             }
             if syncGeneration == generation && !dirty {
-              automaticSyncResults[entry.folder] = syncedMessage
+              automaticSyncResults[entry.folder] = [syncedMessage, skipped].compactMap { $0 }
+                .joined(separator: " · ")
             } else {
               automaticSyncResults[entry.folder] = "Awaiting sync"
               awaitingSync = true

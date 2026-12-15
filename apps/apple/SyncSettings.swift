@@ -370,9 +370,7 @@ struct SyncSettings: View {
             }
           }
           Section("Pending changes") {
-            ForEach(
-              Array((selected.warnings + (preview?.notices ?? [])).enumerated()), id: \.offset
-            ) {
+            ForEach(Array(reviewNotes(selected).enumerated()), id: \.offset) {
               Text($0.element).foregroundStyle(.orange)
             }
             ForEach(Array(selected.changes.enumerated()), id: \.offset) { Text($0.element) }
@@ -474,6 +472,12 @@ struct SyncSettings: View {
     }
   }
 
+  private func reviewNotes(_ plan: SyncPlan) -> [String] {
+    var notes = plan.warnings + (preview?.notices ?? [])
+    if let skipped = preview?.skippedNotice { notes.append(skipped) }
+    return notes
+  }
+
   private func select(_ entry: SavedPair?) {
     saved = entry
     scope = entry?.folder ?? ""
@@ -552,7 +556,8 @@ struct SyncSettings: View {
           guard try SavedPair.read(root) == connections else {
             throw VaultIssue("Connections changed. Reopen sync.")
           }
-          guard try folder.scan().isEmpty else {
+          let contents = try folder.inventory()
+          guard contents.files.isEmpty, contents.skipped.isEmpty else {
             throw VaultIssue("Choose an empty folder to join this share.")
           }
           device.pendingToken = SyncPair.randomToken()

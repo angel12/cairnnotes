@@ -187,7 +187,16 @@ struct SyncFolder: Sendable {
     }
   }
 
-  func scan() throws -> [String: Data] {
+  /// Visible files by relative path. `skipped` names files that cannot sync because
+  /// their name has a reserved character; they are left alone, never treated as missing.
+  struct Inventory {
+    var files: [String: Data] = [:]
+    var skipped: [String] = []
+  }
+
+  func scan() throws -> [String: Data] { try inventory().files }
+
+  func inventory() throws -> Inventory {
     try validate()
     let fm = FileManager.default
     let keys: Set<URLResourceKey> = [
@@ -205,7 +214,7 @@ struct SyncFolder: Sendable {
           return false
         })
     else { throw NoteError.unavailable }
-    var files: [String: Data] = [:]
+    var result = Inventory()
     var names = Set<String>()
     for case let url as URL in items {
       if url.lastPathComponent.hasPrefix(".") {
@@ -226,14 +235,19 @@ struct SyncFolder: Sendable {
       guard components.starts(with: canonical.pathComponents) else { throw NoteError.unsafePath }
       let path = url.pathComponents.suffix(components.count - canonical.pathComponents.count)
         .joined(separator: "/")
+      guard VaultDisk.acceptsPath(path) else {
+        result.skipped.append(path)
+        continue
+      }
       guard names.insert(linkKey(path: path)).inserted else {
         throw VaultIssue("Rename duplicate paths before syncing · " + path)
       }
-      files[path] = try disk.file(path).read()
+      result.files[path] = try disk.file(path).read()
     }
     if let failure { throw failure }
     try validate()
-    return files
+    result.skipped.sort()
+    return result
   }
 
   func checkDestinations(_ files: [SyncRevision]) throws {
@@ -243,6 +257,9 @@ struct SyncFolder: Sendable {
       throw VaultIssue("Resolve duplicate filenames before syncing.")
     }
     for file in files {
+      guard VaultDisk.acceptsPath(file.path) else {
+        throw VaultIssue("Cannot write a reserved character or hidden folder · " + file.path)
+      }
       let destination = try disk.file(file.path).url
       if FileManager.default.fileExists(atPath: destination.path) {
         let flags = try destination.resourceValues(forKeys: [.isDirectoryKey, .isHiddenKey])
@@ -323,7 +340,16 @@ struct SyncPreview: Sendable {
   let needsBaseline: Bool
   let liveSafe: Bool
   var moves: [String: String] = [:]
+  /// Files left out of this sync, see `SyncFolder.Inventory.skipped`.
+  var skipped: [String] = []
   var canApply: Bool { access != .viewer || !plan.uploads }
+
+  /// Names the files left out, without blocking the files that can sync.
+  var skippedNotice: String? {
+    guard let first = skipped.first else { return nil }
+    let more = skipped.count > 1 ? " and \(skipped.count - 1) more" : ""
+    return "Not synced · rename without \\ : < > | ? * · " + first + more
+  }
 }
 
 actor VaultSync {
@@ -466,7 +492,8 @@ actor VaultSync {
     let lock = try acquire()
     defer { Darwin.close(lock) }
     try await archive.transport.checkOwnership()
-    let local = try folder.scan()
+    let inventory = try folder.inventory()
+    let local = inventory.files
     try await refresh()
     let access = await archive.transport.access
     UserDefaults.standard.set(access?.rawValue ?? "legacy", forKey: roleKey)
@@ -505,6 +532,12 @@ actor VaultSync {
     } else {
       var base = try await archive.files(applied)
       let remote = applied == latest ? base : try await archive.files(latest)
+      // A skipped file must never look deleted. Only a file that was never synced
+      // can be skipped; otherwise stop and name it.
+      let unsyncable = Set(inventory.skipped.map { linkKey(path: $0) })
+      if let synced = (base + remote).first(where: { unsyncable.contains(linkKey(path: $0.path)) }) {
+        throw VaultIssue("Rename to sync · reserved character in a synced file · " + synced.path)
+      }
       var deferred = false
       if FileManager.default.fileExists(atPath: deferredBase.path) {
         let box = try AES.GCM.SealedBox(combined: Data(contentsOf: deferredBase))
@@ -577,7 +610,7 @@ actor VaultSync {
     return SyncPreview(
       plan: plan, history: archive.history, queued: await archive.transport.pending,
       notices: notices, access: access, needsBaseline: applied != latest,
-      liveSafe: safe && notices.isEmpty, moves: moves)
+      liveSafe: safe && notices.isEmpty, moves: moves, skipped: inventory.skipped)
   }
 
   enum ApplyResult { case installed, noLocalWrites, deferred }

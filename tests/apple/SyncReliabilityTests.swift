@@ -106,4 +106,38 @@ final class SyncReliabilityTests: XCTestCase {
     let moves = Dictionary(uniqueKeysWithValues: base.map { ($0.path, "Archive/" + $0.path) })
     XCTAssertEqual(moved.removals(moving: moves), 0)
   }
+
+  // MARK: #118 reserved characters
+
+  func testReservedNamesAreSkippedAndNamed() throws {
+    let root = try temporaryDirectory()
+    try Data("kept".utf8).write(to: root.appending(path: "Q&A?.pdf"))
+    try FileManager.default.createDirectory(
+      at: root.appending(path: "Why: notes"), withIntermediateDirectories: true)
+    try Data("inner".utf8).write(to: root.appending(path: "Why: notes/Inside.md"))
+    try Data("synced".utf8).write(to: root.appending(path: "Plan.md"))
+    let folder = try SyncFolder(root: root, folder: "")
+    let inventory = try folder.inventory()
+    XCTAssertEqual(inventory.files, ["Plan.md": Data("synced".utf8)])
+    XCTAssertEqual(inventory.skipped, ["Q&A?.pdf", "Why: notes/Inside.md"])
+    XCTAssertEqual(try folder.scan(), inventory.files)
+    // A skipped file is absent from the plan, never a removal, and survives install.
+    let remote = SyncRevision(fileID: UUID(), path: "New.md", bytes: Data("new".utf8))
+    let plan = try SyncPlan.make(
+      base: [], remote: [remote], local: inventory.files, parent: UUID(), deleteMissing: true)
+    XCTAssertFalse(plan.changes.contains { $0.contains("Q&A") })
+    XCTAssertTrue(try folder.install(plan))
+    XCTAssertEqual(try Data(contentsOf: root.appending(path: "Q&A?.pdf")), Data("kept".utf8))
+    XCTAssertEqual(try Data(contentsOf: root.appending(path: "New.md")), remote.bytes)
+    let preview = SyncPreview(
+      plan: plan, history: [], queued: 0, notices: [], access: .editor, needsBaseline: false,
+      liveSafe: true, skipped: inventory.skipped)
+    XCTAssertEqual(preview.skippedNotice?.contains("Q&A?.pdf and 1 more"), true)
+    // A remote name that cannot be written is named in the error.
+    XCTAssertThrowsError(
+      try folder.checkDestinations([SyncRevision(fileID: UUID(), path: "a|b.md", bytes: Data())])
+    ) { error in
+      XCTAssertTrue(error.localizedDescription.contains("a|b.md"))
+    }
+  }
 }

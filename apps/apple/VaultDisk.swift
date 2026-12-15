@@ -67,17 +67,22 @@ struct VaultDisk: Sendable {
     return path.lowercased().hasSuffix(".md") ? path : path + ".md"
   }
 
-  private func location(_ path: String, createParents: Bool = false, trash: Bool = false) throws
-    -> URL
-  {
-    let pieces = path.components(separatedBy: "/")
-    guard
-      !path.utf8.contains(0),
-      pieces.allSatisfy({
+  /// A visible relative path without a newline or a reserved character (`\ : < > | ? *`).
+  static func acceptsPath(_ path: String) -> Bool {
+    !path.utf8.contains(0)
+      && path.components(separatedBy: "/").allSatisfy({
         !$0.isEmpty && !$0.hasPrefix(".")
           && !$0.contains(where: { $0.isNewline || "\\:<>|?*".contains($0) })
       })
-    else { throw VaultIssue("Use a relative path without hidden folders or reserved characters.") }
+  }
+
+  private func location(_ path: String, createParents: Bool = false, trash: Bool = false) throws
+    -> URL
+  {
+    guard Self.acceptsPath(path) else {
+      throw VaultIssue("Use a relative path without hidden folders or reserved characters.")
+    }
+    let pieces = path.components(separatedBy: "/")
     var file = root
     let names = (trash ? [".trash", "Cairn"] : []) + pieces
     for (index, name) in names.enumerated() {
