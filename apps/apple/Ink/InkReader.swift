@@ -157,15 +157,23 @@ struct InkReader: View {
       let shared = try await InkTogether.join(root: root, path: path, entry: entry) {
         guard library.selection == path, library.root == root, scene == .active,
           session == nil, !protected else { throw CancellationError() }
+        if let issue, original == nil { throw VaultIssue(issue) }
         return loadedRevision == library.syncIndexRevision ? original : nil
       }
       guard !Task.isCancelled, library.selection == path, library.root == root,
         shared.generation == SavedPair.generation, scene == .active, session == nil, !protected
       else { return }
-      guard original == shared.installed.bytes, loadedRevision == library.syncIndexRevision,
-        !library.locked else { throw NoteError.changed }
+      guard !library.locked else { throw InkTogether.JoinError.vaultBusy }
+      guard loadedRevision == library.syncIndexRevision else { throw InkTogether.JoinError.readerLoading }
+      guard original == shared.installed.bytes else { throw NoteError.changed }
       startEditing(together: shared)
-    } catch is CancellationError { return } catch SyncFault.http(403) {
+    } catch where Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+      return
+    } catch InkTogether.JoinError.readerLoading {
+      library.error = "This drawing is still loading. Try Draw together again when it opens."
+    } catch InkTogether.JoinError.vaultBusy {
+      library.error = "The vault is busy. Try Draw together again when it’s ready."
+    } catch SyncFault.http(403) {
       library.error = "Drawing together requires editor access."
     } catch SyncFault.busy {
       library.error = "Private sync is still busy. Try Draw together again when it finishes."
@@ -427,9 +435,11 @@ struct InkReader: View {
     .task(id: previewID) { await viewPreview() }
     .task(id: library.syncIndexRevision.uuidString + String(showingDraft)) {
       clearPreview()
+      let revision = library.syncIndexRevision
       let prior =
-        loadedRevision != library.syncIndexRevision ? document?.pages[location.page].id : nil
+        loadedRevision != revision ? document?.pages[location.page].id : nil
       loadedRevision = nil
+      issue = nil
       do {
         let loaded = try await Task.detached(priority: .userInitiated) { [root, path, draft] in
           let bytes: Data
@@ -444,6 +454,7 @@ struct InkReader: View {
           return (bytes, try InkDocument.read(bytes))
         }.value
         try Task.checkCancellation()
+        guard revision == library.syncIndexRevision else { return }
         if let prior, let index = loaded.1.pages.firstIndex(where: { $0.id == prior }) {
           location.page = index
         } else {
@@ -454,13 +465,13 @@ struct InkReader: View {
         document = loaded.1
         issue = nil
         displayRevision = UUID()
-        loadedRevision = library.syncIndexRevision
+        loadedRevision = revision
         if !reference, library.newDrawing == path {
           library.newDrawing = nil
           startEditing()
         }
       } catch is CancellationError {} catch {
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, revision == library.syncIndexRevision else { return }
         document = nil
         original = nil
         issue =

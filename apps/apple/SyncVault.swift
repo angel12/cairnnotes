@@ -542,7 +542,9 @@ actor VaultSync {
     defer { Darwin.close(lock) }
     let (installed, current) = try drawingBase(path: path)
     guard current == bytes else { throw NoteError.changed }
+    try Task.checkCancellation()
     try await archive.transport.checkOwnership()
+    try Task.checkCancellation()
     try await refresh()
     guard await archive.transport.access == .editor else { throw SyncFault.http(403) }
     guard let file = try await archive.files(installed, matching: path).first,

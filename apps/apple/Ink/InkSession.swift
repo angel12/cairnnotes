@@ -606,19 +606,24 @@ private final class InkCheckpoint: @unchecked Sendable {
 
   let presence: InkPresence
 
+  enum JoinError: Error { case readerLoading, vaultBusy }
+
   /// Let an automatic install and its reader reload finish before capturing
   /// bytes. Reserve the same slot through join so another poll cannot race us.
   static func join(
     root: URL, path: String, entry: SavedPair, storage: URL? = nil,
-    loadedBytes: () throws -> Data?
+    timeout: Duration = .seconds(10), loadedBytes: () throws -> Data?
   ) async throws -> InkTogether {
     let generation = SavedPair.generation
     let account = try SyncIdentity.account(root)
-    let deadline = ContinuousClock.now.advanced(by: .seconds(10))
-    while ContinuousClock.now < deadline {
+    let deadline = ContinuousClock.now.advanced(by: timeout)
+    while true {
       try Task.checkCancellation()
       guard generation == SavedPair.generation else { throw CancellationError() }
-      if !Library.pollingVaults.contains(account), let bytes = try loadedBytes() {
+      let waitingForReader: Bool
+      if Library.pollingVaults.contains(account) {
+        waitingForReader = false
+      } else if let bytes = try loadedBytes() {
         Library.pollingVaults.insert(account)
         defer { Library.pollingVaults.remove(account) }
         try entry.checkFolder(root)
@@ -632,13 +637,28 @@ private final class InkCheckpoint: @unchecked Sendable {
           let installed = try await engine.joinDrawing(path: relative, bytes: bytes)
           try Task.checkCancellation()
           guard generation == SavedPair.generation else { throw CancellationError() }
-          return try InkTogether(
-            engine: engine, installed: installed, generation: generation, pair: entry.pair)
-        } catch SyncFault.busy {}
+          // The index can reload while the network request is suspended.
+          if let current = try loadedBytes() {
+            guard current == installed.bytes else { throw NoteError.changed }
+            return try InkTogether(
+              engine: engine, installed: installed, generation: generation, pair: entry.pair)
+          }
+          waitingForReader = true
+        } catch {
+          try Task.checkCancellation()
+          guard error as? SyncFault == .busy else { throw error }
+          waitingForReader = false
+        }
+      } else {
+        waitingForReader = true
       }
-      try await Task.sleep(for: .milliseconds(150))
+      try Task.checkCancellation()
+      guard ContinuousClock.now < deadline else {
+        if waitingForReader { throw JoinError.readerLoading }
+        throw SyncFault.busy
+      }
+      try await Task.sleep(until: min(deadline, .now.advanced(by: .milliseconds(150))), clock: .continuous)
     }
-    throw SyncFault.busy
   }
 
   init(engine: VaultSync, installed: VaultSync.Drawing, generation: UUID, pair: SyncPair) throws {
