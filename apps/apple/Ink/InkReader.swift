@@ -150,28 +150,37 @@ struct InkReader: View {
   @State private var viewID = UUID()
   @MainActor private func joinDrawing() async {
     defer { joining = false }
-    guard let original, !protected, !reference, session == nil,
+    guard !protected, !reference, session == nil,
       let entry = try? SavedPair.inkConnection(root, path, forCoediting: true)
     else { return }
-    let generation = SavedPair.generation
     do {
-      try entry.checkFolder(root)
-      let engine = try VaultSync(
-        root: root, scope: entry.folder, pair: entry.pair,
-        expectedIdentity: entry.folderIdentity)
-      let relative = entry.folder.isEmpty ? path : String(path.dropFirst(entry.folder.count + 1))
-      let installed = try await engine.joinDrawing(path: relative, bytes: original)
+      let shared = try await InkTogether.join(root: root, path: path, entry: entry) {
+        guard library.selection == path, library.root == root, scene == .active,
+          session == nil, !protected else { throw CancellationError() }
+        return loadedRevision == library.syncIndexRevision ? original : nil
+      }
       guard !Task.isCancelled, library.selection == path, library.root == root,
-        generation == SavedPair.generation, self.original == original, scene == .active,
-        session == nil, !protected, !library.locked
+        shared.generation == SavedPair.generation, scene == .active, session == nil, !protected
       else { return }
-      startEditing(
-        together: try InkTogether(
-          engine: engine, installed: installed, generation: generation, pair: entry.pair))
+      guard original == shared.installed.bytes, loadedRevision == library.syncIndexRevision,
+        !library.locked else { throw NoteError.changed }
+      startEditing(together: shared)
     } catch is CancellationError { return } catch SyncFault.http(403) {
       library.error = "Drawing together requires editor access."
+    } catch SyncFault.busy {
+      library.error = "Private sync is still busy. Try Draw together again when it finishes."
+    } catch SyncFault.historyChanged {
+      library.error = "The vault changed. Open Private sync and choose Preview changes before joining."
+    } catch NoteError.changed {
+      library.error = "This drawing changed on disk. Reopen it and try Draw together again."
+    } catch let issue as VaultIssue {
+      library.error = issue.message
+    } catch is URLError {
+      library.error = "Unable to reach private sync. Check your connection and try again."
+    } catch SyncFault.http(let status) {
+      library.error = "The private sync server returned HTTP \(status). Try again later."
     } catch {
-      library.error = "Unable to join. Complete a private sync of this drawing and try again."
+      library.error = "Unable to verify this drawing. Open Private sync and choose Preview changes."
     }
   }
 
