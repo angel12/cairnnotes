@@ -4,6 +4,7 @@ This file lists changes that matter to people who run or build Cairn. The server
 
 ## Unreleased
 
+- The Mac and iOS apps now use `com.spencermcguire.cairnnotes`. Save recovered drafts before switching builds, then reopen your vaults, pair each device and sign in again. See the [migration instructions](docs/private-sync.md#moving-from-the-comcairnnotesphasezero-builds).
 - Cairn is now licensed under the Apache License 2.0.
 - Added a security policy. Follow the [security policy](SECURITY.md) to report vulnerabilities privately.
 

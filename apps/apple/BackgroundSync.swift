@@ -3,7 +3,7 @@
   import UIKit
 
   @MainActor enum BackgroundSync {
-    static let identifier = "com.cairnnotes.phasezero.refresh"
+    static let identifier = "com.spencermcguire.cairnnotes.refresh"
     static var warning: String? {
       UserDefaults.standard.string(forKey: "backgroundSyncWarning")
     }
