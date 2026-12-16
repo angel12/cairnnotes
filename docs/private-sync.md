@@ -65,7 +65,9 @@ grants.json must be mode 0600 and owned by UID 10001, as in the `install` comman
 The edge applies these limits:
 
 - Caddy sets HSTS, `nosniff`, `DENY` framing, `no-referrer` and a deny-all CSP; caps request bodies at 2 MB; times out slow headers (10 s), bodies (30 s), writes (60 s) and idle connections (2 min); and answers `/healthz` with 404 publicly.
-- The server admits at most 64 concurrent API requests and answers others with 503 at once instead of queueing them. Clients retry.
+- The server admits at most 64 concurrent API requests and answers others with 503 at once instead of queueing them. Clients retry. One credential can hold at most 16 of them (429 beyond that). Admission checks the bearer from the headers before it reads a body: a request without one gets 401, and a credential the share does not know gets 403 without taking a slot. An admitted request must send its body within 20 seconds or gets 408.
+- Live co-editing sockets are capped at 512 for the server, 256 per share and 32 per credential; an upgrade beyond any of them gets 429 and the client falls back to HTTP polling. Each socket command takes a request slot like an HTTP request, so a busy server answers it with status 503 (or 429 for a credential at its limit) in the reply.
+- Live presence is held in memory for at most 128 rooms per share and 64 peers per room; an announcement beyond either gets 429 until older presence expires (10 s).
 - Both containers drop all Linux capabilities (Caddy keeps only `NET_BIND_SERVICE`), forbid privilege escalation and have memory and process limits. The server's root filesystem is read-only.
 - Stock Caddy has no per-client rate limiting. For exposure beyond a few known devices, add it at the host firewall (for example nftables `limit rate`), a fronting CDN, or a Caddy build with the `caddy-ratelimit` plugin.
 

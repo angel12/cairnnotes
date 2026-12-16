@@ -519,13 +519,19 @@ async fn claims_distinguish_conflicts_from_refusals() {
         claim(&app, MEMBER, "ticket-a", "laptop").await,
         Status::FORBIDDEN
     );
-    // One device cannot hold two memberships: a genuine conflict.
+    // One device cannot hold two memberships. The refusal looks like any other
+    // failed claim, so it does not reveal that the device is a member elsewhere.
     assert_eq!(
         claim(&app, SECOND, "ticket-b", "phone").await,
-        Status::CONFLICT
+        Status::FORBIDDEN
     );
-    // Duplicate invitations conflict too.
-    assert_eq!(invite(&app, MEMBER, "ticket-c", 3).await, Status::CONFLICT);
+    // The invitation is still open for a fresh device.
+    assert_eq!(
+        claim(&app, SECOND, "ticket-b", "tablet").await,
+        Status::NO_CONTENT
+    );
+    // Duplicate invitations are a genuine conflict.
+    assert_eq!(invite(&app, MEMBER, "ticket-c", 4).await, Status::CONFLICT);
 }
 
 #[test]
@@ -672,9 +678,11 @@ async fn invitation_labels_refuse_control_and_bidi_characters() {
 )]
 async fn excess_requests_are_shed_but_health_is_not() {
     let fixture = Fixture::new(&standard());
-    let server = Arc::new(Server::new(fixture.grants(), database()));
-    let slots = Arc::new(tokio::sync::Semaphore::new(2));
-    let app = limited_router(server.clone(), slots.clone());
+    let mut server = Server::new(fixture.grants(), database());
+    server.slots = Arc::new(tokio::sync::Semaphore::new(2));
+    let slots = server.slots.clone();
+    let server = Arc::new(server);
+    let app = router(server.clone());
     let read = || {
         Request::get(format!("/v1/shares/{SHARE}/next/start"))
             .header(AUTHORIZATION, "Bearer reader")
@@ -770,4 +778,264 @@ async fn private_pairing_tracks_issuing_grant() {
     assert!(send(&app, read()).await.status.is_success());
     fixture.write(&json!([]));
     assert_eq!(send(&app, read()).await.status, Status::FORBIDDEN);
+}
+
+/// A request body that never sends a byte, like a client trickling an upload.
+struct Stalled;
+
+impl http_body::Body for Stalled {
+    type Data = axum::body::Bytes;
+    type Error = std::convert::Infallible;
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Pending
+    }
+}
+
+#[tokio::test]
+async fn strangers_and_slow_bodies_never_hold_slots() {
+    let fixture = Fixture::new(&standard());
+    let mut server = Server::new(fixture.grants(), database());
+    server.slots = Arc::new(tokio::sync::Semaphore::new(1));
+    server.body_timeout = std::time::Duration::from_millis(200);
+    let server = Arc::new(server);
+    let app = router(server.clone());
+    let stalled = |token: &str| put_op(SHARE, OP, token).body(Body::new(Stalled)).unwrap();
+    let within = |reply| tokio::time::timeout(std::time::Duration::from_secs(5), reply);
+    // Unknown credentials are refused from headers alone, before any body byte.
+    for (token, status) in [("stranger", Status::FORBIDDEN), ("", Status::FORBIDDEN)] {
+        let reply = within(send(&app, stalled(token)))
+            .await
+            .expect("refused at once");
+        assert_eq!(reply.status, status, "{token:?}");
+    }
+    let anonymous = Request::put(format!("/v1/shares/{SHARE}/ops/{OP}"))
+        .body(Body::new(Stalled))
+        .unwrap();
+    assert_eq!(
+        within(send(&app, anonymous)).await.unwrap().status,
+        Status::UNAUTHORIZED
+    );
+    // A known credential that stalls its body loses the slot after the timeout.
+    let reply = within(send(&app, stalled("writer")))
+        .await
+        .expect("timed out");
+    assert_eq!(reply.status, Status::REQUEST_TIMEOUT);
+    assert_eq!(server.slots.available_permits(), 1);
+    assert_eq!(server.requests.held(&hash("writer")), 0);
+    assert_eq!(append_op(&app, OP, &[7; 40], None).await.status, Status::OK);
+}
+
+#[tokio::test]
+async fn one_credential_cannot_take_every_slot() {
+    let fixture = Fixture::new(&standard());
+    let server = Arc::new(Server::new(fixture.grants(), database()));
+    let app = router(server.clone());
+    let held: Vec<_> = (0..PER_CREDENTIAL)
+        .map(|_| {
+            server
+                .requests
+                .try_acquire(&hash("reader"), PER_CREDENTIAL)
+                .unwrap()
+        })
+        .collect();
+    let read = |token: &str| {
+        Request::get(format!("/v1/shares/{SHARE}/next/start"))
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        send(&app, read("reader")).await.status,
+        Status::TOO_MANY_REQUESTS
+    );
+    assert_eq!(send(&app, read("writer")).await.status, Status::NO_CONTENT);
+    drop(held);
+    assert_eq!(send(&app, read("reader")).await.status, Status::NO_CONTENT);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sockets_are_capped_per_credential_and_share_and_shed_commands() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{self, Message, client::IntoClientRequest};
+    let fixture = Fixture::new(&standard());
+    let server = Arc::new(Server::new(fixture.grants(), database()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(axum::serve(listener, router(server.clone())).into_future());
+    let room = "ab".repeat(32);
+    let connect = |token: &str| {
+        let mut request = format!("ws://{address}/v1/shares/{SHARE}/live/{room}/socket")
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert(AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+        tokio_tungstenite::connect_async(request)
+    };
+    let refused = |result: Result<_, tungstenite::Error>| match result {
+        Err(tungstenite::Error::Http(response)) => response.status(),
+        Err(other) => panic!("unexpected error {other}"),
+        Ok(_) => panic!("socket opened"),
+    };
+
+    // One credential at its cap is refused while another still connects.
+    let events = &server.events;
+    let full: Vec<_> = (0..socket::SOCKETS_PER_CREDENTIAL)
+        .map(|_| {
+            events
+                .credentials
+                .try_acquire(&hash("reader"), socket::SOCKETS_PER_CREDENTIAL)
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(refused(connect("reader").await), Status::TOO_MANY_REQUESTS);
+    let (mut socket, _) = connect("writer")
+        .await
+        .expect("another credential connects");
+    drop(full);
+
+    // A pull reply carries the page as JSON data.
+    socket
+        .send(Message::text(r#"{"action":"pull","after":0}"#))
+        .await
+        .unwrap();
+    let reply: Value = match socket.next().await.unwrap().unwrap() {
+        Message::Text(text) => serde_json::from_str(&text).unwrap(),
+        other => panic!("unexpected frame {other:?}"),
+    };
+    assert_eq!(reply["status"], 200);
+    assert_eq!(reply["role"], "editor");
+    assert_eq!(reply["data"]["head"], 0);
+    assert!(reply["data"]["ops"].as_array().unwrap().is_empty());
+
+    // Socket commands are shed like HTTP requests when every slot is taken.
+    let slots: Vec<_> = (0..IN_FLIGHT)
+        .map(|_| server.slots.clone().try_acquire_owned().unwrap())
+        .collect();
+    socket
+        .send(Message::text(r#"{"action":"pull","after":0}"#))
+        .await
+        .unwrap();
+    let reply: Value = match socket.next().await.unwrap().unwrap() {
+        Message::Text(text) => serde_json::from_str(&text).unwrap(),
+        other => panic!("unexpected frame {other:?}"),
+    };
+    assert_eq!(reply, json!({"status": 503}));
+    drop(slots);
+
+    // A share at its cap refuses every further credential.
+    let full: Vec<_> = (0..socket::SOCKETS_PER_SHARE - 1)
+        .map(|_| {
+            events
+                .shares
+                .try_acquire(SHARE, socket::SOCKETS_PER_SHARE)
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(refused(connect("reader").await), Status::TOO_MANY_REQUESTS);
+    drop(full);
+    drop(socket);
+    let (_socket, _) = connect("reader").await.expect("capacity returns");
+}
+
+#[tokio::test]
+async fn quotas_refuse_writes_with_507_over_http() {
+    let fixture = Fixture::new(&standard());
+    let db = database();
+    operations::apply_quotas(
+        &db,
+        &operations::QuotaConfig::parse(br#"{"default":100}"#).unwrap(),
+    )
+    .unwrap();
+    let app = router(Arc::new(Server::new(fixture.grants(), db)));
+    assert_eq!(append_op(&app, OP, &[1; 60], None).await.status, Status::OK);
+    assert_eq!(
+        append_op(&app, OTHER_OP, &[2; 60], None).await.status,
+        Status::INSUFFICIENT_STORAGE
+    );
+    // Live rooms draw on the same budget.
+    let live = |data: &str| {
+        Request::put(format!("/v1/shares/{SHARE}/live/{}", "cd".repeat(32)))
+            .header(AUTHORIZATION, "Bearer writer")
+            .body(Body::from(
+                json!({"expected": 0, "id": OP, "data": data}).to_string(),
+            ))
+            .unwrap()
+    };
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD.encode([3; 60]);
+    assert_eq!(
+        send(&app, live(&encoded)).await.status,
+        Status::INSUFFICIENT_STORAGE
+    );
+    let encoded = base64::engine::general_purpose::STANDARD.encode([3; 30]);
+    assert_eq!(send(&app, live(&encoded)).await.status, Status::OK);
+}
+
+#[test]
+fn busy_databases_answer_503_during_authorization() {
+    let path = std::env::temp_dir().join(format!("cairn-busy-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE ops (share TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL,
+           envelope BLOB NOT NULL, PRIMARY KEY(share,seq), UNIQUE(share,id)) STRICT;",
+    )
+    .unwrap();
+    initialize(&db).unwrap();
+    // Another connection holds an exclusive lock, as a long administrator write would.
+    let other = Connection::open(&path).unwrap();
+    other.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    db.busy_timeout(std::time::Duration::from_millis(10))
+        .unwrap();
+    let grants: Vec<Grant> = serde_json::from_value(standard()).unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(AUTHORIZATION, "Bearer stranger".parse().unwrap());
+    let failure = Server::authorize(&db, &grants, &headers, SHARE, false).unwrap_err();
+    assert_eq!(failure.status(), Status::SERVICE_UNAVAILABLE);
+    headers.insert("x-cairn-scope", "folder".parse().unwrap());
+    headers.insert(AUTHORIZATION, "Bearer owner".parse().unwrap());
+    let failure = Server::authorize(&db, &grants, &headers, FOLDER, false).unwrap_err();
+    assert_eq!(failure.status(), Status::SERVICE_UNAVAILABLE);
+    other.execute_batch("ROLLBACK").unwrap();
+    drop((db, other));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn downloads_record_the_cursor_per_page_not_per_envelope() {
+    let fixture = Fixture::new(&standard());
+    let server = Arc::new(Server::new(fixture.grants(), database()));
+    let app = router(server.clone());
+    let ids = ["a", "b", "c"].map(|c| c.repeat(32));
+    for id in &ids {
+        assert_eq!(append_op(&app, id, &[1; 40], None).await.status, Status::OK);
+    }
+    let next = |cursor: &str| {
+        Request::get(format!("/v1/shares/{SHARE}/next/{cursor}"))
+            .header(AUTHORIZATION, "Bearer reader")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let cursor = || -> i64 {
+        server
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT cursor FROM access_v1 WHERE credential=?1",
+                [hash("reader")],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(send(&app, next("start")).await.status, Status::OK);
+    assert_eq!(send(&app, next(&ids[0])).await.status, Status::OK);
+    assert_eq!(send(&app, next(&ids[1])).await.status, Status::OK);
+    assert_eq!(cursor(), 0, "mid-download envelopes do not each write");
+    assert_eq!(send(&app, next(&ids[2])).await.status, Status::NO_CONTENT);
+    assert_eq!(cursor(), 3, "a caught-up client is recorded");
 }

@@ -25,6 +25,8 @@ pub static LATENCY_MICROS: AtomicU64 = AtomicU64::new(0);
 pub static DENIED: AtomicU64 = AtomicU64::new(0);
 /// Writes refused by a storage quota (507).
 pub static QUOTA_REJECTIONS: AtomicU64 = AtomicU64::new(0);
+/// Denials not written to the audit log because its queue was full.
+pub static AUDIT_DROPPED: AtomicU64 = AtomicU64::new(0);
 /// Requests currently being handled.
 pub static IN_FLIGHT: AtomicI64 = AtomicI64::new(0);
 
@@ -152,6 +154,12 @@ pub fn render(out: &mut String) {
             "Writes refused by a storage quota.",
             "counter",
             QUOTA_REJECTIONS.load(Relaxed) as i64,
+        ),
+        (
+            "cairn_audit_dropped_total",
+            "Denials not audited because the audit queue was full.",
+            "counter",
+            AUDIT_DROPPED.load(Relaxed) as i64,
         ),
         (
             "cairn_http_in_flight",
