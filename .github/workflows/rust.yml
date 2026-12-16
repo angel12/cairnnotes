@@ -1,5 +1,7 @@
-# Formatting, lints and tests for the Rust core and server. The adversarial
-# property corpus (tests/adversarial.rs) runs with many more cases weekly.
+# Formatting, lints and tests for the Rust core and server, then the Python
+# end-to-end tests that need only the server binary. The adversarial property
+# corpus (tests/adversarial.rs) runs with many more cases weekly.
+# rust-toolchain.toml selects the compiler; --locked keeps Cargo.lock authoritative.
 name: Rust
 
 on:
@@ -17,16 +19,28 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - run: rustup component add rustfmt clippy
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - run: cargo test --workspace --all-features
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - run: cargo test --workspace --all-features --locked
+      - name: Build the server for the end-to-end tests
+        run: cargo build --locked -p cairn-server
+      - name: Server end-to-end tests
+        run: |
+          python3 tests/live_server.py
+          python3 tests/admin_retention.py
+          python3 tests/admin_web.py
+          python3 tests/identity_server.py
+          python3 tests/operations_server.py
 
   adversarial:
     runs-on: ubuntu-latest
     env:
       PROPTEST_CASES: ${{ github.event_name == 'schedule' && '10000' || '2000' }}
     steps:
-      - uses: actions/checkout@v4
-      - run: cargo test --release --test adversarial
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - run: cargo test --release --locked --test adversarial

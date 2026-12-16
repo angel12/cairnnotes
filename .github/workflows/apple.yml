@@ -1,0 +1,52 @@
+# Builds the Mac and iOS simulator apps and runs the Mac app-hosted tests.
+# macOS runners are slow and costly, so pull requests run this only when the
+# apps, the Rust core they link, the project or the scripts change.
+name: Apple
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - "**/*.swift"
+      - "apps/**"
+      - "assets/**"
+      - "project.yml"
+      - "src/**"
+      - "scripts/**"
+      - "tests/apple/**"
+      - "tests/fixtures/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/apple.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  XCODEGEN_VERSION: 2.46.0
+  XCODEGEN_SHA256: 4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806
+
+jobs:
+  apps:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install XcodeGen
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+          echo "$XCODEGEN_SHA256  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - name: Prepare bindings, libraries and project
+        run: ./scripts/prepare.sh
+      - name: Build Mac and iOS simulator apps
+        run: ./scripts/build.sh
+      - name: Mac app-hosted tests
+        run: ./scripts/native.sh

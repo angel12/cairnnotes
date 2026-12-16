@@ -43,7 +43,7 @@ Account changes affect sessions as follows:
 - Access tokens last 15 minutes. Refresh tokens last 30 days and **rotate on every use**.
 - If a spent refresh token is presented again, the server revokes the whole session and its linked credentials. Two holders of one refresh token means the token leaked. The app serializes refreshes per server so it never replays a token by itself.
 - The server stores only SHA-256 digests of either token. Spent digests are discarded after 30 days.
-- One account can have up to 50 live sessions. Sign-in shares the console's limit of 20 failed attempts per minute.
+- One account can have up to 50 live sessions. Sign-in shares the console's [sign-in limits](server-admin.md#manage-access): per client address, per email address and across the instance.
 
 ## API
 
