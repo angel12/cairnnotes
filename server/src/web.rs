@@ -520,14 +520,9 @@ impl Console {
                 Ok(json!({}))
             }
             "revokePairing" => {
-                let changed = self
-                    .db
-                    .execute(
-                        "DELETE FROM private_pairings WHERE share=? AND device=?",
-                        params![required(v, "share")?, required(v, "hash")?],
-                    )
-                    .map_err(internal)?;
-                if changed == 0 {
+                if !crate::pairing::remove(&self.db, required(v, "share")?, required(v, "hash")?)
+                    .map_err(internal)?
+                {
                     return Err(Status::NOT_FOUND);
                 }
                 Ok(json!({}))
@@ -539,6 +534,7 @@ impl Console {
                 }
                 access::revoke(
                     &self.grants,
+                    Some(&self.db),
                     required(v, "share")?,
                     hash,
                     access::OwnerLockout::Refuse,

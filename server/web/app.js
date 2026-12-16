@@ -363,7 +363,9 @@ function shareDetail(s) {
     const u = account(d.user);
     return [
       esc(d.label || d.source) +
-        sub(d.hash?.slice(0, 16) || "Expires " + date(d.expires)),
+        sub(d.hash
+          ? d.hash.slice(0, 16) + (d.expires ? " · Unused until " + date(d.expires) : "")
+          : "Expires " + date(d.expires)),
       badge(d.source === "owner" ? "owner" : d.role),
       !d.hash
         ? "Pending"
@@ -1258,7 +1260,8 @@ async function act(action, id, f, submit) {
       const graphic = qr.createSvgTag({cellSize: 4, title: "Whole-vault pairing QR code"});
       await request("/v1/shares/" + device.share + "/private-devices/" + await digest(device.token),
         null, {Authorization: "Bearer " + parent.token}, "PUT");
-      showCode(device, "Scan in Cairn or transfer the code privately. It grants read and write access to this vault.",
+      showCode(device, "Scan in Cairn or transfer the code privately. It grants read and write access to this vault. " +
+        "Use it within 24 hours: an unused code then stops working.",
         '<div class="pairing-qr">' + graphic + '</div>');
       return refresh();
     }

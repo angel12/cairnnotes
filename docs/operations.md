@@ -87,7 +87,8 @@ send never evict the record of what members and administrators did. `GET /ops/v1
 `cairn_audit_rows` and the console show both tables merged, newest first. Rows come from:
 
 * Triggers: `checkpoint.create`, `live.room.prune`, `live.room.retire`, `member.add`,
-  `member.role`, `member.remove`, `quota.set`, `quota.clear` (actor empty).
+  `member.role`, `member.remove`, `pairing.create`, `pairing.claim`, `pairing.remove`,
+  `quota.set`, `quota.clear` (actor empty).
 * The request middleware: every 401, 403 and 507, as `http.<route>.<method>`. `actor` is
   the first 16 hex digits of the bearer token's SHA-256 — match it against the
   `token_hash` prefixes in `grants.json` or `admin access list`. Never a usable secret.

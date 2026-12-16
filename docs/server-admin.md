@@ -35,7 +35,7 @@ The supplied Compose file passes through the origin and setup key. Set them alon
 
 ### Manage access
 
-To pair a new device with a private vault, open **Shares**, select the vault, and choose **Pair another device**. Enter an existing administrator-issued editor pairing code for that vault and choose **Generate pairing code**. Scan the QR in Cairn’s **Private sync** screen or copy the text code. The browser generates a new device token and keeps the vault key local. Use **Revoke** on a paired device to remove it individually, including an unused code. Revoking the issuing grant disables all its paired devices. Restoring the same issuing grant re-enables its remaining pairings.
+To pair a new device with a private vault, open **Shares**, select the vault, and choose **Pair another device**. Enter an existing administrator-issued editor pairing code for that vault and choose **Generate pairing code**. Scan the QR in Cairn’s **Private sync** screen or copy the text code. The browser generates a new device token and keeps the vault key local. The code is registered as unused. It must be used within 24 hours: the first request from the new device makes the pairing permanent, and an unused code then stops working and is deleted. Unused codes are listed with their expiry. Use **Revoke** on a paired device to remove it individually, including an unused code. Revoking the issuing grant deletes all its paired devices. They do not come back if the same grant is restored later, for example by an older `pair.py export`. Pair them again instead. Creating, first use and removal of a pairing are recorded in the audit log as `pairing.create`, `pairing.claim` and `pairing.remove`.
 
 - **Users** lets administrators create accounts, edit email and display names, grant administrator rights, reset passwords, block, unblock and delete. Give the initial password to the user privately. They can change it after signing in, which asks for their current password. An administrator resetting someone else's password does not need it. There is no public registration or outbound email. You cannot block, delete or demote yourself.
 - **Sign-ins** lists native app sessions. Revoke a device to stop its linked non-owner credentials. See [account identity](identity.md) for owner exceptions and sign-out behavior.
@@ -102,7 +102,7 @@ Admin commands never create a database. A wrong `--db` path is an error. They ap
 | --- | --- |
 | `stats [--json]` | Per share: kind (private, folder or **UNGRANTED**), grants, members, invitations, key generation, snapshot-log operations and bytes, live rooms and bytes, retired rooms, rooms from an earlier key generation, checkpoints and last activity. Also reports file, journal and free-page sizes. |
 | `access list [--share ID] [--json]` | Every grant, owner, member device and invitation, with last use, highest confirmed cursor and whether the device advertised the [retention contract](retention-contract.md). |
-| `access revoke --grants F --share ID --token-hash PREFIX [--apply]` | Emergency removal of one grant from `grants.json`. |
+| `access revoke --grants F [--db F] --share ID --token-hash PREFIX [--apply]` | Emergency removal of one grant from `grants.json`, or of one paired device with `--db`. |
 | `backup create --db F [--grants F] --out DIR` | Consistent copy taken while the server runs, verified before it returns. |
 | `backup verify FILE` | Re-checks a backup against its manifest. |
 | `retention policy` | Prints the default policy as JSON. |
@@ -111,7 +111,7 @@ Admin commands never create a database. A wrong `--db` path is an error. They ap
 | `purge-share --share ID [--confirm ID --backup-dir DIR --apply] [--min-idle-days N]` | Removes every row of a share that no grant names. |
 | `compact --db F` | Runs `VACUUM` to return free pages to the filesystem. |
 
-All commands except `retention policy`, `backup verify` and `compact` also take `--grants`. `access revoke` needs only `--grants`.
+All commands except `retention policy`, `backup verify` and `compact` also take `--grants`. `access revoke` needs only `--grants`, plus `--db` for paired devices.
 
 ### Access
 
@@ -121,6 +121,7 @@ Private grants are issued with `deploy/pair.py` on the administrator machine. Ow
 - It refuses a shared folder's owner grant unless you pass `--allow-owner-lockout`, because that locks out every member.
 - It writes the new file atomically with the old file's owner and mode, validates it exactly as the server does, and keeps the previous file as `grants.json.<time>.bak`. The five newest of these copies are kept (console share creation rewrites the file too); older ones are deleted. A failed or abandoned rewrite leaves no `.bak` or temporary file behind.
 - The server applies the change on the next request.
+- With `--db`, the prefix may also select a device paired with **Pair another device**, which is then deleted from the database without touching `grants.json`. Revoking a grant with `--db` also deletes the devices it paired. Without `--db`, the server deletes them on its next request.
 
 Afterwards also run `python3 deploy/pair.py revoke <device>` on the administrator machine. Otherwise a later `pair.py export` restores the grant. In Compose the grants directory is read-only inside the container, so run `revoke` on the host against `deploy/config/grants.json`, using `sudo` so the file keeps UID 10001.
 
@@ -178,7 +179,7 @@ The tool never removes:
 - the current snapshot chain or any part a device could still request;
 - live rooms that are not retired, including dormant rooms, unless you enable `unreachable_live_rooms`;
 - rooms whose key generation is unknown;
-- claimed memberships, groups and grants (only `access revoke` edits grants);
+- claimed memberships, groups, grants and used paired devices (only `access revoke` and the console remove these);
 - any share that a grant names (`purge-share` refuses it).
 
 ### Purging a share
