@@ -69,3 +69,154 @@ fn note_index_collects_search_data_in_link_pass() {
     assert!(!plain.has_open_tasks && !plain.has_done_tasks);
     assert!(plain.inline_tags.is_empty());
 }
+
+/// The source text a link's destination range covers.
+fn destination_text(text: &str, link: &cairn::NoteLink) -> String {
+    let utf16: Vec<_> = text.encode_utf16().collect();
+    String::from_utf16(
+        &utf16[link.destination as usize..(link.destination + link.destination_length) as usize],
+    )
+    .unwrap()
+}
+
+/// Destination ranges are what a rename rewrites positionally, so distinct
+/// links must never share or overlap one.
+fn assert_disjoint(links: &[cairn::NoteLink]) {
+    assert!(
+        links.is_sorted_by_key(|link| link.start),
+        "not in document order: {links:?}"
+    );
+    let mut ordered: Vec<_> = links.iter().collect();
+    ordered.sort_by_key(|link| link.destination);
+    for pair in ordered.windows(2) {
+        assert!(
+            pair[0].destination + pair[0].destination_length <= pair[1].destination,
+            "overlapping destinations: {links:?}"
+        );
+    }
+}
+
+#[test]
+fn nested_image_destinations_are_distinct() {
+    for (text, inner, outer) in [
+        ("[![x](img.png)](img.png)\n", "img.png", "img.png"),
+        ("[![x](note.md.png)](note.md)\n", "note.md.png", "note.md"),
+        ("[![x](a.md)](a)\n", "a.md", "a"),
+        (
+            "[![x](<b c.png> \"t\")](<b c.png> 'u')\n",
+            "b c.png",
+            "b c.png",
+        ),
+        ("[![a](x.png) ](x.png)\n", "x.png", "x.png"),
+    ] {
+        let links = note_links(text);
+        assert_eq!(links.len(), 2, "{text}: {links:?}");
+        assert_disjoint(&links);
+        // The outer link comes first, so a click on the image follows it.
+        assert!(!links[0].embed && links[1].embed);
+        assert_eq!(links[0].target, outer);
+        assert_eq!(links[1].target, inner);
+        assert_eq!(destination_text(text, &links[0]), outer);
+        assert_eq!(destination_text(text, &links[1]), inner);
+    }
+}
+
+#[test]
+fn wikilink_shaped_text_does_not_hide_the_destination() {
+    for (text, target) in [
+        ("[![[image.png]]](note.md)\n", "note.md"),
+        ("[![[Note|cap]]](note.md)\n", "note.md"),
+        ("[![[folder/Png.png]]](Note.md#H)\n", "Note.md#H"),
+    ] {
+        let links = note_links(text);
+        assert_disjoint(&links);
+        let link = links
+            .iter()
+            .find(|link| link.target == target)
+            .unwrap_or_else(|| panic!("{text}: {links:?}"));
+        assert_eq!(destination_text(text, link), target);
+    }
+}
+
+#[test]
+fn brackets_and_code_in_link_text_do_not_move_the_destination() {
+    for text in [
+        "[a](b.md) [c `](b.md` d](b.md)\n",
+        "[a\\](b.md)](b.md)\n",
+        "[a [b](b.md)](b.md)\n",
+        "> [quote\n> ](b.md)\n",
+        "[a\\\n](b.md)\n",
+    ] {
+        let links = note_links(text);
+        assert!(!links.is_empty(), "{text}");
+        assert_disjoint(&links);
+        for link in &links {
+            assert_eq!(link.target, "b.md", "{text}");
+            assert_eq!(destination_text(text, link), "b.md", "{text}");
+            // The outer link ends where its destination closes.
+            assert!(link.destination + link.destination_length < link.start + link.length);
+        }
+    }
+}
+
+#[test]
+fn escaped_pipe_wikilinks_resolve_in_and_out_of_tables() {
+    for text in [
+        "[[Note\\|Alias]]\n",
+        "| a | b |\n|---|---|\n| [[Note\\|Alias]] | x |\n",
+        "| 山 |\n|---|\n| ![[Note\\|300]] |\n",
+        "[[Note|Alias]]\n",
+    ] {
+        let links = note_links(text);
+        assert_eq!(links.len(), 1, "{text}");
+        assert_eq!(links[0].target, "Note");
+        assert_eq!(destination_text(text, &links[0]), "Note");
+        assert!(links[0].wiki);
+    }
+    let notes = ["Note.md".to_owned()];
+    let link = &note_links("| [[Note\\|Alias]] |\n")[0];
+    assert_eq!(
+        resolve(&notes, "Here.md", &link.target).as_deref(),
+        Some("Note.md")
+    );
+}
+
+#[test]
+fn escaped_and_entity_destinations_are_indexed() {
+    for (text, target, raw) in [
+        ("[faq](Q\\&A.md)\n", "Q&A.md", "Q\\&A.md"),
+        ("[x](a&amp;b.md)\n", "a&b.md", "a&amp;b.md"),
+        ("[x](<a\\>b.md>)\n", "a>b.md", "a\\>b.md"),
+        ("[x](a\\(b.md \"t\")\n", "a(b.md", "a\\(b.md"),
+        ("[x](a(b).md)\n", "a(b).md", "a(b).md"),
+        ("![x](caf&eacute;.png)\n", "café.png", "caf&eacute;.png"),
+    ] {
+        let links = note_links(text);
+        assert_eq!(links.len(), 1, "{text}");
+        assert_eq!(links[0].target, target);
+        assert_eq!(destination_text(text, &links[0]), raw);
+    }
+    let notes = ["Q&A.md".to_owned()];
+    assert_eq!(
+        resolve(&notes, "Here.md", &note_links("[faq](Q\\&A.md)")[0].target).as_deref(),
+        Some("Q&A.md")
+    );
+}
+
+#[test]
+fn utf16_offsets_follow_multibyte_text() {
+    let text = "👩‍👩‍👧 é [![山](🌲.png)](🌲.png) [[Ñote\\|a]] [x](Q\\&山.md)\n";
+    let links = note_links(text);
+    assert_eq!(
+        links.iter().map(|l| l.target.as_str()).collect::<Vec<_>>(),
+        ["🌲.png", "🌲.png", "Ñote", "Q&山.md"]
+    );
+    assert_eq!(
+        links
+            .iter()
+            .map(|l| destination_text(text, l))
+            .collect::<Vec<_>>(),
+        ["🌲.png", "🌲.png", "Ñote", "Q\\&山.md"]
+    );
+    assert_disjoint(&links);
+}
