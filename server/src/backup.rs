@@ -76,8 +76,8 @@ pub struct Manifest {
 /// files are never overwritten.
 ///
 /// # Errors
-/// Fails, leaving any partial files clearly unverified (no manifest), if copying,
-/// integrity checks or the comparison with the live database fail.
+/// Fails if copying, integrity checks or the comparison with the live database fail.
+/// Every file this attempt created is removed again, so failures leave no orphans.
 pub fn create(db: &Path, grants: Option<&Path>, out: &Path) -> Result<PathBuf> {
     fs::DirBuilder::new()
         .recursive(true)
@@ -96,49 +96,238 @@ pub fn create(db: &Path, grants: Option<&Path>, out: &Path) -> Result<PathBuf> {
             new_private_file(&target).ok().map(|_| (stem, target))
         })
         .with_context(|| format!("cannot create a new backup file in {}", out.display()))?;
-    let source = open_read_only(db)?;
-    source
-        .execute(
-            "VACUUM INTO ?1",
-            [target.to_str().context("backup path is not UTF-8")?],
-        )
-        .context("copying the database")?;
-    File::open(&target)?.sync_all()?;
-    let copy = open_read_only(&target)?;
-    check_integrity(&copy)?;
-    let summary = summarize(&copy)?;
-    drop(copy);
-    contained_in(&source, &summary).context("comparing the backup with the live database")?;
-    let grants = grants
-        .map(|path| -> Result<FileDigest> {
-            let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-            crate::parse_grants(&bytes)
-                .map_err(|err| anyhow::anyhow!("{err}"))
-                .with_context(|| format!("validating {}", path.display()))?;
-            let name = format!("{stem}.grants.json");
-            write_private(&out.join(&name), &bytes)?;
-            Ok(FileDigest {
-                file: name,
-                bytes: bytes.len() as u64,
-                sha256: hex(&Sha256::digest(&bytes)),
-            })
-        })
-        .transpose()?;
-    let manifest = Manifest {
-        format: FORMAT.to_owned(),
-        created_at,
-        source: db.display().to_string(),
-        database: digest_file(&target)?,
+    let mut created = vec![target.clone()];
+    let attempt = Attempt {
+        db,
         grants,
-        summary,
+        out,
+        stem: &stem,
+        target: &target,
+        created_at,
     };
-    write_private(
-        &manifest_path(&target),
-        &serde_json::to_vec_pretty(&manifest)?,
-    )?;
+    let result = attempt.run(&mut created);
+    if result.is_err() {
+        for file in created.iter().rev() {
+            let _ = fs::remove_file(file);
+        }
+    }
+    result.map(|()| target)
+}
+
+/// Creates a backup like [`create`] and pins it, so [`prune`] never removes it.
+///
+/// Retention and purges take their mandatory backup this way: it may be the only
+/// copy of the data they delete, so only an operator decides when it goes.
+///
+/// # Errors
+/// As [`create`], or if the pin file cannot be written.
+pub fn create_pinned(
+    db: &Path,
+    grants: Option<&Path>,
+    out: &Path,
+    reason: &str,
+) -> Result<PathBuf> {
+    let target = create(db, grants, out)?;
+    write_private(&pin_path(&target), format!("{reason}\n").as_bytes())
+        .context("pinning the backup")?;
     File::open(out)?.sync_all()?;
-    verify(&target)?;
     Ok(target)
+}
+
+/// One backup attempt into a database file that [`create`] has just reserved.
+struct Attempt<'a> {
+    db: &'a Path,
+    grants: Option<&'a Path>,
+    out: &'a Path,
+    stem: &'a str,
+    target: &'a Path,
+    created_at: i64,
+}
+
+impl Attempt<'_> {
+    /// Copies, checks and records the backup, adding each new file to `created`.
+    fn run(&self, created: &mut Vec<PathBuf>) -> Result<()> {
+        let source = open_read_only(self.db)?;
+        source
+            .execute(
+                "VACUUM INTO ?1",
+                [self.target.to_str().context("backup path is not UTF-8")?],
+            )
+            .context("copying the database")?;
+        File::open(self.target)?.sync_all()?;
+        let copy = open_read_only(self.target)?;
+        check_integrity(&copy)?;
+        let summary = summarize(&copy)?;
+        drop(copy);
+        contained_in(&source, &summary).context("comparing the backup with the live database")?;
+        let grants = self
+            .grants
+            .map(|path| -> Result<FileDigest> {
+                let bytes =
+                    fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+                crate::parse_grants(&bytes)
+                    .map_err(|err| anyhow::anyhow!("{err}"))
+                    .with_context(|| format!("validating {}", path.display()))?;
+                let name = format!("{}.grants.json", self.stem);
+                write_new(&self.out.join(&name), &bytes, created)?;
+                Ok(FileDigest {
+                    file: name,
+                    bytes: bytes.len() as u64,
+                    sha256: hex(&Sha256::digest(&bytes)),
+                })
+            })
+            .transpose()?;
+        let manifest = Manifest {
+            format: FORMAT.to_owned(),
+            created_at: self.created_at,
+            source: self.db.display().to_string(),
+            database: digest_file(self.target)?,
+            grants,
+            summary,
+        };
+        write_new(
+            &manifest_path(self.target),
+            &serde_json::to_vec_pretty(&manifest)?,
+            created,
+        )?;
+        File::open(self.out)?.sync_all()?;
+        verify(self.target)?;
+        Ok(())
+    }
+}
+
+/// What [`prune`] removed, or would remove in a dry run.
+#[derive(Debug, Default)]
+pub struct Pruned {
+    /// Older backups whose operations and live rooms the newest verified backup also holds.
+    pub removed: Vec<PathBuf>,
+    /// Older backups kept, with the reason: pinned, or holding data the newest backup
+    /// lacks (for example history that retention removed since).
+    pub kept: Vec<(PathBuf, &'static str)>,
+    /// Database copies without a manifest, left by an interrupted backup.
+    pub orphans: Vec<PathBuf>,
+}
+
+/// The console keeps this many newest backups when `CAIRN_WEB_BACKUP_KEEP` is unset.
+pub const DEFAULT_KEEP: usize = 14;
+
+/// Database copies without a manifest count as leftovers only after this long, so a
+/// backup that another process is still writing is never touched.
+const ORPHAN_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// Removes old backups from `dir`, keeping the `keep` newest verified ones.
+///
+/// An older backup is removed only if it is not pinned (see [`create_pinned`]) and the
+/// newest backup, verified first, still holds every snapshot-log and live-room operation
+/// the older one recorded. A backup taken before retention or a purge removed data
+/// therefore stays until an operator deletes it. Copies without a manifest that are
+/// older than a day are leftovers of interrupted backups and are removed. Other files,
+/// and backups whose manifest cannot be read, are never touched.
+///
+/// # Errors
+/// Fails, removing nothing, if `keep` is 0 or the newest backup does not verify.
+pub fn prune(dir: &Path, keep: usize, mode: crate::admin::Mode) -> Result<Pruned> {
+    ensure!(keep > 0, "keep at least one backup");
+    let mut pruned = Pruned::default();
+    if !dir.try_exists()? {
+        return Ok(pruned);
+    }
+    let mut complete = Vec::new();
+    for entry in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !(name.starts_with("cairn-") && name.ends_with(".sqlite"))
+            || !entry.file_type()?.is_file()
+        {
+            continue;
+        }
+        let path = entry.path();
+        match fs::read(manifest_path(&path)) {
+            Ok(bytes) => {
+                if let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes)
+                    && manifest.format == FORMAT
+                {
+                    complete.push(((manifest.created_at, attempt(&name)), path, manifest));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let age = entry.metadata()?.modified()?.elapsed().unwrap_or_default();
+                if age >= ORPHAN_AGE {
+                    pruned.orphans.push(path);
+                }
+            }
+            Err(err) => return Err(err).context("reading a backup manifest"),
+        }
+    }
+    // Newest first; backups taken in the same second are numbered in order.
+    complete.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut doomed = Vec::new();
+    if complete.len() > keep {
+        let newest = &complete[0].1;
+        verify(newest).with_context(|| {
+            format!(
+                "the newest backup {} does not verify; nothing was pruned",
+                newest.display()
+            )
+        })?;
+        let reference = open_read_only(newest)?;
+        for (_, path, manifest) in &complete[keep..] {
+            if pin_path(path).try_exists()? {
+                pruned.kept.push((path.clone(), "pinned"));
+            } else if contained_in(&reference, &manifest.summary).is_ok() {
+                pruned.removed.push(path.clone());
+                doomed.push((path, manifest));
+            } else {
+                pruned
+                    .kept
+                    .push((path.clone(), "holds data the newest backup lacks"));
+            }
+        }
+    }
+    if mode == crate::admin::Mode::Apply {
+        for (path, manifest) in doomed {
+            // The manifest goes first: an interruption leaves a manifest-less copy,
+            // which a later run removes as a leftover.
+            fs::remove_file(manifest_path(path))?;
+            // Only a plain name beside the backup: a manifest must not be able
+            // to point this at another directory.
+            if let Some(grants) = &manifest.grants
+                && Path::new(&grants.file).file_name() == Some(grants.file.as_ref())
+            {
+                remove_if_present(&path.with_file_name(&grants.file))?;
+            }
+            fs::remove_file(path)?;
+        }
+        for path in &pruned.orphans {
+            if let Some(stem) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".sqlite"))
+            {
+                remove_if_present(&path.with_file_name(format!("{stem}.grants.json")))?;
+            }
+            remove_if_present(path)?;
+        }
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(pruned)
+}
+
+/// The `-N` suffix [`create`] adds to a second backup within the same second.
+fn attempt(name: &str) -> u32 {
+    name.trim_end_matches(".sqlite")
+        .rsplit_once('-')
+        .and_then(|(_, n)| n.parse().ok())
+        .unwrap_or(0)
+}
+
+fn remove_if_present(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => {
+            Err(err).with_context(|| format!("removing {}", path.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Checks a backup's file digests, SQLite integrity and contents against its manifest.
@@ -384,6 +573,12 @@ fn manifest_path(file: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+fn pin_path(file: &Path) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(".pin");
+    PathBuf::from(name)
+}
+
 fn digest_file(path: &Path) -> Result<FileDigest> {
     let mut file = File::open(path).with_context(|| format!("reading {}", path.display()))?;
     let mut hasher = Sha256::new();
@@ -412,4 +607,169 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
+}
+
+/// Like [`write_private`], recording the file in `created` as soon as it exists.
+fn write_new(path: &Path, bytes: &[u8], created: &mut Vec<PathBuf>) -> Result<()> {
+    let mut file = new_private_file(path)?;
+    created.push(path.to_owned());
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::admin::Mode;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("cairn-backup-test-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn database(path: &Path) -> Connection {
+        let db = Connection::open(path).unwrap();
+        crate::initialize(&db).unwrap();
+        db
+    }
+
+    fn append(db: &Connection, seq: i64) {
+        db.execute(
+            "INSERT INTO ops(share,id,seq,envelope) VALUES(?1,?2,?3,randomblob(32))",
+            rusqlite::params![
+                "0123456789abcdef0123456789abcdef",
+                format!("{seq:032x}"),
+                seq
+            ],
+        )
+        .unwrap();
+    }
+
+    fn backups(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn failed_backup_leaves_no_files() {
+        let scratch = Scratch::new("failed");
+        let db_path = scratch.0.join("log.sqlite");
+        let db = database(&db_path);
+        append(&db, 1);
+        let grants = scratch.0.join("grants.json");
+        fs::write(&grants, b"not json").unwrap();
+        let out = scratch.0.join("backups");
+        assert!(create(&db_path, Some(&grants), &out).is_err());
+        assert!(backups(&out).is_empty(), "left {:?}", backups(&out));
+    }
+
+    #[test]
+    fn prune_keeps_newest_pinned_and_unique_backups() {
+        let scratch = Scratch::new("prune");
+        let db_path = scratch.0.join("log.sqlite");
+        let out = scratch.0.join("backups");
+        let db = database(&db_path);
+        append(&db, 1);
+        append(&db, 2);
+        // Taken before history is removed: holds operations no later backup holds.
+        let before_retention = create(&db_path, None, &out).unwrap();
+        let pinned = create_pinned(&db_path, None, &out, "retention apply test").unwrap();
+        db.execute("DELETE FROM ops WHERE seq=1", []).unwrap();
+        let mut redundant = Vec::new();
+        for seq in 3..6 {
+            append(&db, seq);
+            redundant.push(create(&db_path, None, &out).unwrap());
+        }
+        let newest = redundant.pop().unwrap();
+        // prune lists newest first.
+        redundant.reverse();
+
+        let dry = prune(&out, 1, Mode::DryRun).unwrap();
+        assert_eq!(dry.removed, redundant);
+        assert!(
+            redundant.iter().all(|p| p.exists()),
+            "a dry run removes nothing"
+        );
+
+        let applied = prune(&out, 1, Mode::Apply).unwrap();
+        assert_eq!(applied.removed, redundant);
+        assert!(
+            redundant
+                .iter()
+                .all(|p| !p.exists() && !manifest_path(p).exists())
+        );
+        let kept: Vec<_> = applied.kept.iter().map(|(p, r)| (p.clone(), *r)).collect();
+        assert!(kept.contains(&(pinned.clone(), "pinned")));
+        assert!(kept.contains(&(
+            before_retention.clone(),
+            "holds data the newest backup lacks"
+        )));
+        for path in [&newest, &pinned, &before_retention] {
+            verify(path).unwrap();
+        }
+        assert!(prune(&out, 0, Mode::Apply).is_err());
+    }
+
+    #[test]
+    fn prune_refuses_when_the_newest_backup_is_damaged() {
+        let scratch = Scratch::new("damaged");
+        let db_path = scratch.0.join("log.sqlite");
+        let out = scratch.0.join("backups");
+        let db = database(&db_path);
+        append(&db, 1);
+        let old = create(&db_path, None, &out).unwrap();
+        append(&db, 2);
+        let newest = create(&db_path, None, &out).unwrap();
+        let mut bytes = fs::read(&newest).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        fs::write(&newest, bytes).unwrap();
+        assert!(prune(&out, 1, Mode::Apply).is_err());
+        assert!(old.exists());
+    }
+
+    #[test]
+    fn prune_removes_old_leftovers_only() {
+        let scratch = Scratch::new("orphans");
+        let out = scratch.0.join("backups");
+        fs::create_dir_all(&out).unwrap();
+        let fresh = out.join("cairn-20260101T000000Z.sqlite");
+        let stale = out.join("cairn-20250101T000000Z.sqlite");
+        let stale_grants = out.join("cairn-20250101T000000Z.grants.json");
+        let unrelated = out.join("notes.sqlite");
+        for path in [&fresh, &stale, &stale_grants, &unrelated] {
+            fs::write(path, b"partial").unwrap();
+        }
+        let old = std::time::SystemTime::now() - ORPHAN_AGE * 2;
+        for path in [&stale, &unrelated] {
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        let pruned = prune(&out, 3, Mode::Apply).unwrap();
+        assert_eq!(pruned.orphans, vec![stale.clone()]);
+        assert!(fresh.exists() && unrelated.exists());
+        assert!(!stale.exists() && !stale_grants.exists());
+    }
 }

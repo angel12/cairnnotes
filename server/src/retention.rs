@@ -662,7 +662,12 @@ pub fn apply(
         println!("Nothing to remove.");
         return Ok(());
     }
-    let copy_path = backup::create(db_path, Some(grants_path), backup_dir)?;
+    let copy_path = backup::create_pinned(
+        db_path,
+        Some(grants_path),
+        backup_dir,
+        &format!("retention apply {reviewed}"),
+    )?;
     println!("Verified backup: {}", copy_path.display());
     let copy = open_read_only(&copy_path)?;
     let grants = read_grants(grants_path)?;
@@ -875,7 +880,12 @@ pub fn purge_share(
         .backup_dir
         .as_deref()
         .context("--backup-dir is required to purge")?;
-    let copy_path = backup::create(db_path, Some(grants_path), backup_dir)?;
+    let copy_path = backup::create_pinned(
+        db_path,
+        Some(grants_path),
+        backup_dir,
+        &format!("purge-share {share}"),
+    )?;
     println!("Verified backup: {}", copy_path.display());
     let copy = open_read_only(&copy_path)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;

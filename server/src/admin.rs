@@ -127,6 +127,21 @@ enum BackupCommand {
         /// The backup's .sqlite file.
         file: PathBuf,
     },
+    /// Remove old backups that the newest verified backup makes redundant.
+    ///
+    /// Keeps the --keep newest backups, every pinned backup (those taken by retention
+    /// and purges) and every older backup holding data the newest one lacks.
+    Prune {
+        /// Backup directory.
+        #[arg(long)]
+        dir: PathBuf,
+        /// Number of newest backups always kept.
+        #[arg(long, default_value_t = backup::DEFAULT_KEEP)]
+        keep: usize,
+        /// Actually delete. Without it, only report what would be removed.
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -245,6 +260,28 @@ pub fn main(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<()> {
                 manifest.summary.rooms.len(),
                 format_time(Some(manifest.created_at))
             );
+            Ok(())
+        }
+        Command::Backup(BackupCommand::Prune { dir, keep, apply }) => {
+            let mode = Mode::from_apply(apply);
+            let pruned = backup::prune(&dir, keep, mode)?;
+            let verb = if mode == Mode::Apply {
+                "Removed"
+            } else {
+                "Would remove"
+            };
+            for path in &pruned.removed {
+                println!("{verb} {}", path.display());
+            }
+            for path in &pruned.orphans {
+                println!("{verb} leftover {}", path.display());
+            }
+            for (path, reason) in &pruned.kept {
+                println!("Keep {} ({reason})", path.display());
+            }
+            if mode == Mode::DryRun {
+                println!("Dry run: nothing removed. Add --apply to prune.");
+            }
             Ok(())
         }
         Command::Retention(RetentionCommand::Policy) => {

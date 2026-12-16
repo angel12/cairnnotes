@@ -3,6 +3,18 @@
 Health checks, metrics, monitoring, the audit log, storage quotas, load testing and
 disaster recovery for `cairn-server`. Code: `server/src/operations.rs` (+ `operations/`).
 
+## Environment
+
+`cairn-server DB GRANTS` reads these variables. Unset means the default; `CAIRN_BIND` and `CAIRN_PORT` must not be empty.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `CAIRN_BIND` | `127.0.0.1` | Address to listen on. The Compose image sets `0.0.0.0` so Caddy can reach the server on the Compose network. Never expose the plain HTTP port publicly. |
+| `CAIRN_PORT` | `47392` | Port to listen on. `0` picks a free port and prints it. `cairn-server --healthcheck` probes this port on `127.0.0.1`. |
+| `CAIRN_QUOTAS` | unset | Path of a [quota file](#storage-quotas) applied at startup. |
+| `CAIRN_METRICS_TOKEN` | unset | Enables the token-protected [endpoints](#endpoints); at least 32 characters. |
+| `CAIRN_WEB_ORIGIN`, `CAIRN_WEB_BOOTSTRAP`, `CAIRN_WEB_BACKUPS`, `CAIRN_WEB_BACKUP_KEEP` | unset | The [web console](server-admin.md#enable-it). |
+
 ## Endpoints
 
 | Path | Auth | Purpose |
@@ -20,7 +32,10 @@ and when unset the three endpoints answer 404. The token is compared as a SHA-25
 constant time and is unrelated to share grants and console passwords. All responses are
 `Cache-Control: no-store`.
 
-Prometheus scrape example:
+Prometheus scrape example. The server listens on `127.0.0.1` unless `CAIRN_BIND` says
+otherwise (see [Environment](#environment)); the Compose image sets `0.0.0.0` so the
+Compose network can reach port 47392, which Compose does not publish on the host. A
+scraper must share that network or reach the port another private way:
 
 ```yaml
 scrape_configs:
@@ -37,7 +52,8 @@ scrape_configs:
 * `cairn_http_request_duration_seconds` histogram, `cairn_http_in_flight`.
 * `cairn_http_denied_total` (401/403), `cairn_quota_rejections_total` (507),
   `cairn_audit_dropped_total` (denials not audited because the audit queue was full).
-* `cairn_storage_payload_bytes`, `cairn_database_file_bytes` (database + WAL),
+* `cairn_storage_payload_bytes`, `cairn_database_file_bytes` (the database file plus its
+  `-wal` file when WAL mode is on; a rollback journal is not counted),
   `cairn_shares_with_data`, `cairn_shares_near_quota` (≥90%), `cairn_shares_over_quota`,
   `cairn_quota_default_bytes`, `cairn_audit_rows`, `cairn_up`, `cairn_uptime_seconds`.
 
@@ -113,15 +129,79 @@ share and compares each acknowledged envelope byte for byte and checks sequences
 strictly increasing. It cross-checks the server's `/ops/v1/status` (requests counted, zero
 errors, payload bytes) and prints a JSON summary with throughput and p50/p95/p99 append
 latency. It exits non-zero on any integrity failure, any 5xx, or a breached
-`--max-p95-ms`. `--keep DIR` keeps the store for inspection. Reference on a laptop debug
+`--max-p95-ms`. `--keep DIR` keeps the store (`cairn.sqlite`, `grants.json`) in `DIR` for inspection; `DIR` must be new or empty, and the script refuses anything else so it can never replace a real or restored store. Reference on a laptop debug
 build: ~1,200 appends/s, p95 ≈ 5 ms for 6 writers across 3 shares.
 
 ## Disaster recovery
 
-Backups come from `cairn-server admin backup create --db … --grants … --out DIR`, which
-writes `cairn-<time>.sqlite`, its `.sqlite.json` manifest and `.grants.json`, all verified.
+Backups come from `cairn-server admin backup create --db … --grants … --out DIR`. It
+takes a consistent copy while the server runs and writes `cairn-<time>.sqlite`, its
+`.sqlite.json` manifest and `.grants.json`, all verified (see
+[server administration](server-admin.md#backups)). Never copy a live `log.sqlite` with
+`cp`: a copy is only consistent while the server is stopped, and only together with any
+`log.sqlite-journal`, `log.sqlite-wal` or `log.sqlite-shm` file beside it.
 
-**Restore** (server stopped or on a new host):
+### Backups in Docker Compose
+
+The Compose file keeps the database at `/data/log.sqlite` in the `data` volume and
+mounts a separate `backups` volume at `/backups` (see
+[keeping backups off the database's disk](server-admin.md#backups)). The image contains
+`cairn-server` but no checkout, `bash` or `curl`, so run admin commands inside the
+container and the scripts below on another machine. From the checkout on the Docker host:
+
+```sh
+compose="docker compose -f deploy/compose.yaml"
+$compose exec -T cairn cairn-server admin backup create \
+  --db /data/log.sqlite --grants /run/cairn/grants.json --out /backups
+$compose exec -T cairn cairn-server admin backup prune --dir /backups --keep 14 --apply
+mkdir -p cairn-backups
+$compose cp cairn:/backups/. ./cairn-backups   # then move it to protected off-host storage
+```
+
+To run this on a schedule, put the same commands in a root-owned script on the host
+and call it from cron or a systemd timer, for example
+`15 3 * * * /usr/local/sbin/cairn-backup` in root's crontab, with the script `cd`ing to
+the checkout first. `exec -T` keeps the commands usable without a terminal. A non-zero
+exit means no new verified backup was written.
+
+### Restore
+
+Stop the server, verify the backup, move the current database **and its journal
+files** aside together, and install the backup in their place. In Compose, for a backup
+in the `backups` volume:
+
+```sh
+backup=cairn-20261215T070000Z.sqlite
+$compose stop cairn
+$compose run --rm --no-deps --entrypoint sh cairn -ec "
+  cairn-server admin backup verify /backups/$backup
+  aside=/data/replaced-\$(date -u +%Y%m%dT%H%M%SZ)
+  mkdir \"\$aside\"
+  for f in /data/log.sqlite /data/log.sqlite-journal /data/log.sqlite-wal /data/log.sqlite-shm; do
+    if [ -e \"\$f\" ]; then mv \"\$f\" \"\$aside/\"; fi
+  done
+  install -m 600 /backups/$backup /data/log.sqlite
+"
+$compose start cairn
+$compose exec -T cairn cairn-server admin stats --db /data/log.sqlite --grants /run/cairn/grants.json
+```
+
+For a backup kept off the host, copy its `.sqlite`, `.sqlite.json` and `.grants.json`
+into a host directory owned by UID 10001 (`sudo install -d -m 700 -o 10001 restore`, then
+`sudo install -m 600 -o 10001 cairn-20261215T070000Z.* restore/`) and add
+`-v "$PWD/restore:/backups:ro"` after `--no-deps` in the `run` command.
+
+`docker compose stop` sends SIGTERM; the server finishes open requests and exits (see
+`init: true` in the Compose file). Moving a leftover journal together with its database
+keeps the pair usable, and keeps it from being applied to the restored file. Delete the
+`/data/replaced-<time>` directory once the restored server is confirmed. If grants changed since the
+backup, install the backup's `….grants.json` as `deploy/config/grants.json` (mode
+0600, owner UID 10001) before `start`. Quotas and the audit log travel with the
+database. Then confirm `/healthz`, `/ops/v1/status` storage totals and a client sync.
+
+On a native install, `scripts/disaster-recovery.sh restore` does the copying with a
+built server (`CAIRN_SERVER`, else `target/debug/cairn-server`, else `cairn-server` on
+`PATH`), after stopping the service:
 
 ```sh
 scripts/disaster-recovery.sh restore /backups/cairn-20261215T070000Z.sqlite /srv/cairn-restored
@@ -131,18 +211,26 @@ curl -fsS http://127.0.0.1:47392/healthz
 
 The script verifies the backup against its manifest, refuses a non-empty target, copies
 database, grants and manifest with mode 0600 into a 0700 directory, re-verifies the copy
-(byte-identical), then opens it once (`admin stats`) to migrate the schema. Quotas and the
-audit log travel with the database. Point the service at the restored files, then confirm
-`/healthz`, `/ops/v1/status` storage totals and a client sync.
+(byte-identical), then opens it once (`admin stats`) to migrate the schema. Point the
+service at the restored files.
 
-**Drill** (safe on a live server; never modifies the source):
+### Drill
+
+`drill` backs up a store, restores the backup into `<work>/restored`, starts a
+throwaway server on a random loopback port, checks `/healthz` and stops the server on
+every exit path. It never modifies the source. It needs bash, curl and a built
+`cairn-server`, so for Compose run it on another machine against a backup you copied off
+the host; this proves that copy restores and serves:
 
 ```sh
-scripts/disaster-recovery.sh drill /srv/cairn/cairn.sqlite /srv/cairn/grants.json /tmp/cairn-drill
+scripts/disaster-recovery.sh drill ./cairn-backups/cairn-20261215T070000Z.sqlite \
+  ./cairn-backups/cairn-20261215T070000Z.grants.json "$(mktemp -d)/drill"
 ```
 
-backs up, restores into `<work>/restored`, starts a throwaway server on a random port and
-checks `/healthz`. Run it on a schedule; a non-zero exit means backups cannot be trusted.
+On a native install it can also run against the live store, for example
+`scripts/disaster-recovery.sh drill /srv/cairn/log.sqlite /srv/cairn/grants.json /var/tmp/cairn-drill`
+(a new or empty work directory each time). Run it on a schedule; a non-zero exit means
+the backups cannot be trusted.
 
 Recovery objectives: data written after the latest backup is lost on the server, but
 clients keep their local vaults and re-upload unacknowledged operations; a restored log that

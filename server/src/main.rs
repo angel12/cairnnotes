@@ -797,10 +797,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let config = args.next().ok_or("Expected grants.json")?;
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?
-        .block_on(serve(first.into(), config.into()))
+        .build()?;
+    let result = runtime.block_on(serve(first.into(), config.into()));
+    // A request still waiting on SQLite must not hold the process past the grace period.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+    result
 }
 
 async fn serve(
@@ -822,13 +825,41 @@ async fn serve(
         .unwrap_or_else(|_| "47392".into())
         .parse::<u16>()?;
     let bind = std::env::var("CAIRN_BIND").unwrap_or_else(|_| "127.0.0.1".into());
+    // SIGTERM (`docker stop`, systemd) and SIGINT stop the server gracefully. They are
+    // registered before the address is printed, so a supervisor can signal at once.
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
     let listener = tokio::net::TcpListener::bind((bind.as_str(), port)).await?;
     println!("http://{}", listener.local_addr()?);
+    let (stopping, mut stopped) = tokio::sync::watch::channel(false);
     // The peer address keys the console's sign-in limits.
-    axum::serve(
+    let serving = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .await?;
+    .with_graceful_shutdown(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+        eprintln!("Shutting down");
+        let _ = stopping.send(true);
+    });
+    // Requests finish their SQLite transactions before the process exits. Long-lived
+    // connections such as WebSockets get a short grace period, well inside Docker's
+    // default 10 seconds before SIGKILL.
+    tokio::select! {
+        result = serving => result?,
+        () = async {
+            if stopped.wait_for(|stop| *stop).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(SHUTDOWN_GRACE).await;
+        } => eprintln!("Stopping with connections still open after {SHUTDOWN_GRACE:?}"),
+    }
     Ok(())
 }
+
+/// How long a stopping server waits for open connections to close.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);

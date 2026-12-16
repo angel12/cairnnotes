@@ -38,6 +38,7 @@ fn fixture() -> Fixture {
         path,
         grants,
         backups: dir.join("backups"),
+        keep: Some(crate::backup::DEFAULT_KEEP),
         setup: None,
         sessions: HashMap::new(),
         limits: limits::Limiter::default(),

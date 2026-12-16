@@ -62,6 +62,8 @@ struct Console {
     path: PathBuf,
     grants: PathBuf,
     backups: PathBuf,
+    /// Newest backups kept when the console prunes; `None` never prunes.
+    keep: Option<usize>,
     setup: Option<String>,
     sessions: HashMap<String, Session>,
     limits: limits::Limiter,
@@ -126,6 +128,19 @@ pub fn routes(path: PathBuf, grants: PathBuf) -> Result<Router, Box<dyn std::err
     let backups = std::env::var_os("CAIRN_WEB_BACKUPS")
         .map(PathBuf::from)
         .unwrap_or_else(|| path.with_extension("backups"));
+    let keep = match std::env::var("CAIRN_WEB_BACKUP_KEEP") {
+        // Compose passes an unset variable through as an empty string.
+        Err(std::env::VarError::NotPresent) => Some(backup::DEFAULT_KEEP),
+        Ok(value) if value.is_empty() => Some(backup::DEFAULT_KEEP),
+        Ok(value) => match value.parse::<usize>() {
+            Ok(0) => None,
+            Ok(n) => Some(n),
+            Err(_) => {
+                return Err("CAIRN_WEB_BACKUP_KEEP must be a whole number (0 never prunes)".into());
+            }
+        },
+        Err(err) => return Err(err.into()),
+    };
     let app = App {
         origin,
         proxies: Arc::new(proxies),
@@ -134,6 +149,7 @@ pub fn routes(path: PathBuf, grants: PathBuf) -> Result<Router, Box<dyn std::err
             path,
             grants,
             backups,
+            keep,
             setup,
             sessions: HashMap::new(),
             limits: limits::Limiter::default(),
@@ -546,7 +562,17 @@ impl Console {
             "backup" => {
                 let path = backup::create(&self.path, Some(&self.grants), &self.backups)
                     .map_err(internal)?;
-                Ok(json!({"name":path.file_name().and_then(|s|s.to_str())}))
+                // A failed prune never fails the backup that was just verified.
+                let pruned = self.keep.map_or(0, |keep| {
+                    backup::prune(&self.backups, keep, admin::Mode::Apply).map_or_else(
+                        |err| {
+                            eprintln!("pruning backups: {err:#}");
+                            0
+                        },
+                        |pruned| pruned.removed.len(),
+                    )
+                });
+                Ok(json!({"name":path.file_name().and_then(|s|s.to_str()),"pruned":pruned}))
             }
             "verify" => {
                 let name = required(v, "file")?;
@@ -952,6 +978,24 @@ fn user(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"email":r.get::<_,String>(2)?,
         "admin":r.get::<_,bool>(3)?,"blocked":r.get::<_,bool>(4)?,"created":r.get::<_,i64>(5)?}),
     )
+}
+
+#[cfg(test)]
+mod vendored {
+    use sha2::{Digest, Sha256};
+
+    /// SHA-256 of `server/web/qrcode.js`, recorded with its source in `server/web/VENDORED.md`.
+    const QRCODE_SHA256: &str = "79ec86f82856005b1c887905cfccfcfbec3821ca61c7fd5a952faa5f778f791c";
+
+    #[test]
+    fn qrcode_matches_the_recorded_upstream_release() {
+        let actual = crate::backup::hex(&Sha256::digest(include_str!("../web/qrcode.js")));
+        assert_eq!(
+            actual, QRCODE_SHA256,
+            "qrcode.js changed; update server/web/VENDORED.md and QRCODE_SHA256 together"
+        );
+        assert!(include_str!("../web/VENDORED.md").contains(QRCODE_SHA256));
+    }
 }
 
 #[cfg(test)]
