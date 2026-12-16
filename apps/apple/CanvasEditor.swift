@@ -26,6 +26,15 @@ struct CanvasBuffer {
     scene = try inspectCanvas(source: updated)
     source = updated
   }
+  /// Moves a card by a step, as keyboard and accessibility actions do. The
+  /// change goes through `editCanvas`, which keeps unknown fields.
+  mutating func move(_ id: String, by dx: Int32, _ dy: Int32) throws {
+    guard let card = scene.cards.first(where: { $0.id == id }) else { return }
+    try apply(
+      .move(
+        id: id, x: CanvasCard.coordinate(CGFloat(card.x) + CGFloat(dx)),
+        y: CanvasCard.coordinate(CGFloat(card.y) + CGFloat(dy))))
+  }
   mutating func save() throws {
     guard dirty else { return }
     let bytes = Data(source.utf8)
@@ -35,6 +44,14 @@ struct CanvasBuffer {
 }
 
 extension CanvasCard {
+  static func coordinate(_ n: CGFloat) -> Int32 {
+    Int32(max(-10_000_000, min(10_000_000, n.rounded())))
+  }
+  /// Cards that can appear in `viewport` (canvas coordinates), in scene order
+  /// so groups stay behind their contents. Off-screen cards are not built (#129).
+  static func visible(_ cards: [CanvasCard], in viewport: CGRect) -> [CanvasCard] {
+    cards.filter { $0.frame.intersects(viewport) }
+  }
   fileprivate var frame: CGRect {
     CGRect(x: Int(x), y: Int(y), width: Int(width), height: Int(height))
   }
@@ -73,10 +90,14 @@ private struct CardForm: Identifiable {
   var value: String
   var width: Int32
   var height: Int32
+  var x: Int32
+  var y: Int32
   var target = ""
   var label = ""
-  init(_ card: CanvasCard?) {
+  init(_ card: CanvasCard?, at origin: (x: Int32, y: Int32) = (0, 0)) {
     existing = card != nil
+    x = card?.x ?? origin.x
+    y = card?.y ?? origin.y
     id =
       card?.id
       ?? String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16)).lowercased()
@@ -98,8 +119,6 @@ struct BoardView: View {
   @State private var offset = CGSize.zero
   @GestureState private var pan = CGSize.zero
   @State private var zoom: CGFloat = 1.0
-  @State private var dragID: String?
-  @State private var translation = CGSize.zero
   @State private var conflict = false
   @State private var discard = false
   @State private var status = ""
@@ -124,8 +143,17 @@ struct BoardView: View {
               context.scaleBy(x: zoom, y: zoom)
               draw(scene, in: &context)
             }.allowsHitTesting(false)
-            ForEach(scene.cards, id: \.id) { card in
-              cardView(card, size: geo.size)
+            let origin = CGPoint(
+              x: geo.size.width / 2 + offset.width + pan.width,
+              y: geo.size.height / 2 + offset.height + pan.height)
+            let viewport = CGRect(
+              x: -origin.x / zoom, y: -origin.y / zoom, width: geo.size.width / zoom,
+              height: geo.size.height / zoom)
+            ForEach(CanvasCard.visible(scene.cards, in: viewport), id: \.id) { card in
+              CardTile(
+                card: card, origin: origin, zoom: zoom, edit: { edit = CardForm(card) },
+                move: { x, y in apply(.move(id: card.id, x: x, y: y)) },
+                nudge: { dx, dy in nudge(card.id, dx, dy) })
             }
             if scene.cards.isEmpty {
               ContentUnavailableView(
@@ -148,7 +176,14 @@ struct BoardView: View {
         }
         Divider()
         HStack {
-          Button("Card", systemImage: "plus.rectangle") { edit = CardForm(nil) }
+          Button("Card", systemImage: "plus.rectangle") {
+            edit = CardForm(
+              nil,
+              at: (
+                CanvasCard.coordinate(-offset.width / zoom - 125),
+                CanvasCard.coordinate(-offset.height / zoom - 80)
+              ))
+          }
           Menu("Cards", systemImage: "list.bullet") {
             ForEach(scene.cards, id: \.id) { card in
               Button(String(card.caption.prefix(32)) + " · " + String(card.id.prefix(6))) {
@@ -199,46 +234,6 @@ struct BoardView: View {
         Text(failure ?? "")
       }
   }
-  private func cardView(_ card: CanvasCard, size: CGSize) -> some View {
-    let shift = card.id == dragID ? translation : .zero
-    let origin = CGPoint(
-      x: size.width / 2 + offset.width + pan.width + shift.width,
-      y: size.height / 2 + offset.height + pan.height + shift.height)
-    let center = CGPoint(x: origin.x + card.frame.midX * zoom, y: origin.y + card.frame.midY * zoom)
-    return
-      Text(verbatim: card.caption.isEmpty ? card.kind.capitalized : card.caption)
-      .font(.system(size: max(8, 15 * zoom))).padding(7 * zoom)
-      .frame(
-        width: card.frame.width * zoom, height: card.frame.height * zoom,
-        alignment: .topLeading
-      )
-      .clipped().background(.background.opacity(card.kind == "group" ? 0.12 : 1))
-      .background(card.shade.opacity(0.08)).overlay(
-        RoundedRectangle(cornerRadius: 6).stroke(card.shade, lineWidth: 2)
-      )
-      .contentShape(Rectangle())
-      .onTapGesture { edit = CardForm(card) }
-      .accessibilityAddTraits(.isButton)
-      .accessibilityAction { edit = CardForm(card) }
-      .gesture(
-        DragGesture(minimumDistance: 5, coordinateSpace: .global).onChanged { value in
-          dragID = card.id
-          translation = value.translation
-        }.onEnded { value in
-          dragID = nil
-          translation = .zero
-          apply(
-            .move(
-              id: card.id,
-              x: coordinate(card.frame.minX + value.translation.width / zoom),
-              y: coordinate(card.frame.minY + value.translation.height / zoom)))
-        }
-      )
-      .position(center)
-  }
-  private func coordinate(_ n: CGFloat) -> Int32 {
-    Int32(max(-10_000_000, min(10_000_000, n.rounded())))
-  }
   private func fit(_ scene: CanvasScene, in size: CGSize) {
     let rect = scene.cards.reduce(CGRect.null) { $0.union($1.frame) }
     guard !rect.isNull else {
@@ -277,20 +272,14 @@ struct BoardView: View {
   private func load() {
     do {
       buffer = try CanvasBuffer(file: VaultDisk(root: root).file(path))
-      status = "Drag to move · Tap to edit"
+      status = "Drag to move · Tap to edit · Arrow keys or actions move a card"
     } catch { failure = collectionError(error) }
   }
   private func apply(_ change: CanvasChange) {
-    do {
-      if case .insert(let id, let kind, let content, _, _) = change {
-        try buffer?.apply(
-          .insert(
-            id: id, kind: kind, content: content, x: coordinate(-offset.width / zoom - 125),
-            y: coordinate(-offset.height / zoom - 80)))
-      } else {
-        try buffer?.apply(change)
-      }
-    } catch { failure = collectionError(error) }
+    do { try buffer?.apply(change) } catch { failure = collectionError(error) }
+  }
+  private func nudge(_ id: String, _ dx: Int32, _ dy: Int32) {
+    do { try buffer?.move(id, by: dx, dy) } catch { failure = collectionError(error) }
   }
   private func save() {
     do {
@@ -334,6 +323,9 @@ private struct CardEditor: View {
             TextField("Width", value: $form.width, format: .number)
             TextField("Height", value: $form.height, format: .number)
           }
+          // Position lets keyboard and VoiceOver users arrange cards without dragging.
+          TextField("X", value: $form.x, format: .number)
+          TextField("Y", value: $form.y, format: .number)
         }
         if form.existing, let scene {
           Section("Outgoing connections") {
@@ -367,6 +359,11 @@ private struct CardEditor: View {
               if form.existing {
                 commit(
                   .update(id: form.id, content: form.value, width: form.width, height: form.height))
+                if let card = scene?.cards.first(where: { $0.id == form.id }),
+                  card.x != form.x || card.y != form.y
+                {
+                  commit(.move(id: form.id, x: form.x, y: form.y))
+                }
                 if !form.target.isEmpty {
                   commit(
                     .connect(
@@ -375,16 +372,94 @@ private struct CardEditor: View {
                       ).lowercased(), source: form.id, target: form.target, label: form.label))
                 }
               } else {
-                commit(.insert(id: form.id, kind: form.kind, content: form.value, x: 0, y: 0))
+                commit(.insert(id: form.id, kind: form.kind, content: form.value, x: form.x, y: form.y))
               }
               dismiss()
             }.disabled(
               !(1...50000).contains(form.width) || !(1...50000).contains(form.height)
+                || !(-10_000_000...10_000_000).contains(form.x)
+                || !(-10_000_000...10_000_000).contains(form.y)
                 || (["link", "file"].contains(form.kind)
                   && form.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             )
           }
         }
     }.frame(minWidth: 300, idealWidth: 480, minHeight: 350)
+  }
+}
+
+/// One card. Its drag offset is local state, so a drag frame re-renders only
+/// this card instead of every card on the canvas (#129).
+private struct CardTile: View {
+  let card: CanvasCard
+  let origin: CGPoint
+  let zoom: CGFloat
+  let edit: () -> Void
+  let move: (Int32, Int32) -> Void
+  let nudge: (Int32, Int32) -> Void
+  @GestureState private var drag = CGSize.zero
+  private static let step: Int32 = 20
+
+  var body: some View {
+    let center = CGPoint(
+      x: origin.x + drag.width + card.frame.midX * zoom,
+      y: origin.y + drag.height + card.frame.midY * zoom)
+    return keyboard(accessible(face)).gesture(dragging).position(center)
+  }
+
+  private var face: some View {
+    let caption = card.caption.isEmpty ? card.kind.capitalized : card.caption
+    return Text(verbatim: caption)
+      .font(.system(size: max(8, 15 * zoom))).padding(7 * zoom)
+      .frame(
+        width: card.frame.width * zoom, height: card.frame.height * zoom,
+        alignment: .topLeading
+      )
+      .clipped().background(.background.opacity(card.kind == "group" ? 0.12 : 1))
+      .background(card.shade.opacity(0.08)).overlay(
+        RoundedRectangle(cornerRadius: 6).stroke(card.shade, lineWidth: 2)
+      )
+      .contentShape(Rectangle())
+      .onTapGesture { edit() }
+  }
+
+  private func accessible(_ view: some View) -> some View {
+    view
+      .accessibilityAddTraits(.isButton)
+      .accessibilityValue(Text(verbatim: "x \(card.x), y \(card.y)"))
+      .accessibilityAction { edit() }
+      .accessibilityAction(named: Text("Move left")) { nudge(-Self.step, 0) }
+      .accessibilityAction(named: Text("Move right")) { nudge(Self.step, 0) }
+      .accessibilityAction(named: Text("Move up")) { nudge(0, -Self.step) }
+      .accessibilityAction(named: Text("Move down")) { nudge(0, Self.step) }
+  }
+
+  @ViewBuilder private func keyboard(_ view: some View) -> some View {
+    #if os(macOS)
+      view.focusable().onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow, .return]) {
+        press in
+        let step = press.modifiers.contains(.shift) ? Self.step * 5 : Self.step
+        switch press.key {
+        case .leftArrow: nudge(-step, 0)
+        case .rightArrow: nudge(step, 0)
+        case .upArrow: nudge(0, -step)
+        case .downArrow: nudge(0, step)
+        default: edit()
+        }
+        return .handled
+      }
+    #else
+      view
+    #endif
+  }
+
+  private var dragging: some Gesture {
+    DragGesture(minimumDistance: 5, coordinateSpace: .global)
+      .updating($drag) { value, state, _ in state = value.translation }
+      .onEnded { value in
+        move(
+          CanvasCard.coordinate(card.frame.minX + value.translation.width / zoom),
+          CanvasCard.coordinate(card.frame.minY + value.translation.height / zoom))
+      }
   }
 }

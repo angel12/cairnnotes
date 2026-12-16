@@ -52,6 +52,7 @@ struct InkReader: View {
   @State private var original: Data?
   @State private var session: InkSession?
   @State private var nextPath: String?
+  @State private var untouched = false
   @State private var recognize = false
   @State private var pdf: InkPDF?
   @State private var exporting = false
@@ -82,14 +83,20 @@ struct InkReader: View {
   private func closed() {
     library.dirty = false
     library.noteSheetOpen = false
+    defer {
+      nextPath = nil
+      untouched = false
+    }
+    // Done on an unchanged drawing wrote nothing, so the index is current (#125).
+    guard !untouched || (nextPath ?? path) != path else { return }
     library.syncGeneration = UUID()
     library.open(root, select: nextPath ?? path)
-    nextPath = nil
   }
 
   private func editor(_ editing: InkSession) -> some View {
     InkEditor(session: editing) { saved in
       nextPath = saved
+      untouched = !editing.recovered && !editing.edited && saved == path
       if saved != path {
         library.error = "Original changed. Saved your edits separately in " + saved
       }
@@ -485,8 +492,23 @@ extension InkDocument.Page {
     return (drawing, try Self.bitmap(drawing, rect: bounds, scale: previewScale))
   }
 
+  /// Every off-screen ink render (reader, Mac patches, PDF export, recognition)
+  /// goes through here. Pages are white paper, so pin a light appearance as the
+  /// editor canvas does; otherwise PencilKit adapts black ink to white in Dark Mode.
   static func bitmap(_ drawing: PKDrawing, rect: CGRect, scale: CGFloat) throws -> CGImage {
-    let raster = drawing.image(from: rect, scale: min(scale, 4096 / max(rect.width, rect.height)))
+    let scale = min(scale, 4096 / max(rect.width, rect.height))
+    #if os(macOS)
+      var rendered: NSImage?
+      if let light = NSAppearance(named: .aqua) {
+        light.performAsCurrentDrawingAppearance { rendered = drawing.image(from: rect, scale: scale) }
+      }
+    #else
+      var rendered: UIImage?
+      UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+        rendered = drawing.image(from: rect, scale: scale)
+      }
+    #endif
+    guard let raster = rendered else { throw InkError.invalid }
     #if os(macOS)
       let cg = raster.cgImage(forProposedRect: nil, context: nil, hints: nil)
     #else
