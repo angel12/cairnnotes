@@ -42,6 +42,17 @@ Each Xcode configuration links the Rust library built with the matching Cargo pr
 open build/mac/Build/Products/Release/Cairn.app
 ```
 
+## Linux desktop preview
+
+The Linux shell opens a local vault and edits Markdown through the shared Rust core. Sync, formatted editing and the Apple workflows are not in this preview. From a checkout with the pinned Rust toolchain and a display:
+
+```sh
+cargo build --locked -p cairn-linux
+target/debug/cairn-linux /path/to/vault
+```
+
+Details, limits and the remaining work are in the [Linux guide](docs/linux.md).
+
 ### Keep Mac Keychain access across local builds
 
 For a Mac that uses private sync, sign successive installs with the same Apple Development identity. Run `security find-identity -v -p codesigning` to locate the certificate's 40-character SHA-1 fingerprint. Save these settings in `~/.config/cairn/mac-signing.xcconfig`, replacing both placeholders with your own values.

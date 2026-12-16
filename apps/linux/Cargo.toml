@@ -1,0 +1,23 @@
+[package]
+name = "cairn-linux"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+license = "Apache-2.0"
+publish = false
+description = "Linux desktop shell for Cairn Notes"
+
+[dependencies]
+cairn = { path = "../.." }
+# glow renders through OpenGL. The window talks to X11 or Wayland at runtime.
+# accesskit is left off until a Linux screen-reader pass; wgpu is left off so
+# the crate does not build a second graphics stack.
+eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+rustix = { version = "1", features = ["fs"] }
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

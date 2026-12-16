@@ -41,7 +41,7 @@ serde_yaml_ng = "0.10.0"
 workspace = true
 
 [workspace]
-members = ["server", "agent"]
+members = ["server", "agent", "apps/linux"]
 resolver = "3"
 
 [workspace.package]

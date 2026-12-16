@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Cairn Notes
+GenericName=Markdown editor
+Comment=Local-first Markdown notes
+Exec=cairn-linux %f
+Icon=cairn-notes
+Terminal=false
+Categories=Office;TextEditor;
+MimeType=text/markdown;inode/directory;
+Keywords=markdown;notes;obsidian;vault;

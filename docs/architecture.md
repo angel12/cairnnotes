@@ -7,6 +7,7 @@ This page describes the repository as it is. It began as the milestone 0 proposa
 | Path | Contents |
 | --- | --- |
 | `apps/apple/` | One SwiftUI app for Mac, iPhone and iPad: vault browsing, the TextKit source editor, panes and workspaces, file sync, coediting, account and agent settings. `apps/apple/Ink/` holds handwritten notes |
+| `apps/linux/` | `cairn-linux`, a Linux desktop preview. The window opens a vault and edits Markdown. Scanning, links and merges stay in `src/`. See [Linux](linux.md) |
 | `src/` | The `cairn` Rust core crate, linked into the apps. `src/bin/bindings.rs` generates the Swift bindings; `src/bin/relay.rs` is a debug-only sample relay |
 | `server/` | `cairn-server`: the Axum sync service, its admin CLI and the web console (`server/web/`, compiled into the binary) |
 | `agent/` | `cairn-agent`, which builds the `cairn` CLI: read-only vault access, local MCP, semantic retrieval, Mac-reviewed proposals and headless replicas |
@@ -15,7 +16,7 @@ This page describes the repository as it is. It began as the milestone 0 proposa
 | `tests/` | Rust integration tests, Python end-to-end tests, Swift probes, app-hosted XCTest suites (`tests/apple/`) and the fixture vault (`tests/fixtures/`) |
 | `skills/` | The Hermes agent skill |
 
-The Rust code is one Cargo workspace: the root `cairn` crate plus the `server` and `agent` members.
+The Rust code is one Cargo workspace: the root `cairn` crate plus the `server`, `agent` and `apps/linux` members.
 
 ## Clients
 
@@ -31,6 +32,8 @@ The Rust core runs **inside** each app, so a vault works offline without a local
 | Bindings | [UniFFI](https://mozilla.github.io/uniffi-rs/latest/) generates `Generated/cairn.swift` and a module map. Each app links the core's static library, `libcairn.a`, built per platform and per configuration |
 
 Text ranges are UTF-16 at the Apple boundary. Coediting documents use UTF-16 offsets, and Rust converts carets to Yrs sticky positions and back (`live_anchor`, `live_offset`). Exported functions exchange strings and byte buffers; replica state crosses the boundary as encoded Yrs updates. The core catches panics while decoding untrusted CRDT data and reports them as errors, so release builds keep `panic = "unwind"`.
+
+The Linux preview is a separate shell in `apps/linux`. It is not linked into the Apple targets. `project.yml` still compiles only `apps/apple`. Reads and writes there follow the same rules as `NoteFile` at a smaller scale: a regular file, no symbolic-link escape, compare-before-replace, and a rename in the same directory. They do not use Apple file coordination. The window is egui; the session API is what a later toolkit would keep. See [Linux](linux.md).
 
 ## Disk contract
 

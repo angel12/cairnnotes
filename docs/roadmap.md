@@ -41,6 +41,8 @@ Track three promises independently for every format. Can we **preserve** it unto
 
 After the local alpha, run the core tests on Windows and Linux and build a Kotlin binding smoke test. Choose desktop shells after measuring editor portability. Avoid tying the other clients to Apple services.
 
+The [Linux desktop preview](linux.md) is an egui window over the shared core. It edits a local vault on Linux. It is not a replacement for the Apple apps, and it is not a decision against a later native toolkit.
+
 ## Compatibility backlog
 
 | Area | First useful behavior | Further parity work |
