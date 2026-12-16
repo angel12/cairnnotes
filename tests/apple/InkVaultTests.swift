@@ -117,8 +117,8 @@ final class InkVaultTests: XCTestCase {
     let disk = try vault()
     let plan = try VaultIndex(disk).plan(from: drawing, to: "Relocated.cairnink")
     let fm = FileManager.default
-    try fm.createDirectory(at: disk.state, withIntermediateDirectories: true)
-    let journal = disk.state.appending(path: "move.json")
+    try fm.createDirectory(at: disk.recovery, withIntermediateDirectories: true)
+    let journal = disk.recovery.appending(path: "move.json")
     try JSONEncoder().encode(plan).write(to: journal)
     try fm.moveItem(at: disk.file(plan.from).url, to: disk.file(plan.to).url)
     let after = try VaultIndex(disk)
@@ -130,8 +130,8 @@ final class InkVaultTests: XCTestCase {
     let disk = try vault()
     let plan = try VaultIndex(disk).plan(from: drawing, to: "Relocated.cairnink")
     let fm = FileManager.default
-    try fm.createDirectory(at: disk.state, withIntermediateDirectories: true)
-    let journal = disk.state.appending(path: "move.json")
+    try fm.createDirectory(at: disk.recovery, withIntermediateDirectories: true)
+    let journal = disk.recovery.appending(path: "move.json")
     try JSONEncoder().encode(plan).write(to: journal)
     try fm.moveItem(at: disk.file(plan.from).url, to: disk.file(plan.to).url)
     let replacement = try InkDocument(pages: [.blank()]).encoded()
