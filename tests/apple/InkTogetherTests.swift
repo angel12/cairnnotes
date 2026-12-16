@@ -117,6 +117,9 @@ final class InkTogetherTests: XCTestCase {
     try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
     let account = try SyncIdentity.account(vault)
     let path = "Shared.cairnink"
+    XCTAssertThrowsError(try InkReader.readyToJoin(.background)) { error in
+      XCTAssertTrue(error is CancellationError)
+    }
     do {
       _ = try await InkTogether.join(root: vault, path: path, entry: entry, timeout: .zero) { nil }
       XCTFail("Joined without loaded bytes")
@@ -405,6 +408,12 @@ final class InkTogetherTests: XCTestCase {
           storage: reader.appending(path: "sync")
         ) {
           reads += 1
+          // The second reader is briefly inactive, then resumes joining.
+          if vault == second && reads == 1 {
+            XCTAssertFalse(try InkReader.readyToJoin(.inactive))
+            return nil
+          }
+          guard try InkReader.readyToJoin(.active) else { return nil }
           // The first reader starts reloading while its first join is in flight.
           if vault == first && reads == 2 { return nil }
           return try Data(contentsOf: vault.appending(path: path))

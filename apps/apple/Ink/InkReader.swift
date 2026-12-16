@@ -68,6 +68,8 @@ struct InkReader: View {
   @Environment(\.scenePhase) private var scene
   @State private var confirmTogether = false
   @State private var joining = false
+  // The async join outlives the view value that captured the environment.
+  @State private var joinPhase: ScenePhase = .active
   @State private var canJoin = false
   @State private var preview: InkDocument?
   @State private var previewLabel = ""
@@ -148,6 +150,13 @@ struct InkReader: View {
     if !Task.isCancelled { clearPreview() }
   }
   @State private var viewID = UUID()
+  // Brief interruptions such as Control Center can end before the retry
+  // deadline. Backgrounding ends the user's request altogether.
+  static func readyToJoin(_ phase: ScenePhase) throws -> Bool {
+    guard phase != .background else { throw CancellationError() }
+    return phase == .active
+  }
+
   @MainActor private func joinDrawing() async {
     defer { joining = false }
     guard !protected, !reference, session == nil,
@@ -155,13 +164,14 @@ struct InkReader: View {
     else { return }
     do {
       let shared = try await InkTogether.join(root: root, path: path, entry: entry) {
-        guard library.selection == path, library.root == root, scene == .active,
+        guard library.selection == path, library.root == root,
           session == nil, !protected else { throw CancellationError() }
+        guard try Self.readyToJoin(joinPhase) else { return nil }
         if let issue, original == nil { throw VaultIssue(issue) }
         return loadedRevision == library.syncIndexRevision ? original : nil
       }
       guard !Task.isCancelled, library.selection == path, library.root == root,
-        shared.generation == SavedPair.generation, scene == .active, session == nil, !protected
+        shared.generation == SavedPair.generation, joinPhase == .active, session == nil, !protected
       else { return }
       guard !library.locked else { throw InkTogether.JoinError.vaultBusy }
       guard loadedRevision == library.syncIndexRevision else { throw InkTogether.JoinError.readerLoading }
@@ -169,6 +179,10 @@ struct InkReader: View {
       startEditing(together: shared)
     } catch where Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
       return
+    } catch where joinPhase == .background {
+      return
+    } catch InkTogether.JoinError.readerLoading where joinPhase == .inactive {
+      library.error = "Joining was interrupted. Try Draw together again."
     } catch InkTogether.JoinError.readerLoading {
       library.error = "This drawing is still loading. Try Draw together again when it opens."
     } catch InkTogether.JoinError.vaultBusy {
@@ -219,7 +233,7 @@ struct InkReader: View {
     library.syncGeneration = UUID()
     let syncAfterSave = nextPath != nil
     library.open(
-      root, select: nextPath ?? path,
+      root, select: nextPath ?? path, preserveDrawingContext: true,
       onOpened: {
         if syncAfterSave { library.inkSyncRequest = UUID() }
       })
@@ -430,6 +444,10 @@ struct InkReader: View {
       guard let previewDeadline else { return }
       do { try await Task.sleep(until: previewDeadline, clock: .continuous) } catch { return }
       clearPreview()
+    }
+    .onChange(of: scene, initial: true) { _, phase in
+      joinPhase = phase
+      if phase == .background { joining = false }
     }
     .task(id: joining) { if joining { await joinDrawing() } }
     .task(id: previewID) { await viewPreview() }
