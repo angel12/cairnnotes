@@ -1,0 +1,25 @@
+name: SSD runner smoke
+on:
+  push:
+    branches: [ci/ssd-runner-smoke]
+permissions:
+  contents: read
+jobs:
+  rust-ci-smoke:
+    runs-on: [self-hosted, Linux, X64, ssd]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify execution on the intended runner
+        run: |
+          test "$RUNNER_NAME" = ssd-cairnnotes
+          test "$(id -u)" = 10001
+          test ! -S /var/run/docker.sock
+          test "$(hostname)" = ssd-cairnnotes
+          python3 --version
+      - name: Check Rust formatting
+        run: |
+          rustup toolchain install
+          cargo fmt --all --check
