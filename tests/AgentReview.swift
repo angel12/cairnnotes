@@ -134,6 +134,21 @@ import Foundation
     check(surviving.count == 3 && issues.contains { $0.contains("proposal inbox") })
     try store.decide(request(create), .undo)
     try check(disk.trashed().contains { $0.path == "Research/New.md" })
+    // Approval follows the CLI's name rule and review escapes paths that break it.
+    func proposed(_ path: String) -> AgentRequest {
+      AgentRequest(id: "", operation: .create, path: path, text: "x", revision: nil)
+    }
+    for path in ["Plain.md", "Folder/👨\u{200D}👩\u{200D}👧.md", "می\u{200C}خواهم.md"] {
+      check(proposed(path).plainPath && proposed(path).shownPath == path)
+    }
+    for path in [
+      "Invoice\u{202E}dm.exe.md", "Zero\u{200B}.md", "Tail\u{200D}.md", "\u{200C}.trash/a.md",
+      " Lead.md", "Folder /a.md", "Soft\u{00AD}.md",
+    ] {
+      check(!proposed(path).plainPath)
+    }
+    check(proposed("Invoice\u{202E}dm.exe.md").shownPath == "Invoice\\u{202E}dm.exe.md")
+    check(proposed("Folder /a.md").shownPath == "Folder\\u{20}/a.md")
     print(
       "Verified Mac grants, CLI proposals, draft and revision conflicts, recovery, revocation, undo and Trash"
     )

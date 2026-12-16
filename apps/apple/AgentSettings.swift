@@ -146,14 +146,15 @@
         } message: { entry in
           Text(
             entry.request.operation == .create
-              ? "Move \(entry.path) to Trash." : "Remove the approved suffix from \(entry.path).")
+              ? "Move \(entry.shownPath) to Trash."
+              : "Remove the approved suffix from \(entry.shownPath).")
         }
     }
 
     @ViewBuilder private func row(_ entry: AgentEntry) -> some View {
       let request = entry.request
       VStack(alignment: .leading, spacing: 7) {
-        Text("\(request.operation.rawValue.capitalized) · \(entry.path)").font(.headline)
+        Text("\(request.operation.rawValue.capitalized) · \(entry.shownPath)").font(.headline)
           .textSelection(.enabled)
         Text("\(request.phase.rawValue.capitalized) · \(entry.date.formatted())").font(.caption)
           .foregroundStyle(.secondary)

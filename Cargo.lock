@@ -411,6 +411,8 @@ dependencies = [
  "cairn",
  "clap",
  "model2vec-rs",
+ "proptest",
+ "pulldown-cmark",
  "reqwest",
  "ring",
  "rmcp",
@@ -422,6 +424,7 @@ dependencies = [
  "tempfile",
  "tokenizers",
  "tokio",
+ "unicode-general-category",
  "uuid",
  "walkdir",
 ]

@@ -21,6 +21,7 @@ ring = "0.17"
 walkdir = "2"
 cairn = { path = ".." }
 clap = { version = "4", features = ["derive"] }
+pulldown-cmark = { version = "0.13", default-features = false }
 model2vec-rs = { version = "0.6.1", default-features = false, features = ["local-only"] }
 # Enable the pure Rust regex backend without the C++ tokenizer trainer.
 tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
@@ -31,5 +32,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
+unicode-general-category = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+proptest = "1"

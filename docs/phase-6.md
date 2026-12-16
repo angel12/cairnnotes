@@ -135,7 +135,9 @@ Restart Hermes after upgrading the binary so it discovers both tools.
   A score helps order candidates and is not a probability. Verify claims against
   `note_read` and check that its `revision` matches before citing the path, optional
   heading and one-based `start_line`–`end_line`. Check `warnings` for skipped reads.
-- Passages split on blank lines and Markdown headings, with a 768-byte cap.
+- Passages split on blank lines and Markdown headings, with a 768-byte cap. Headings
+  follow CommonMark, so lines in fenced or indented code and front matter never start
+  a section.
   Long lines may yield several excerpts with the same line number. Related-note
   queries use the filename and up to 32 KiB of the source body and exclude the
   source. Empty notes have no passages. English is the intended model language.
@@ -151,7 +153,10 @@ The standard suite runs without downloading model assets.
 ## Commands and tools
 
 Run `cairn --vault <folder>` followed by a command. Add `--json` for structured
-results. Path arguments are exact vault-relative paths including the extension.
+results. Path arguments are vault-relative paths including the extension. A path that
+differs from a stored name only in case or Unicode normalisation, as `link_key` compares
+names, selects that note, and results report the stored spelling. If several stored
+names match, use the exact one.
 
 | CLI | MCP tool | Result |
 | --- | --- | --- |
@@ -164,13 +169,49 @@ results. Path arguments are exact vault-relative paths including the extension.
 | `links <path>` | `outgoing_links` | Unique resolved Markdown destinations |
 | `backlinks <path>` | `backlinks` | Notes that link to the target |
 
-Reads return `path`, `body`, and a SHA-256 `revision`. Lists return sorted `paths` and `warnings`.
+Reads return `path`, `body`, a SHA-256 `revision` of the whole note, the byte `offset`
+of `body`, the note's `size` in bytes, and the one-based `start_line` of `body`. Lists
+return sorted `paths` and `warnings`.
+
+### Paging
+
+MCP results are bounded so one call cannot fill a client's context. All paging inputs
+are optional.
+
+| Tools | `offset` | `limit` |
+| --- | --- | --- |
+| `note_read` | Byte offset, default 0. Must fall on a character boundary. | Bytes, default 65,536, at most 1,048,576 |
+| `note_list`, `note_search`, `tasks_list`, `backlinks`, `outgoing_links` | Paths to skip, default 0 | Paths, default 200, from 1 to 1,000 |
+
+A result includes `next_offset` only when more remains. Pass it as `offset` to continue.
+A read page ends after a newline when one falls in the second half of the range.
+A page of paths keeps at most 50 warnings and counts the rest. Pages are computed per
+call, so a vault edited between calls can shift later pages.
+
+The CLI accepts `--offset` and `--limit` on `read`, `list`, `search`, `tasks`, `links`
+and `backlinks`. Without `--limit` it prints everything from the offset. When more
+remains, `--json` output includes `next_offset` and plain output says so on stderr.
 Supply `--grant <directory>` before the command to use a Mac-issued connection.
 The CLI accepts `propose-create <path> <text>` and
 `propose-append <path> <revision> <text>`. Their MCP equivalents are `propose_create`
 and `propose_append`. Use existing parent folders and the revision from the latest
 read. Both return a pending receipt. Approval, rejection, revocation, and undo are
 available only in the Mac app.
+
+Each connection may have at most 50 proposals, or 32 MiB of proposal files, awaiting
+review. A proposal counts until Cairn records a decision for it in `AgentDecisions`.
+A proposal identical to a pending one, with the same operation, path, text and revision,
+is refused. Proposals record the stored spelling of existing folders and notes, and a
+create is refused if a name that differs only in case or normalisation exists.
+
+**Names.** Neither the CLI nor proposals accept a path component that starts or ends with
+whitespace or contains a control or Unicode format (Cf) character, such as bidi controls
+(U+202A–U+202E, U+2066–U+2069), zero-width spaces, soft hyphens or byte order marks.
+A zero-width joiner or non-joiner (U+200D, U+200C) is accepted only between two visible
+non-ASCII characters, where emoji sequences and Indic and Persian text need it. Listings
+skip other such names with a warning. Cairn applies the same rule before approving a
+proposal and shows a breaking path with its invisible characters escaped. Notes with such
+names remain usable in the Apple app.
 
 Check warnings before assuming results are complete. Failed CLI operations exit
 with a nonzero status and write errors to stderr. Run `cargo test -p cairn-agent`
@@ -184,12 +225,13 @@ to exercise the API, CLI, path restrictions, and MCP handshake.
   with shell access could separately open the vault using the ungranted read-only CLI.
   Isolate clients at the OS level when stronger access control is required.
 - The Unix implementation opens directory components relative to the selected
-  directory and skips dot-prefixed names, symlinks, multiply linked files, and
-  names containing backslashes. Reads require UTF-8 Markdown up to 4 MiB.
+  directory and skips dot-prefixed names, symlinks, multiply linked files,
+  names containing backslashes, and names that break the rule in **Names** above. Reads require UTF-8 Markdown up to 4 MiB.
   Unreadable notes can appear in listings. Searches report skipped reads.
 - Requests see saved files, including subsequent external saves. There is no
   snapshot across files, draft access, background index, or Apple search-filter syntax.
-  Backlinks can be slow on large vaults. Selecting a subfolder limits link resolution
+  Backlinks read every note, but resolve each link only against notes with the
+  target's file name. Selecting a subfolder limits link resolution
   to notes inside it. The Apple app still uses its existing Swift vault services.
 
 ## Delivery plan
