@@ -169,7 +169,7 @@ extension Library {
         }
         guard Self.pollingVaults.insert(account).inserted else { continue }
         defer { Self.pollingVaults.remove(account) }
-        let entries = try SavedPair.read(vault).filter { $0.live == true && $0.pendingToken == nil }
+        let entries = try SavedPair.polled(vault).filter { $0.live == true && $0.pendingToken == nil }
         engines = engines.filter { entries.contains($0.value.0) }
         let folders = Set(entries.map(\.folder))
         automaticSyncResults = automaticSyncResults.filter { folders.contains($0.key) }
@@ -201,7 +201,7 @@ extension Library {
             }
             let preview = try await client.preview(coedit: entry.coedit == true, automatic: true)
             guard allowed(), canSync(vault), current == revision, generation == syncGeneration,
-              try SavedPair.read(vault).contains(entry)
+              try SavedPair.polled(vault).contains(entry)
             else {
               issues.append("Sync paused")
               break
@@ -332,5 +332,25 @@ extension Library {
     now >= resumeLiveSyncAt && !Task.isCancelled && root == vault && !locked && !dirty
       && !noteSheetOpen && action == nil
       && index.drafts.isEmpty && error == nil
+  }
+}
+
+extension SavedPair {
+  @MainActor private static var polledEntries:
+    [String: (generation: UUID, read: ContinuousClock.Instant, entries: [SavedPair])] = [:]
+
+  /// Polling checks connections twice per share every few seconds. Every change
+  /// made in this app goes through `store`, which replaces `generation`, so reuse
+  /// the last Keychain read until then, and re-read at least once a minute (#121).
+  @MainActor static func polled(_ root: URL) throws -> [SavedPair] {
+    let account = try SyncIdentity.account(root)
+    if let cached = polledEntries[account], cached.generation == generation,
+      cached.read.duration(to: .now) < .seconds(60)
+    {
+      return cached.entries
+    }
+    let entries = try read(root)
+    polledEntries[account] = (generation, .now, entries)
+    return entries
   }
 }

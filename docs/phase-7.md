@@ -19,7 +19,7 @@ Cairn uses WebSockets to announce changes, reconnects automatically and falls ba
 
 For Markdown up to 512 KiB, coediting clients can carry Yrs document history inside encrypted snapshots. This keeps the same room across unrelated vault changes and merges offline edits with a common history. A restore or key rotation starts a new room. Keep clients online through a completed file sync before restoring, revoking access or changing devices. Larger files and incompatible histories use ordinary file reconciliation. Closed notes and attachments continue to use file sync.
 
-Update all coediting clients together. Every 128th live operation can replace the preceding log with a full encrypted checkpoint when a WebSocket writer’s document state fits within 760 KiB. The server trusts the editor to supply complete state. Older clients may need an upgrade to read compacted rooms. Larger states skip compaction. Live operations have a 1 MiB encoded limit.
+Update all coediting clients together. Every 128th live operation can replace the preceding log with a full encrypted checkpoint when a WebSocket writer’s document state fits within 760 KiB. The server trusts the editor to supply complete state, and any editor of a shared folder can write a checkpoint. Each app therefore checks a checkpoint against what it had already confirmed. If the checkpoint is unreadable or leaves some of that out, the app keeps its own copy and an editor publishes the missing part again. Edits that no open device had received are still lost with the replaced log until the next snapshot sync. Older clients may need an upgrade to read compacted rooms. Larger states skip compaction. Live operations have a 1 MiB encoded limit.
 
 ## 7.2 · Manage devices
 

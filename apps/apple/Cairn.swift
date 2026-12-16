@@ -4,6 +4,8 @@ import UniformTypeIdentifiers
 @main struct Cairn: App {
   #if os(iOS)
     @Environment(\.scenePhase) private var appPhase
+  #else
+    @NSApplicationDelegateAdaptor(CairnAppDelegate.self) private var appDelegate
   #endif
   var body: some Scene {
     WindowGroup { Workspace().tint(.teal) }
@@ -28,6 +30,21 @@ import UniformTypeIdentifiers
       #endif
   }
 }
+
+#if os(macOS)
+  /// Quitting (⌘Q, logout, restart) can end the app inside the autosave pause.
+  /// Write every window's latest edit, or its draft, before the process exits.
+  @MainActor final class CairnAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+      Library.autosaveAllWindows()
+      return .terminateNow
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+      Library.autosaveAllWindows()
+    }
+  }
+#endif
 
 struct NoteView: View {
   let root: URL
@@ -144,6 +161,7 @@ struct NoteView: View {
     .task(id: liveTaskID) { await collaborate() }
     .onAppear {
       if original == nil { read() }
+      library.composer = editor
       editor.view.pasteImage = paste
       editor.view.activate = activate
     }
@@ -167,6 +185,7 @@ struct NoteView: View {
     .onDisappear {
       library.noteSheetOpen = false
       flushAutosave()
+      if library.composer === editor { library.composer = nil }
       editor.view.pasteImage = nil
       editor.view.activate = nil
     }
@@ -661,13 +680,28 @@ struct NoteView: View {
 
   func paste(_ bytes: Data) {
     guard !busy, !syncPending, original != nil else { return }
-    do {
-      let embed = try disk.paste(bytes, beside: path)
-      let name = String(embed.dropFirst(3).dropLast(2))
-      library.index.addAsset(
-        ((path as NSString).deletingLastPathComponent as NSString).appendingPathComponent(name))
-      editor.insert(embed)
-    } catch { status = error.localizedDescription }
+    status = "Adding image…"
+    let revision = library.editorRevision
+    Task { [disk, path, root] in
+      do {
+        // Converting and writing a large image must not block typing (#121).
+        let embed = try await Task.detached(priority: .userInitiated) {
+          guard let png = CairnTextView.pngData(bytes) else {
+            throw VaultIssue("This image format cannot be pasted.")
+          }
+          return try disk.paste(png, beside: path)
+        }.value
+        let name = String(embed.dropFirst(3).dropLast(2))
+        guard library.root == root else { return }
+        library.index.addAsset(
+          ((path as NSString).deletingLastPathComponent as NSString).appendingPathComponent(name))
+        guard library.selection == path, library.editorRevision == revision, !library.locked else {
+          status = "Image saved as " + name
+          return
+        }
+        editor.insert(embed)
+      } catch { status = error.localizedDescription }
+    }
   }
 
   func update(_ value: String) {
@@ -705,28 +739,53 @@ struct NoteView: View {
     library.autosave()
   }
 
+  enum Loaded: Equatable {
+    /// Editable: `body` is the note's text, or a draft reopened over `original`.
+    case note(original: Data, body: String, draft: Draft?)
+    /// The draft conflicted with the note and was recovered into a separate copy.
+    case recovered(String)
+  }
+
+  /// Load the note, reopening `draft` over it when it still applies. Throws on any failure,
+  /// so the caller enables editing only once the text has actually been loaded.
+  static func load(_ file: NoteFile, disk: VaultDisk, draft: Draft?) throws -> Loaded {
+    let data = try file.read()
+    guard let text = String(data: data, encoding: .utf8) else { throw NoteError.invalidText }
+    guard let draft else { return .note(original: data, body: text, draft: nil) }
+    let recovered = try disk.recover(draft)
+    guard recovered == draft.path else { return .recovered(recovered) }
+    return .note(original: data, body: draft.body, draft: draft)
+  }
+
   func read(discard: Bool = false) {
+    // Read-only until the text is loaded: a keystroke into an empty or stale
+    // buffer would otherwise be saved over the note.
+    original = nil
     do {
       if sample { syncPending = SampleStore(file: file, state: stateFile).pending }
-      let data = try file.read()
-      guard let text = String(data: data, encoding: .utf8) else { throw NoteError.invalidText }
+      let listed = library.index.drafts.first(where: { $0.path == path })
+      let loaded = try Self.load(file, disk: disk, draft: discard ? nil : listed)
+      guard case .note(let data, let body, let draft) = loaded else {
+        if case .recovered(let copy) = loaded {
+          status = "Your edits are in " + copy
+          library.open(root, select: copy)
+          library.error = "Another editor changed the original. Your edits are in " + copy
+        }
+        return
+      }
+      let text = String(decoding: data, as: UTF8.self)
       if discard {
         try drafts.clear(disk: disk, path: path)
+        if let listed { try disk.clear(path, session: listed.session) }
         library.saved(path: path, body: text)
       }
-      original = data
-      if let draft = library.index.drafts.first(where: { $0.path == path }), !discard {
-        let recovered = try disk.recover(draft)
-        guard recovered == path else {
-          library.open(root, select: recovered)
-          library.error = "Another editor changed the original. Your edits are in " + recovered
-          return
-        }
-        bodyText = draft.body
-        if bodyText.utf8.elementsEqual(data) { library.saved(path: path, body: text) }
-      } else {
-        bodyText = text
+      if let draft, !body.utf8.elementsEqual(data) {
+        // This editor now owns the draft; its save or discard removes it.
+        try drafts.adopt(draft, disk: disk)
       }
+      original = data
+      bodyText = body
+      if draft != nil, body.utf8.elementsEqual(data) { library.saved(path: path, body: text) }
       loadRevision += 1
       dirty = Data(bodyText.utf8) != data
       if dirty && !syncPending {

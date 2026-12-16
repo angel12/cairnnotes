@@ -2,6 +2,7 @@
 use crate::{Vault, model};
 use cairn::link_key;
 use model2vec_rs::model::StaticModel;
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -46,33 +47,61 @@ struct Passage<'a> {
     text: &'a str,
 }
 
+/// The one-based first line and text of each heading, as CommonMark parses them, so
+/// fenced and indented code and front matter never contribute headings.
+fn headings(body: &str) -> Vec<(usize, String)> {
+    let options = Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+        | Options::ENABLE_WIKILINKS
+        | Options::ENABLE_TASKLISTS;
+    let mut result = Vec::new();
+    let mut line = 1;
+    let mut counted = 0;
+    let mut current: Option<String> = None;
+    for (event, range) in Parser::new_ext(body, options).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Heading { .. }) => {
+                let start = range.start.max(counted);
+                line += body.as_bytes()[counted..start]
+                    .iter()
+                    .filter(|b| **b == b'\n')
+                    .count();
+                counted = start;
+                current = Some(String::new());
+            }
+            Event::End(TagEnd::Heading(_)) => result.extend(current.take().map(|t| (line, t))),
+            Event::Text(text) | Event::Code(text) => {
+                if let Some(title) = current.as_mut() {
+                    title.push_str(&text);
+                }
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                if let Some(title) = current.as_mut() {
+                    title.push(' ');
+                }
+            }
+            _ => (),
+        }
+    }
+    result
+}
+
 // Keep line numbers from the original bytes, including CRLF and split long lines.
 fn passages(body: &str, mut emit: impl FnMut(Passage<'_>)) {
     const MAX: usize = 768;
+    let titles = headings(body);
+    let mut titles = titles.iter().peekable();
     let mut heading = None;
     let mut start = 0;
     let mut first = 1;
     let mut offset = 0;
     let mut last = 0;
-    let mut fence = None;
     for (i, line) in body.split_inclusive('\n').enumerate() {
         let line_no = i + 1;
         let trimmed = line.trim();
-        if let Some(delimiter) = trimmed.chars().next().filter(|c| matches!(c, '`' | '~')) {
-            let rest = trimmed.trim_start_matches(delimiter);
-            let length = trimmed.len() - rest.len();
-            match fence {
-                Some((open, count)) if delimiter == open && length >= count && rest.is_empty() => {
-                    fence = None
-                }
-                None if length >= 3 => fence = Some((delimiter, length)),
-                _ => (),
-            }
-        }
-        let title = trimmed.trim_start_matches('#');
-        let is_heading = fence.is_none()
-            && (1..=6).contains(&(trimmed.len() - title.len()))
-            && title.starts_with(char::is_whitespace);
+        let title = titles
+            .next_if(|(at, _)| *at == line_no)
+            .map(|(_, title)| title.trim());
+        let is_heading = title.is_some();
         if is_heading || trimmed.is_empty() || offset + line.len() - start > MAX {
             if start < offset {
                 emit(Passage {
@@ -87,9 +116,8 @@ fn passages(body: &str, mut emit: impl FnMut(Passage<'_>)) {
         }
         offset += line.len();
         last = line_no;
-        if is_heading {
-            let title = title.trim();
-            heading = Some(&title[..title.floor_char_boundary(160)]);
+        if let Some(title) = title {
+            heading = Some(&title[..title.floor_char_boundary(160)]).filter(|t| !t.is_empty());
         }
         if trimmed.is_empty() {
             start = offset;
@@ -198,10 +226,10 @@ impl Retriever {
         let (text, exclude) = match query {
             Query::Text(text) => (text.trim().to_owned(), None),
             Query::Related(path) => {
-                if !report.paths.iter().any(|p| p == path) {
-                    return Err(io::Error::other("use an exact visible Markdown path"));
-                }
                 let note = vault.read(path)?;
+                if !report.paths.contains(&note.path) {
+                    return Err(io::Error::other("use a visible Markdown path"));
+                }
                 let end = note.body.floor_char_boundary(32768);
                 if end < note.body.len() {
                     report
@@ -209,8 +237,8 @@ impl Retriever {
                         .push("Related-note query uses the first 32 KiB of the source.".into());
                 }
                 (
-                    format!("{}\n{}", title(path), &note.body[..end]),
-                    Some(path),
+                    format!("{}\n{}", title(&note.path), &note.body[..end]),
+                    Some(note.path),
                 )
             }
         };
@@ -228,10 +256,10 @@ impl Retriever {
         let words = terms(&key);
         let mut hits = Vec::new();
         for path in report.paths {
-            if Some(path.as_str()) == exclude {
+            if Some(&path) == exclude.as_ref() {
                 continue;
             }
-            let note = match vault.read(&path) {
+            let note = match vault.read_listed(&path) {
                 Ok(note) => note,
                 Err(error) => {
                     report.warnings.push(format!("{path}: {error}"));
@@ -296,5 +324,98 @@ impl Retriever {
             hits,
             warnings: report.warnings,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::passages;
+    use proptest::prelude::*;
+
+    /// (heading, start line, end line, trimmed text) of each passage.
+    fn split(body: &str) -> Vec<(Option<String>, usize, usize, String)> {
+        let mut result = Vec::new();
+        passages(body, |p| {
+            result.push((
+                p.heading.map(str::to_owned),
+                p.start,
+                p.end,
+                p.text.trim().to_owned(),
+            ))
+        });
+        result
+    }
+
+    fn heading_of(body: &str, text: &str) -> Option<String> {
+        split(body)
+            .into_iter()
+            .find(|p| p.3 == text)
+            .unwrap_or_else(|| panic!("no passage {text:?} in {body:?}"))
+            .0
+    }
+
+    #[test]
+    fn backtick_info_string_cannot_open_a_fence() {
+        let body = "# One\n\n```inline``` code span\n\n# Two\n\nafter";
+        assert_eq!(heading_of(body, "after").as_deref(), Some("Two"));
+    }
+
+    #[test]
+    fn fences_close_only_with_the_same_marker_and_enough_length() {
+        let body = "# Out\n\n````\n```\n# Not a heading\n~~~~\n````\n\ntext\n\n~~~ rust\n# Also not\n~~~\n\nend";
+        assert_eq!(heading_of(body, "text").as_deref(), Some("Out"));
+        assert_eq!(heading_of(body, "end").as_deref(), Some("Out"));
+    }
+
+    #[test]
+    fn indented_code_and_front_matter_have_no_headings() {
+        let body =
+            "---\ntitle: x\n# yaml comment\n---\n\n# Real\n\nPara\n\n    # code comment\n\nafter";
+        assert_eq!(heading_of(body, "after").as_deref(), Some("Real"));
+        assert_eq!(heading_of(body, "Para").as_deref(), Some("Real"));
+    }
+
+    #[test]
+    fn headings_with_crlf_closing_hashes_and_setext() {
+        let body = "## Closed ##\r\nbody\r\n\r\nSetext `code`\r\n===\r\n\r\nlast";
+        let parts = split(body);
+        assert_eq!(
+            parts[0],
+            (Some("Closed".into()), 1, 2, "## Closed ##\r\nbody".into())
+        );
+        assert_eq!(heading_of(body, "last").as_deref(), Some("Setext code"));
+        assert_eq!(parts.last().unwrap().1, 7);
+    }
+
+    proptest! {
+        #[test]
+        fn passages_cover_every_visible_byte_within_their_lines(
+            body in proptest::collection::vec(
+                prop_oneof![
+                    Just("`"), Just("~"), Just("#"), Just(" "), Just("    "), Just("\n"),
+                    Just("\r\n"), Just("é"), Just("🌲"), Just("word"), Just("> "), Just("---"),
+                ],
+                0..400,
+            ).prop_map(|parts| parts.concat())
+        ) {
+            let lines = body.split_inclusive('\n').count();
+            let line_of = |offset: usize| body.as_bytes()[..offset].iter().filter(|b| **b == b'\n').count() + 1;
+            let mut covered = vec![false; body.len()];
+            let mut previous = 0;
+            passages(&body, |p| {
+                let at = p.text.as_ptr() as usize - body.as_ptr() as usize;
+                assert!(at >= previous, "passages overlap or go backwards");
+                assert!(!p.text.is_empty() && p.text.len() <= 768);
+                assert!(1 <= p.start && p.start <= p.end && p.end <= lines);
+                assert_eq!(line_of(at), p.start);
+                assert!(line_of(at + p.text.len() - 1) <= p.end);
+                assert!(p.heading.is_none_or(|h| !h.is_empty() && h.len() <= 160));
+                covered[at..at + p.text.len()].fill(true);
+                previous = at + p.text.len();
+            });
+            for (i, c) in body.char_indices() {
+                assert!(c.is_whitespace() || covered[i], "byte {i} not in any passage");
+            }
+        }
     }
 }

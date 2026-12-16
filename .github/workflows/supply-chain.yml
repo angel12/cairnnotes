@@ -1,13 +1,14 @@
 # RustSec audit for the app crate and server, plus a CycloneDX SBOM.
 # Runs on dependency changes and weekly, so new advisories surface without a push.
+# Tool versions are pinned; bump them deliberately.
 name: Supply chain
 
 on:
   push:
     branches: [main]
-    paths: ["**/Cargo.toml", "Cargo.lock", "deploy/**", ".github/workflows/supply-chain.yml"]
+    paths: ["**/Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "deploy/**", ".github/workflows/supply-chain.yml"]
   pull_request:
-    paths: ["**/Cargo.toml", "Cargo.lock", "deploy/**", ".github/workflows/supply-chain.yml"]
+    paths: ["**/Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "deploy/**", ".github/workflows/supply-chain.yml"]
   schedule:
     - cron: "17 6 * * 1"
   workflow_dispatch:
@@ -15,13 +16,19 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_AUDIT_VERSION: 0.23.0
+  CARGO_CYCLONEDX_VERSION: 0.5.10
+
 jobs:
   audit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
       - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
+        run: cargo install cargo-audit --version "$CARGO_AUDIT_VERSION" --locked
       # Fails on any vulnerability; unmaintained-crate warnings are reported only.
       - name: Audit Cargo.lock
         run: cargo audit
@@ -29,12 +36,14 @@ jobs:
   sbom:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
       - name: Install cargo-cyclonedx
-        run: cargo install cargo-cyclonedx --locked
+        run: cargo install cargo-cyclonedx --version "$CARGO_CYCLONEDX_VERSION" --locked
       - name: Generate SBOM
         run: cargo cyclonedx --format json --all
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sbom
           path: "**/*.cdx.json"

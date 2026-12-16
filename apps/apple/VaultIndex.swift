@@ -27,6 +27,8 @@ struct VaultIndex {
   private var drawingText: [String: String] = [:]
   var documents: [String] { paths + drawings }
   static func isInk(_ path: String) -> Bool { path.lowercased().hasSuffix(".cairnink") }
+  /// ASCII punctuation, which a backslash escapes in a Markdown link destination.
+  static let markdownPunctuation = CharacterSet(charactersIn: "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
   static func icon(_ path: String) -> String { isInk(path) ? "pencil.and.scribble" : "doc.text" }
 
   static func readDrawing(_ file: NoteFile) throws -> (data: Data, text: String) {
@@ -64,20 +66,25 @@ struct VaultIndex {
       if !recoverDrafts {
         // A checkpoint can outlive the save it protected. Only outstanding
         // bytes require review. Leave the recovery files to their owner.
-        if (try? disk.file(draft.path).read()) != Data(draft.body.utf8) {
+        if (try? disk.file(draft.path).read()) != Data(draft.body.utf8),
+          !drafts.contains(where: { $0.path == draft.path })
+        {
           drafts.append(draft)
         }
         continue
       }
       do {
-        let path = try disk.recover(draft)
+        // Several windows can keep drafts for one note. Reopen the newest in
+        // place and recover the others as separate copies.
+        let separate = drafts.contains { $0.path == draft.path }
+        let path = try disk.recover(draft, separate: separate)
         restored.append(path)
         if path == draft.path {
           let current = try? disk.file(path).read(limit: Self.isInk(path) ? 16 * 1024 * 1024 : nil)
           if current != Data(draft.body.utf8) {
             drafts.append(draft)
           } else if Self.isInk(path) {
-            try disk.clear(path)
+            try disk.clear(path, session: draft.session)
           }
         }
       } catch {
@@ -391,7 +398,17 @@ struct VaultIndex {
     var changes: [MovePlan.Change] = []
     func rewrite(_ original: String, source: String, parsed: [NoteLink]) throws -> String {
       let updated = NSMutableString(string: original)
-      for link in parsed.reversed() {
+      // Rewrite back to front. Refuse rather than corrupt the note if ranges overlap.
+      var located: [(link: NoteLink, range: NSRange)] = []
+      for link in parsed.sorted(by: { $0.destination < $1.destination }) {
+        guard let start = Int(exactly: link.destination),
+          let length = Int(exactly: link.destinationLength),
+          start >= (located.last.map { NSMaxRange($0.range) } ?? 0),
+          length <= updated.length - start
+        else { throw VaultIssue("Cannot safely rewrite the links in " + source) }
+        located.append((link, NSRange(location: start, length: length)))
+      }
+      for (link, range) in located.reversed() {
         guard let resolved = target(link, from: source) else { continue }
         // Moving a namesake nearby can also redirect a previously unique wikilink.
         guard
@@ -403,7 +420,18 @@ struct VaultIndex {
         let pieces = link.target.split(
           separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
         guard let raw = pieces.first, !raw.isEmpty else { continue }
-        let suffix = pieces.count > 1 ? "#" + pieces[1] : ""
+        var suffix = pieces.count > 1 ? "#" + pieces[1] : ""
+        if updated.substring(with: range) != link.target {
+          // The target has Markdown escapes and entities decoded, so escape the heading again.
+          suffix = suffix.unicodeScalars.map { scalar in
+            if scalar.properties.isWhitespace || scalar.value < 0x20 || scalar.value == 0x7F {
+              return String(scalar).addingPercentEncoding(withAllowedCharacters: .alphanumerics)
+                ?? ""
+            }
+            return Self.markdownPunctuation.contains(scalar) && scalar != "#"
+              ? "\\" + String(scalar) : String(scalar)
+          }.joined()
+        }
         let isDrawing = Self.isInk(dest)
         let touchesDrawing = isDrawing || Self.isInk(source)
         let rooted = touchesDrawing && raw.hasPrefix("/")
@@ -435,9 +463,7 @@ struct VaultIndex {
             }
           }
         }
-        updated.replaceCharacters(
-          in: NSRange(location: Int(link.destination), length: Int(link.destinationLength)),
-          with: name + suffix)
+        updated.replaceCharacters(in: range, with: name + suffix)
       }
       return updated as String
     }
@@ -472,5 +498,100 @@ struct VaultIndex {
       throw VaultIssue("Save or discard affected drafts before moving this note.")
     }
     return MovePlan(from: from, to: to, changes: changes, drawingDigest: drawingDigests[from])
+  }
+}
+
+// Incremental updates for structural actions whose effect on the index is
+// fully known (#125). Each must leave the index equal to a full rebuild;
+// `matchesRebuild` lets tests compare the two.
+extension VaultIndex {
+  /// A note created on disk since this index was built. The note's name can
+  /// change how other notes' links resolve, so every link is resolved again
+  /// from the parsed links already in memory (no disk reads).
+  mutating func addNote(_ path: String, body: String) {
+    if !paths.contains(path) {
+      // Match the Rust scan's byte-wise sort.
+      let at = paths.firstIndex { !$0.utf8.lexicographicallyPrecedes(path.utf8) } ?? paths.endIndex
+      paths.insert(path, at: at)
+      byName[Self.nameKey(path), default: []].append(path)
+      byName[Self.nameKey(path)]?.sort { $0.utf8.lexicographicallyPrecedes($1.utf8) }
+      sharedNoteNames = byName.keys.sorted().compactMap { key in
+        guard let group = byName[key], group.count > 1 else { return nil }
+        return group.sorted()
+      }
+    }
+    addParents(of: path)
+    rebuildTree()
+    relinkAll()
+    saved(path: path, body: body)
+  }
+
+  /// A folder created on disk since this index was built.
+  mutating func addFolder(_ path: String) {
+    if !folders.contains(path) { folders.append(path) }
+    addParents(of: path)
+    rebuildTree()
+  }
+
+  private mutating func addParents(of path: String) {
+    var folder = (path as NSString).deletingLastPathComponent
+    while !folder.isEmpty && folder != "/" {
+      if !folders.contains(folder) { folders.append(folder) }
+      folder = (folder as NSString).deletingLastPathComponent
+    }
+  }
+
+  /// True when every component of `path` is stored on disk with exactly this
+  /// spelling. A case- or normalization-insensitive volume can put "notes/A.md"
+  /// inside an existing "Notes" folder; a rebuild would list the stored name.
+  static func storedExactly(_ path: String, root: URL) -> Bool {
+    var parent = root
+    for name in path.split(separator: "/", omittingEmptySubsequences: false).map(String.init) {
+      guard let entries = try? FileManager.default.contentsOfDirectory(atPath: parent.path),
+        entries.contains(where: { $0.utf8.elementsEqual(name.utf8) })
+      else { return false }
+      parent.append(path: name)
+    }
+    return true
+  }
+
+  private mutating func relinkAll() {
+    for (path, parsed) in links { recordLinks(parsed, path: path) }
+  }
+
+  /// Compares everything a rebuild derives from disk. Enumeration order of
+  /// folders and assets and empty link sets carry no meaning.
+  func matchesRebuild(_ other: VaultIndex) -> [String] {
+    func sets(_ value: [String: Set<String>]) -> [String: Set<String>] { value.filter { !$0.value.isEmpty } }
+    func sorted(_ value: [String: [String]]) -> [String: [String]] {
+      value.filter { !$0.value.isEmpty }.mapValues { $0.sorted() }
+    }
+    func shape(_ nodes: [VaultNode]) -> [String] {
+      nodes.flatMap { [$0.id + ($0.children == nil ? "" : "/")] + shape($0.children ?? []) }
+    }
+    var differences: [String] = []
+    func check(_ name: String, _ same: Bool) { if !same { differences.append(name) } }
+    // String equality ignores Unicode normalization; stored names do not.
+    func bytes(_ list: [String]) -> [[UInt8]] { list.map { Array($0.utf8) } }
+    check("paths", bytes(paths) == bytes(other.paths))
+    check("drawings", bytes(drawings) == bytes(other.drawings))
+    check("folders", Set(bytes(folders)) == Set(bytes(other.folders)))
+    check("assets", Set(bytes(assets)) == Set(bytes(other.assets)))
+    check("text", text == other.text)
+    check("links", links.mapValues { $0.map(\.target) } == other.links.mapValues { $0.map(\.target) })
+    check("tags", tags == other.tags)
+    check("tasks", tasks == other.tasks)
+    check("incoming", sets(incoming) == sets(other.incoming))
+    check("outgoing", sets(outgoing) == sets(other.outgoing))
+    check("byName", sorted(byName) == sorted(other.byName))
+    check("assetNames", sorted(assetNames) == sorted(other.assetNames))
+    check("sharedNoteNames", sharedNoteNames == other.sharedNoteNames)
+    check("tree", shape(tree) == shape(other.tree))
+    check("drafts", drafts.map(\.path) == other.drafts.map(\.path))
+    check("trash", trash.map(\.path) == other.trash.map(\.path))
+    check("warnings", warnings.sorted() == other.warnings.sorted())
+    check("drawingText", drawingText == other.drawingText)
+    check("drawingDigests", drawingDigests == other.drawingDigests)
+    return differences
   }
 }

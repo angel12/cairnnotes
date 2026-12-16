@@ -741,12 +741,17 @@ struct SyncSettings: View {
           device.folderIdentity = try SyncIdentity.account(folder.disk.root)
         }
         if configuration.invitation == true {
+          // Reading every file stays off the main actor (#121). Scan first so no
+          // suspension separates the connections check from `remember`.
+          let empty = try await Task.detached(priority: .userInitiated) {
+            let contents = try folder.inventory()
+            return contents.files.isEmpty && contents.skipped.isEmpty
+          }.value
+          guard empty else {
+            throw VaultIssue("Choose an empty folder to join this share.")
+          }
           guard try SavedPair.read(root) == connections else {
             throw VaultIssue("Connections changed. Reopen sync.")
-          }
-          let contents = try folder.inventory()
-          guard contents.files.isEmpty, contents.skipped.isEmpty else {
-            throw VaultIssue("Choose an empty folder to join this share.")
           }
           device.pendingToken = SyncPair.randomToken()
           try remember(device)

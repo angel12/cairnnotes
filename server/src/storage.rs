@@ -8,6 +8,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 /// Seconds between `last_seen` refreshes for one credential, bounding write traffic.
 const SEEN_GRANULARITY: i64 = 60;
+/// How far a confirmed cursor must advance before it is written mid-download.
+/// A client replaying a long history otherwise commits one write per envelope.
+/// A lagging cursor only makes retention more conservative.
+pub const CURSOR_STRIDE: i64 = 256;
 
 /// Creates the tracking tables and triggers. Idempotent.
 ///
@@ -75,7 +79,8 @@ impl Capability {
 /// Records that `credential` (a token digest) was authorized for `share`.
 ///
 /// `cursor` is the sequence the client confirmed it has stored, when known. Writes
-/// only when something changed or `last_seen` is stale, so polling stays cheap.
+/// only when `last_seen` is stale, the capability is new, or the cursor advanced by
+/// at least `stride` (pass 1 to record any advance), so polling stays cheap.
 ///
 /// # Errors
 /// Returns any SQLite error. Callers log and continue: missing tracking only makes
@@ -86,6 +91,7 @@ pub fn record_access(
     credential: &str,
     capability: Capability,
     cursor: Option<i64>,
+    stride: i64,
 ) -> rusqlite::Result<()> {
     db.execute(
         "INSERT INTO access_v1(share,credential,first_seen,last_seen,capable_at,cursor)
@@ -95,7 +101,7 @@ pub fn record_access(
            capable_at=COALESCE(excluded.capable_at,access_v1.capable_at),
            cursor=MAX(access_v1.cursor,excluded.cursor)
          WHERE access_v1.last_seen<=excluded.last_seen-?5
-            OR excluded.cursor>access_v1.cursor
+            OR excluded.cursor>=access_v1.cursor+MAX(?6,1)
             OR (excluded.capable_at IS NOT NULL
                 AND COALESCE(access_v1.capable_at,0)<=excluded.capable_at-?5)",
         params![
@@ -103,7 +109,8 @@ pub fn record_access(
             credential,
             capability == Capability::Retention,
             cursor,
-            SEEN_GRANULARITY
+            SEEN_GRANULARITY,
+            stride
         ],
     )?;
     Ok(())
@@ -191,18 +198,58 @@ mod tests {
     #[test]
     fn access_records_capability_and_monotonic_cursor() {
         let db = database();
-        record_access(&db, "s", "d", Capability::Legacy, Some(5)).expect("first");
-        record_access(&db, "s", "d", Capability::Legacy, Some(3)).expect("lower cursor");
+        record_access(&db, "s", "d", Capability::Legacy, Some(5), 1).expect("first");
+        record_access(&db, "s", "d", Capability::Legacy, Some(3), 1).expect("lower cursor");
         let (cursor, capable): (i64, Option<i64>) = db
             .query_row("SELECT cursor,capable_at FROM access_v1", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .expect("row");
         assert_eq!((cursor, capable), (5, None));
-        record_access(&db, "s", "d", Capability::Retention, None).expect("capable");
+        record_access(&db, "s", "d", Capability::Retention, None, 1).expect("capable");
         let capable: Option<i64> = db
             .query_row("SELECT capable_at FROM access_v1", [], |r| r.get(0))
             .expect("row");
         assert!(capable.is_some());
+    }
+
+    #[test]
+    fn small_cursor_advances_wait_for_the_stride() {
+        let db = database();
+        let cursor = |db: &Connection| -> i64 {
+            db.query_row("SELECT cursor FROM access_v1", [], |r| r.get(0))
+                .expect("row")
+        };
+        record_access(&db, "s", "d", Capability::Legacy, Some(1), CURSOR_STRIDE).expect("first");
+        record_access(&db, "s", "d", Capability::Legacy, Some(2), CURSOR_STRIDE).expect("small");
+        assert_eq!(
+            cursor(&db),
+            1,
+            "a small advance is not written mid-download"
+        );
+        record_access(
+            &db,
+            "s",
+            "d",
+            Capability::Legacy,
+            Some(1 + CURSOR_STRIDE),
+            CURSOR_STRIDE,
+        )
+        .expect("stride");
+        assert_eq!(cursor(&db), 1 + CURSOR_STRIDE);
+        record_access(
+            &db,
+            "s",
+            "d",
+            Capability::Legacy,
+            Some(2 + CURSOR_STRIDE),
+            1,
+        )
+        .expect("end");
+        assert_eq!(
+            cursor(&db),
+            2 + CURSOR_STRIDE,
+            "the end of a download is always written"
+        );
     }
 }

@@ -53,17 +53,43 @@ enum Command {
         watch: Option<u64>,
     },
     /// List visible Markdown paths.
-    List,
+    List {
+        #[command(flatten)]
+        page: Page,
+    },
     /// Read a vault-relative Markdown path including its extension.
-    Read { path: String },
+    Read {
+        path: String,
+        /// Byte offset to start from, such as a previous next_offset.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Maximum bytes to print. Prints the rest of the note by default.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        limit: Option<u64>,
+    },
     /// Match a phrase in the path or body, ignoring case.
-    Search { query: String },
+    Search {
+        query: String,
+        #[command(flatten)]
+        page: Page,
+    },
     /// List notes with unchecked tasks.
-    Tasks,
+    Tasks {
+        #[command(flatten)]
+        page: Page,
+    },
     /// List resolved outgoing notes.
-    Links { path: String },
+    Links {
+        path: String,
+        #[command(flatten)]
+        page: Page,
+    },
     /// List notes linking to this note.
-    Backlinks { path: String },
+    Backlinks {
+        path: String,
+        #[command(flatten)]
+        page: Page,
+    },
     /// Submit a new note for review in the Mac app.
     ProposeCreate { path: String, text: String },
     /// Submit an exact suffix using a revision from read --json.
@@ -74,6 +100,23 @@ enum Command {
     },
     /// Serve MCP tools over stdin and stdout.
     Mcp,
+}
+
+/// Paging for list commands. Lists every path by default.
+#[derive(clap::Args)]
+struct Page {
+    /// Number of paths to skip, such as a previous next_offset.
+    #[arg(long, default_value_t = 0)]
+    offset: usize,
+    /// Maximum paths to print.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    limit: Option<u64>,
+}
+
+impl Page {
+    fn apply(&self, matches: Matches) -> std::io::Result<Matches> {
+        matches.page(self.offset, self.limit.map(|n| n as usize))
+    }
 }
 
 fn main() -> ExitCode {
@@ -115,7 +158,8 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             .replica
             .as_deref()
             .ok_or("sync requires --replica <directory>")?;
-        return sync::run(root, watch, args.json).map_err(Into::into);
+        // Show the whole chain, so local-change errors name the offending path.
+        return sync::run(root, watch, args.json).map_err(|error| format!("{error:#}").into());
     }
     let root = args
         .replica
@@ -134,6 +178,7 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     }
     let view = replica.then(|| source.replica_view()).transpose()?;
     let vault = view.as_ref().map_or(&source, |(_, snapshot)| snapshot);
+    let fresh = view.as_ref().map(|(root, _)| sync::freshness(root));
     let result: Matches = match &args.command {
         Command::Retrieve { limit, .. } | Command::Related { limit, .. } => {
             let query = match &args.command {
@@ -143,7 +188,7 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             };
             let results = retrieval.search(vault, query, *limit)?;
             if args.json {
-                println!("{}", serde_json::to_string(&results)?);
+                println!("{}", with_replica(&results, fresh.as_ref())?);
             } else {
                 if results.mode == "keyword" {
                     eprintln!(
@@ -167,17 +212,24 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             }
             return Ok(());
         }
-        Command::List => vault.list()?,
-        Command::Search { query } => vault.search(query)?,
-        Command::Tasks => vault.open_tasks()?,
-        Command::Links { path } => vault.links(path)?,
-        Command::Backlinks { path } => vault.backlinks(path)?,
-        Command::Read { path } => {
-            let note = vault.read(path)?;
+        Command::List { page } => page.apply(vault.list()?)?,
+        Command::Search { query, page } => page.apply(vault.search(query)?)?,
+        Command::Tasks { page } => page.apply(vault.open_tasks()?)?,
+        Command::Links { path, page } => page.apply(vault.links(path)?)?,
+        Command::Backlinks { path, page } => page.apply(vault.backlinks(path)?)?,
+        Command::Read {
+            path,
+            offset,
+            limit,
+        } => {
+            let note = vault.read(path)?.page(*offset, limit.map(|n| n as usize))?;
             if args.json {
-                println!("{}", serde_json::to_string(&note)?);
+                println!("{}", with_replica(&note, fresh.as_ref())?);
             } else {
                 print!("{}", note.body);
+                if let Some(next) = note.next_offset {
+                    eprintln!("note: more of the note remains; continue with --offset {next}");
+                }
             }
             return Ok(());
         }
@@ -198,7 +250,7 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         Command::InstallModel | Command::Mcp | Command::Sync { .. } => unreachable!(),
     };
     if args.json {
-        println!("{}", serde_json::to_string(&result)?);
+        println!("{}", with_replica(&result, fresh.as_ref())?);
     } else {
         for path in result.paths {
             println!("{path}");
@@ -206,6 +258,21 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         for warning in result.warnings {
             eprintln!("warning: {warning}");
         }
+        if let Some(next) = result.next_offset {
+            eprintln!("note: more paths remain; continue with --offset {next}");
+        }
     }
     Ok(())
+}
+
+/// Add replica freshness to a JSON object result without changing its other fields.
+fn with_replica(
+    value: &impl serde::Serialize,
+    replica: Option<&sync::Freshness>,
+) -> serde_json::Result<String> {
+    let mut value = serde_json::to_value(value)?;
+    if let (Some(replica), Some(object)) = (replica, value.as_object_mut()) {
+        object.insert("replica".into(), serde_json::to_value(replica)?);
+    }
+    serde_json::to_string(&value)
 }

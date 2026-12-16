@@ -14,10 +14,14 @@ struct TrashEntry: Identifiable {
   let path: String
 }
 
-struct Draft: Codable {
+struct Draft: Codable, Equatable {
   let path: String
   let base: String
   let body: String
+  /// The editor session that wrote this draft. Each session owns its own
+  /// file, so one window's save cannot remove another window's kept draft.
+  /// Nil for drawings and for drafts written before sessions existed.
+  var session: String? = nil
 }
 
 struct MovePlan: Codable, Identifiable {
@@ -54,11 +58,36 @@ struct VaultDisk: Sendable {
   static func digest(_ bytes: Data) -> String {
     SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
   }
+  /// Per-vault application state (agents, recognition, settings keys), keyed by path.
   let state: URL
+  /// Drafts and the move journal. Keyed by the folder's identity, so they
+  /// follow a renamed or moved vault and never surface in a different folder
+  /// mounted at the same path. Falls back to `state` when the volume cannot
+  /// identify the folder.
+  let recovery: URL
   init(root: URL, recoveryRoot: URL = URL.applicationSupportDirectory.appending(path: "Recovery")) {
     self.root = root
     state = recoveryRoot.appending(
       path: Self.digest(Data(root.standardizedFileURL.path.utf8)))
+    recovery =
+      Self.folderIdentity(root).map {
+        recoveryRoot.appending(path: "Folders").appending(path: $0)
+      } ?? state
+  }
+
+  /// Volume UUID, inode and birth time of the vault folder, as `SyncIdentity`
+  /// uses for sync state. Nil when the volume cannot supply all three.
+  static func folderIdentity(_ root: URL) -> String? {
+    let canonical = root.resolvingSymlinksInPath().standardizedFileURL
+    var metadata = stat()
+    guard Darwin.lstat(canonical.path, &metadata) == 0,
+      (metadata.st_mode & S_IFMT) == S_IFDIR, metadata.st_ino != 0,
+      metadata.st_birthtimespec.tv_sec > 0,
+      let volume = try? canonical.resourceValues(forKeys: [.volumeUUIDStringKey])
+        .volumeUUIDString, !volume.isEmpty
+    else { return nil }
+    let birth = metadata.st_birthtimespec
+    return digest(Data("folder/\(volume)/\(metadata.st_ino)/\(birth.tv_sec)/\(birth.tv_nsec)".utf8))
   }
 
   static func notePath(_ value: String) throws -> String {
@@ -164,7 +193,7 @@ struct VaultDisk: Sendable {
   }
 
   func trash(_ path: String, expecting original: Data? = nil) throws {
-    if path.lowercased().hasSuffix(".cairnink"), fm.fileExists(atPath: draftURL(path).path) {
+    if path.lowercased().hasSuffix(".cairnink"), hasDraft(path) {
       throw VaultIssue("Save or discard the drawing draft before moving it to Trash.")
     }
     let source = try file(path)
@@ -201,7 +230,7 @@ struct VaultDisk: Sendable {
   }
 
   func restore(_ entry: TrashEntry) throws {
-    guard !fm.fileExists(atPath: draftURL(entry.path).path) else {
+    guard !hasDraft(entry.path) else {
       throw VaultIssue("Save or discard the draft at the restore location first.")
     }
     let src = try location(entry.id, trash: true)
@@ -223,22 +252,65 @@ struct VaultDisk: Sendable {
     }
   }
 
-  private func draftURL(_ path: String) -> URL {
-    state.appending(path: Self.digest(Data(path.utf8)) + ".draft")
+  private func draftURL(_ path: String, session: String? = nil) -> URL {
+    recovery.appending(
+      path: Self.digest(Data(path.utf8)) + (session.map { "." + $0 } ?? "") + ".draft")
   }
 
-  static func draft(_ text: String, path: String, original: Data) -> Draft {
-    Draft(path: path, base: digest(original), body: text)
+  /// True when any editor session (or an earlier version) kept a draft for `path`.
+  func hasDraft(_ path: String) -> Bool {
+    let key = Self.digest(Data(path.utf8))
+    guard let names = try? fm.contentsOfDirectory(atPath: recovery.path) else { return false }
+    return names.contains {
+      $0.hasSuffix(".draft") && ($0 == key + ".draft" || $0.hasPrefix(key + "."))
+    }
+  }
+
+  static func draft(_ text: String, path: String, original: Data, session: String? = nil) -> Draft {
+    Draft(path: path, base: digest(original), body: text, session: session)
+  }
+
+  /// Files an earlier version kept in the path-keyed folder that now live in `recovery`.
+  private static func isRecoveryFile(_ name: String) -> Bool {
+    name == "move.json" || [".draft", ".unresolved", ".unresolved.txt", ".archived-draft"]
+      .contains { name.hasSuffix($0) }
+  }
+
+  /// Move drafts and move records written by an earlier version under the
+  /// vault's path into its identity folder. A name already present there is
+  /// left where it is and reported by `drafts` and `finishMove`.
+  func adoptLegacyRecovery() {
+    guard recovery != state,
+      let names = try? fm.contentsOfDirectory(atPath: state.path),
+      names.contains(where: Self.isRecoveryFile)
+    else { return }
+    guard (try? prepareState()) != nil else { return }
+    for name in names where Self.isRecoveryFile(name) {
+      let target = recovery.appending(path: name)
+      guard !fm.fileExists(atPath: target.path) else { continue }
+      try? fm.moveItem(at: state.appending(path: name), to: target)
+    }
+  }
+
+  private func legacyLeftovers() -> [String] {
+    guard recovery != state, let names = try? fm.contentsOfDirectory(atPath: state.path) else {
+      return []
+    }
+    return names.filter(Self.isRecoveryFile).map { state.appending(path: $0).path }
   }
 
   /// Drafts and move journals hold plaintext note bodies. Keep them out of
   /// device backups (the vault itself is the backed-up copy) and unreadable
   /// while the device is locked unless already open.
   private func prepareState() throws {
-    try fm.createDirectory(at: state, withIntermediateDirectories: true)
+    try fm.createDirectory(at: recovery, withIntermediateDirectories: true)
+    try Self.excludeFromBackup(recovery)
+  }
+
+  private static func excludeFromBackup(_ folder: URL) throws {
     var excluded = URLResourceValues()
     excluded.isExcludedFromBackup = true
-    var directory = state
+    var directory = folder
     try directory.setResourceValues(excluded)
   }
 
@@ -246,16 +318,20 @@ struct VaultDisk: Sendable {
   /// drafts and archived moves from an earlier version. Best effort; see
   /// `privateWrite` for why macOS only gets the backup exclusion.
   func protectExistingState() {
-    guard fm.fileExists(atPath: state.path) else { return }
-    try? prepareState()
-    guard let items = try? fm.contentsOfDirectory(at: state, includingPropertiesForKeys: nil)
-    else { return }
-    #if os(iOS)
-      for item in items {
-        try? fm.setAttributes(
-          [.protectionKey: FileProtectionType.completeUnlessOpen], ofItemAtPath: item.path)
-      }
-    #endif
+    adoptLegacyRecovery()
+    for folder in Set([state, recovery]) where fm.fileExists(atPath: folder.path) {
+      try? Self.excludeFromBackup(folder)
+      guard let items = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+      else { continue }
+      #if os(iOS)
+        for item in items {
+          try? fm.setAttributes(
+            [.protectionKey: FileProtectionType.completeUnlessOpen], ofItemAtPath: item.path)
+        }
+      #else
+        _ = items
+      #endif
+    }
   }
 
   /// iOS: unreadable while locked unless already open; the app is not running
@@ -271,17 +347,19 @@ struct VaultDisk: Sendable {
     try data.write(to: url, options: privateWrite)
   }
 
-  func checkpoint(_ text: String, path: String, original: Data) throws {
-    try checkpoint(Self.draft(text, path: path, original: original))
+  func checkpoint(_ text: String, path: String, original: Data, session: String? = nil) throws {
+    try checkpoint(Self.draft(text, path: path, original: original, session: session))
   }
 
   func checkpoint(_ draft: Draft) throws {
     try prepareState()
-    try Self.writePrivately(JSONEncoder().encode(draft), to: draftURL(draft.path))
+    try Self.writePrivately(
+      JSONEncoder().encode(draft), to: draftURL(draft.path, session: draft.session))
   }
 
-  func clear(_ path: String) throws {
-    let url = draftURL(path)
+  /// Remove the draft one session kept for `path`. Other sessions' drafts stay.
+  func clear(_ path: String, session: String? = nil) throws {
+    let url = draftURL(path, session: session)
     if fm.fileExists(atPath: url.path) { try fm.removeItem(at: url) }
   }
 
@@ -297,38 +375,52 @@ struct VaultDisk: Sendable {
     guard path.lowercased().hasSuffix(".cairnink"), try draftDigest(path) == digest else {
       throw NoteError.changed
     }
-    let target = state.appending(path: UUID().uuidString + ".archived-draft")
+    let target = recovery.appending(path: UUID().uuidString + ".archived-draft")
     try fm.moveItem(at: draftURL(path), to: target)
     return target
   }
 
+  /// Newest first, so the latest of several sessions' drafts for one note is recovered in place.
   func drafts(warnings: inout [String], unreadable: (String) -> Void = { _ in }) -> [Draft] {
-    guard fm.fileExists(atPath: state.path) else { return [] }
+    adoptLegacyRecovery()
+    for leftover in legacyLeftovers() where leftover.hasSuffix(".draft") {
+      warnings.append("Draft from an earlier version retained at " + leftover)
+    }
+    guard fm.fileExists(atPath: recovery.path) else { return [] }
     do {
-      let files = try fm.contentsOfDirectory(at: state, includingPropertiesForKeys: nil)
-      var drafts: [Draft] = []
+      let files = try fm.contentsOfDirectory(
+        at: recovery, includingPropertiesForKeys: [.contentModificationDateKey])
+      var drafts: [(Draft, Date)] = []
       for url in files where url.pathExtension == "draft" {
         do {
           let draft = try JSONDecoder().decode(Draft.self, from: Data(contentsOf: url))
-          guard draftURL(draft.path).lastPathComponent == url.lastPathComponent else {
+          guard draft.session.map({ UUID(uuidString: $0) != nil }) ?? true,
+            draftURL(draft.path, session: draft.session).lastPathComponent
+              == url.lastPathComponent
+          else {
             throw NoteError.unsafePath
           }
-          drafts.append(draft)
+          let modified =
+            (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?
+            .contentModificationDate ?? .distantPast
+          drafts.append((draft, modified))
         } catch {
-          unreadable(url.deletingPathExtension().lastPathComponent)
+          unreadable(String(url.lastPathComponent.prefix { $0 != "." }))
           warnings.append(
             "Unreadable draft retained at \(url.path) · \(error.localizedDescription)")
         }
       }
-      return drafts
+      return drafts.sorted { $0.1 > $1.1 }.map(\.0)
     } catch {
-      warnings.append("Could not list drafts in \(state.path) · \(error.localizedDescription)")
+      warnings.append("Could not list drafts in \(recovery.path) · \(error.localizedDescription)")
       return []
     }
   }
 
   // A concurrent external save must never be replaced by a recovered draft.
-  func recover(_ draft: Draft) throws -> String {
+  // `separate` recovers into a copy even when the note is unchanged, for a
+  // second session's draft of a note another draft already reopens in place.
+  func recover(_ draft: Draft, separate: Bool = false) throws -> String {
     // Ink conflicts are resolved on explicit Save, after checking write access.
     if draft.path.lowercased().hasSuffix(".cairnink") {
       do { _ = try inspectInk(data: Data(draft.body.utf8)) } catch Failure.Invalid(let reason) {
@@ -339,19 +431,19 @@ struct VaultDisk: Sendable {
     let current = try file(draft.path)
     let bytes = fm.fileExists(atPath: current.url.path) ? try current.read() : nil
     if bytes == Data(draft.body.utf8) {
-      try clear(draft.path)
+      try clear(draft.path, session: draft.session)
       return draft.path
     }
-    if let bytes, Self.digest(bytes) == draft.base { return draft.path }
+    if !separate, let bytes, Self.digest(bytes) == draft.base { return draft.path }
     let name =
       (draft.path as NSString).deletingPathExtension + " recovered " + UUID().uuidString.prefix(8)
       + ".md"
     try create(String(name), data: Data(draft.body.utf8))
-    try clear(draft.path)
+    try clear(draft.path, session: draft.session)
     return String(name)
   }
 
-  private var journal: URL { state.appending(path: "move.json") }
+  private var journal: URL { recovery.appending(path: "move.json") }
 
   func move(_ plan: MovePlan) throws {
     guard !fm.fileExists(atPath: journal.path) else {
@@ -366,7 +458,7 @@ struct VaultDisk: Sendable {
       guard Self.digest(source) == digest else { throw NoteError.changed }
     }
     for path in [plan.from, plan.to] + plan.changes.map(\.path) {
-      guard !fm.fileExists(atPath: draftURL(path).path) else {
+      guard !hasDraft(path) else {
         throw VaultIssue("Save or discard the draft for " + path + " before moving.")
       }
     }
@@ -405,7 +497,11 @@ struct VaultDisk: Sendable {
   /// Replay independent rewrites and retain unresolved evidence outside the active
   /// journal. A conflict must neither overwrite an external edit nor lock out the vault.
   func finishMove(warnings: inout [String]) {
-    if let files = try? fm.contentsOfDirectory(at: state, includingPropertiesForKeys: nil) {
+    adoptLegacyRecovery()
+    for leftover in legacyLeftovers() where !leftover.hasSuffix(".draft") {
+      warnings.append("Move record from an earlier version retained at " + leftover)
+    }
+    if let files = try? fm.contentsOfDirectory(at: recovery, includingPropertiesForKeys: nil) {
       for item in files where item.pathExtension == "unresolved" {
         let detail = try? String(contentsOf: item.appendingPathExtension("txt"), encoding: .utf8)
         warnings.append((detail ?? "Unresolved move") + " · " + item.path)
@@ -453,7 +549,7 @@ struct VaultDisk: Sendable {
         return
       }
     } catch { failures.append("Interrupted move · " + error.localizedDescription) }
-    let archived = state.appending(path: UUID().uuidString + ".unresolved")
+    let archived = recovery.appending(path: UUID().uuidString + ".unresolved")
     let detail = failures.joined(separator: "\n")
     do {
       try fm.moveItem(at: journal, to: archived)
@@ -466,10 +562,24 @@ struct VaultDisk: Sendable {
 /// Serialize checkpoint writes and explicit save/discard barriers. Pending
 /// callbacks cannot restore an older draft after the user has cleared it.
 @MainActor final class DraftPipeline: ObservableObject {
+  /// Keys this editor's drafts, so another window's save of the same note
+  /// cannot overwrite or remove them.
+  let session = UUID().uuidString
+  /// Typing pause before the draft is checkpointed and the note saved.
+  let debounce: Duration
+  /// Longest an unbroken burst of typing goes without a draft checkpoint.
+  /// The note itself is still written only after a pause.
+  let checkpointInterval: Duration
+
+  init(debounce: Duration = .milliseconds(350), checkpointInterval: Duration = .seconds(2)) {
+    self.debounce = debounce
+    self.checkpointInterval = checkpointInterval
+  }
   private let queue = DispatchQueue(label: "Cairn.draft", qos: .utility)
   private var pending: Task<Void, Never>?
   private var latest: (VaultDisk, String, Data, String)?
   private var revision = 0
+  private var unprotectedSince: ContinuousClock.Instant?
 
   func schedule(
     disk: VaultDisk, path: String, original: Data, text: String,
@@ -478,13 +588,24 @@ struct VaultDisk: Sendable {
     cancel()
     latest = (disk, path, original, text)
     let token = revision
+    let session = session
+    let now = ContinuousClock.now
+    if let since = unprotectedSince, now - since >= checkpointInterval {
+      // Typing has not paused long enough for the debounce: protect the
+      // burst so far. Serial with every other write, so a later clear wins.
+      unprotectedSince = now
+      queue.async { try? disk.checkpoint(text, path: path, original: original, session: session) }
+    } else if unprotectedSince == nil {
+      unprotectedSince = now
+    }
+    let debounce = debounce
     pending = Task { [weak self] in
-      try? await Task.sleep(for: .milliseconds(350))
+      try? await Task.sleep(for: debounce)
       guard !Task.isCancelled, let self, token == revision else { return }
       let protected = await withCheckedContinuation { continuation in
         self.queue.async {
           do {
-            try disk.checkpoint(text, path: path, original: original)
+            try disk.checkpoint(text, path: path, original: original, session: session)
             continuation.resume(returning: true)
           } catch {
             continuation.resume(returning: false)
@@ -492,6 +613,7 @@ struct VaultDisk: Sendable {
         }
       }
       guard !Task.isCancelled, token == revision else { return }
+      unprotectedSince = nil
       // Keep the bytes available for a synchronous retry if the note write also fails.
       if protected { latest = nil }
       completion()
@@ -508,7 +630,12 @@ struct VaultDisk: Sendable {
   func flush() throws {
     guard let (disk, path, original, text) = latest else { return }
     cancel()
-    do { try queue.sync { try disk.checkpoint(text, path: path, original: original) } } catch {
+    unprotectedSince = nil
+    do {
+      try queue.sync {
+        try disk.checkpoint(text, path: path, original: original, session: session)
+      }
+    } catch {
       latest = (disk, path, original, text)
       throw error
     }
@@ -516,7 +643,19 @@ struct VaultDisk: Sendable {
 
   func clear(disk: VaultDisk, path: String) throws {
     cancel()
-    try queue.sync { try disk.clear(path) }
+    unprotectedSince = nil
+    try queue.sync { try disk.clear(path, session: session) }
+  }
+
+  /// Take over a draft kept by an earlier editor (or app version) that is
+  /// being reopened in this one, so this session's save or discard removes it.
+  func adopt(_ draft: Draft, disk: VaultDisk) throws {
+    guard draft.session != session else { return }
+    try queue.sync {
+      try disk.checkpoint(
+        Draft(path: draft.path, base: draft.base, body: draft.body, session: session))
+      try disk.clear(draft.path, session: draft.session)
+    }
   }
 }
 

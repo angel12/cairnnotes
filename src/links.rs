@@ -1,5 +1,6 @@
 //! Source-aware links for navigation and conservative rename planning.
-use pulldown_cmark::{Event, LinkType, Options, Parser, Tag};
+use pulldown_cmark::{CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
+use std::ops::Range;
 use std::path::Path;
 use unicode_casefold::UnicodeCaseFold;
 use unicode_normalization::UnicodeNormalization;
@@ -22,7 +23,13 @@ pub struct NoteLink {
     pub embed: bool,
 }
 
-/// Read inline destinations without matching code, YAML, or escaped brackets.
+/// Read inline and wiki destinations without matching code, YAML, or escaped brackets.
+///
+/// Links are in document order, an outer link before an image nested in its
+/// text. Destination ranges never overlap, so a caller that sorts by
+/// destination can rewrite them in reverse order. Each destination range covers the
+/// link's own source text, which may contain escapes or entities that `target`
+/// has decoded. Reference-style links are not reported.
 #[uniffi::export]
 pub fn note_links(source: &str) -> Vec<NoteLink> {
     parse_note(source, false).links
@@ -49,22 +56,23 @@ fn parse_note(source: &str, collect_search: bool) -> NoteIndex {
     let mut result = NoteIndex::default();
     let mut literal_end = 0;
     let mut tags = std::collections::BTreeSet::new();
-    let mut links = Vec::new();
-    let mut cursor = 0;
-    let mut start = 0;
+    let mut open: Vec<OpenLink> = Vec::new();
+    let mut found = Vec::new();
     for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
-        let (kind, dest, embed) = match event {
-            Event::Start(Tag::CodeBlock(_) | Tag::MetadataBlock(_)) => {
-                literal_end = range.end;
-                continue;
-            }
+        // Everything inside a link's text extends it; its own end event does not.
+        if let Some(link) = open.last_mut()
+            && !matches!(event, Event::End(TagEnd::Link | TagEnd::Image))
+        {
+            link.text_end = link.text_end.max(range.end);
+        }
+        match event {
+            Event::Start(Tag::CodeBlock(_) | Tag::MetadataBlock(_)) => literal_end = range.end,
             Event::TaskListMarker(done) => {
                 if done {
                     result.has_done_tasks = true;
                 } else {
                     result.has_open_tasks = true;
                 }
-                continue;
             }
             Event::Text(_) if collect_search && range.start >= literal_end => {
                 for (offset, _) in source[range.clone()].match_indices('#') {
@@ -82,64 +90,247 @@ fn parse_note(source: &str, collect_search: bool) -> NoteIndex {
                         tags.insert(tag);
                     }
                 }
-                continue;
             }
             Event::Start(Tag::Link {
                 link_type,
                 dest_url,
                 ..
-            }) => (link_type, dest_url, false),
+            }) => open.push(OpenLink::new(range, link_type, dest_url, false)),
             Event::Start(Tag::Image {
                 link_type,
                 dest_url,
                 ..
-            }) => (link_type, dest_url, true),
-            _ => continue,
-        };
-        let raw = &source[range.clone()];
-        let wiki = matches!(kind, LinkType::WikiLink { .. });
-        let (index, target) = if wiki {
-            let Some(inner) = raw
-                .trim_start_matches('!')
-                .strip_prefix("[[")
-                .and_then(|r| r.strip_suffix("]]"))
-            else {
-                continue;
-            };
-            (
-                2 + usize::from(embed),
-                inner.split('|').next().unwrap_or_default(),
-            )
-        } else if kind == LinkType::Inline {
-            let Some(index) = raw.match_indices("](").find_map(|(i, _)| {
-                let tail = raw[i + 2..].trim_start().trim_start_matches('<');
-                tail.starts_with(dest.as_ref())
-                    .then_some(raw.len() - tail.len())
-            }) else {
-                continue;
-            };
-            (index, dest.as_ref())
-        } else {
-            continue;
-        };
-        if target.is_empty() || target.contains(':') || target.starts_with("//") {
-            continue;
+            }) => open.push(OpenLink::new(range, link_type, dest_url, true)),
+            Event::End(TagEnd::Link | TagEnd::Image) => {
+                let Some(link) = open.pop() else { continue };
+                if let Some(parent) = open.last_mut() {
+                    parent.text_end = parent.text_end.max(link.range.end);
+                }
+                found.extend(locate(source, link));
+            }
+            _ => {}
         }
-        start += source[cursor..range.start].encode_utf16().count() as u64;
-        cursor = range.start;
-        links.push(NoteLink {
-            target: target.to_owned(),
-            start,
-            length: raw.encode_utf16().count() as u64,
-            destination: start + raw[..index].encode_utf16().count() as u64,
-            destination_length: target.encode_utf16().count() as u64,
-            wiki,
-            embed,
-        });
     }
-    result.links = links;
+    result.links = to_utf16(source, found);
     result.inline_tags = tags.into_iter().map(str::to_owned).collect();
     result
+}
+
+/// A link or image whose text the parser is still emitting.
+struct OpenLink<'a> {
+    range: Range<usize>,
+    kind: LinkType,
+    dest: CowStr<'a>,
+    embed: bool,
+    /// The furthest byte covered by the link text so far.
+    text_end: usize,
+}
+
+impl<'a> OpenLink<'a> {
+    fn new(range: Range<usize>, kind: LinkType, dest: CowStr<'a>, embed: bool) -> Self {
+        // Skip `[` or `![` so an empty text still starts inside the brackets.
+        let text_end = range.start + 1 + usize::from(embed);
+        Self {
+            range,
+            kind,
+            dest,
+            embed,
+            text_end,
+        }
+    }
+}
+
+/// A link with byte ranges, before conversion to UTF-16.
+struct FoundLink {
+    target: String,
+    range: Range<usize>,
+    destination: Range<usize>,
+    wiki: bool,
+    embed: bool,
+}
+
+/// Find the source range of a link's own destination, or skip the link.
+fn locate(source: &str, link: OpenLink<'_>) -> Option<FoundLink> {
+    let raw = &source[link.range.clone()];
+    let wiki = matches!(link.kind, LinkType::WikiLink { .. });
+    let (destination, target) = if wiki {
+        let inner = raw
+            .strip_prefix(if link.embed { "![[" } else { "[[" })?
+            .strip_suffix("]]")?;
+        let mut target = inner.split('|').next().unwrap_or_default();
+        if target.len() < inner.len() {
+            // Obsidian escapes the alias pipe as `\|` inside tables.
+            target = target.strip_suffix('\\').unwrap_or(target);
+        }
+        let at = 2 + usize::from(link.embed);
+        (at..at + target.len(), target.to_owned())
+    } else if link.kind == LinkType::Inline {
+        let range = inline_destination(raw, link.text_end - link.range.start, &link.dest)?;
+        (range, link.dest.into_string())
+    } else {
+        return None;
+    };
+    if target.is_empty() || target.contains(':') || target.starts_with("//") {
+        return None;
+    }
+    let base = link.range.start;
+    Some(FoundLink {
+        target,
+        destination: base + destination.start..base + destination.end,
+        range: link.range,
+        wiki,
+        embed: link.embed,
+    })
+}
+
+/// Locate the destination of an inline link whose text ends at or after `text_end`.
+///
+/// The parser reports only the whole link, so this reads the destination
+/// syntax after the closing bracket and then checks it against the parser.
+fn inline_destination(raw: &str, text_end: usize, dest: &str) -> Option<Range<usize>> {
+    // Text events cover escapes, code spans and nested links, so the first
+    // `](` after them normally closes the link text. A wikilink-shaped text
+    // such as `[![[a.png]]](b.md)` leaves a stray bracket first, so try the
+    // next few as well. Each attempt reparses the tail, hence the cap.
+    raw.get(text_end..)?
+        .match_indices("](")
+        .take(4)
+        .find_map(|(at, _)| destination_after(raw, text_end + at, dest))
+}
+
+/// The destination that follows the `]` at `close`, if the rest of `raw` is
+/// exactly one destination and title for `dest`.
+fn destination_after(raw: &str, close: usize, dest: &str) -> Option<Range<usize>> {
+    let tail = &raw[close + 1..];
+    let body = tail.strip_prefix('(')?;
+    let body = body.trim_start_matches([' ', '\t', '\n', '\r']);
+    let angle = body.starts_with('<');
+    let length = if angle {
+        angle_destination_len(&body[1..])?
+    } else {
+        bare_destination_len(body)
+    };
+    let start = raw.len() - body.len() + usize::from(angle);
+    let range = start..start + length;
+    // Confirm that the tail is one complete destination and title, and that
+    // the slice decodes to the parser's destination after escapes and entities.
+    if !is_inline_link_to(&format!("[x]{tail}"), dest) {
+        return None;
+    }
+    let slice = &raw[range.clone()];
+    if slice != dest {
+        let wrapped = if angle {
+            format!("[x](<{slice}>)")
+        } else {
+            format!("[x]({slice})")
+        };
+        if !is_inline_link_to(&wrapped, dest) {
+            return None;
+        }
+    }
+    Some(range)
+}
+
+/// Whether all of `text` is a single inline link to `dest`.
+fn is_inline_link_to(text: &str, dest: &str) -> bool {
+    matches!(
+        Parser::new(text).into_offset_iter().nth(1),
+        Some((
+            Event::Start(Tag::Link {
+                link_type: LinkType::Inline,
+                dest_url,
+                ..
+            }),
+            range,
+        )) if range == (0..text.len()) && dest_url.as_ref() == dest
+    )
+}
+
+/// Bytes up to the unescaped `>` that closes an angle-bracket destination.
+fn angle_destination_len(body: &str) -> Option<usize> {
+    let mut chars = body.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' => {
+                if chars
+                    .clone()
+                    .next()
+                    .is_some_and(|(_, n)| n.is_ascii_punctuation())
+                {
+                    chars.next();
+                }
+            }
+            '>' => return Some(i),
+            '<' | '\n' | '\r' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Bytes in a bare destination: up to whitespace, a control character or an
+/// unbalanced `)`, skipping escaped punctuation.
+fn bare_destination_len(body: &str) -> usize {
+    let mut depth = 0usize;
+    let mut chars = body.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' => {
+                if chars
+                    .clone()
+                    .next()
+                    .is_some_and(|(_, n)| n.is_ascii_punctuation())
+                {
+                    chars.next();
+                }
+            }
+            '(' => depth += 1,
+            ')' if depth == 0 => return i,
+            ')' => depth -= 1,
+            c if c == ' ' || c.is_ascii_control() => return i,
+            _ => {}
+        }
+    }
+    body.len()
+}
+
+/// Put links in document order, an outer link before the image inside it, and
+/// convert byte offsets to UTF-16 for Swift.
+fn to_utf16(source: &str, mut found: Vec<FoundLink>) -> Vec<NoteLink> {
+    found.sort_by_key(|link| link.range.start);
+    let mut offsets: Vec<usize> = found
+        .iter()
+        .flat_map(|l| {
+            [
+                l.range.start,
+                l.range.end,
+                l.destination.start,
+                l.destination.end,
+            ]
+        })
+        .collect();
+    offsets.sort_unstable();
+    offsets.dedup();
+    let mut units = Vec::with_capacity(offsets.len());
+    let (mut cursor, mut count) = (0, 0);
+    for &offset in &offsets {
+        count += source[cursor..offset].encode_utf16().count() as u64;
+        cursor = offset;
+        units.push(count);
+    }
+    let at = |offset: usize| units[offsets.partition_point(|&o| o < offset)];
+    found
+        .into_iter()
+        .map(|link| NoteLink {
+            start: at(link.range.start),
+            length: at(link.range.end) - at(link.range.start),
+            destination: at(link.destination.start),
+            destination_length: at(link.destination.end) - at(link.destination.start),
+            target: link.target,
+            wiki: link.wiki,
+            embed: link.embed,
+        })
+        .collect()
 }
 
 /// Resolve relative or vault paths and unique basenames. Never leave the vault.

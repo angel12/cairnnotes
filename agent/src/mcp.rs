@@ -1,5 +1,7 @@
 use cairn_agent::retrieval::{Query, Results, Retriever};
-use cairn_agent::{Grant, Matches, Note, Receipt, Vault};
+use cairn_agent::{
+    Grant, Matches, NotePage, PAGE_DEFAULT, PAGE_MAX, READ_DEFAULT, READ_MAX, Receipt, Vault,
+};
 use rmcp::{
     Json, ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -10,15 +12,58 @@ use std::sync::{Arc, Mutex};
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct Page {
+    /// Number of paths to skip, such as a previous result's next_offset. Defaults to 0.
+    offset: Option<usize>,
+    /// Maximum paths to return, 1 to 1000. Defaults to 200.
+    limit: Option<usize>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct Target {
-    /// Exact relative .md path returned by note_list or note_search.
+    /// Relative .md path returned by note_list or note_search.
     path: String,
+    /// Number of paths to skip, such as a previous result's next_offset. Defaults to 0.
+    offset: Option<usize>,
+    /// Maximum paths to return, 1 to 1000. Defaults to 200.
+    limit: Option<usize>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ReadInput {
+    /// Relative .md path returned by note_list or note_search.
+    path: String,
+    /// Byte offset to start from, such as a previous result's next_offset. Defaults to 0.
+    offset: Option<usize>,
+    /// Maximum bytes to return, 1 to 1048576. Defaults to 65536.
+    limit: Option<usize>,
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Search {
     query: String,
+    /// Number of paths to skip, such as a previous result's next_offset. Defaults to 0.
+    offset: Option<usize>,
+    /// Maximum paths to return, 1 to 1000. Defaults to 200.
+    limit: Option<usize>,
+}
+
+/// Apply a list tool's paging, with a default and maximum page size.
+fn page(
+    offset: Option<usize>,
+    limit: Option<usize>,
+    list: impl FnOnce(&Vault) -> std::io::Result<Matches>,
+) -> impl FnOnce(&Vault) -> std::io::Result<Matches> {
+    move |vault| {
+        let limit = limit.unwrap_or(PAGE_DEFAULT);
+        if !(1..=PAGE_MAX).contains(&limit) {
+            return Err(std::io::Error::other("limit must be between 1 and 1000"));
+        }
+        list(vault)?.page(offset.unwrap_or(0), Some(limit))
+    }
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -55,6 +100,16 @@ struct Related {
     limit: Option<usize>,
 }
 
+/// A tool result, with replica freshness when reading a headless replica.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+struct Read<T> {
+    #[serde(flatten)]
+    result: T,
+    /// Installed snapshot and age of the last completed pull. Only for replicas.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replica: Option<crate::sync::Freshness>,
+}
+
 struct Server {
     retrieval: Arc<Mutex<Retriever>>,
     replica: bool,
@@ -78,7 +133,7 @@ impl Server {
     async fn propose_create(
         &self,
         Parameters(input): Parameters<Create>,
-    ) -> Result<Json<Receipt>, String> {
+    ) -> Result<Json<Read<Receipt>>, String> {
         let grant = self.grant.clone().ok_or("no grant")?;
         self.run(move |v| grant.propose(v, &input.path, &input.text, None))
             .await
@@ -89,25 +144,31 @@ impl Server {
     async fn propose_append(
         &self,
         Parameters(input): Parameters<Append>,
-    ) -> Result<Json<Receipt>, String> {
+    ) -> Result<Json<Read<Receipt>>, String> {
         let grant = self.grant.clone().ok_or("no grant")?;
         self.run(move |v| grant.propose(v, &input.path, &input.text, Some(&input.revision)))
             .await
     }
 
-    /// List visible Markdown paths in the selected vault.
+    /// List visible Markdown paths in the selected vault, one page at a time.
     #[tool]
-    async fn note_list(&self) -> Result<Json<Matches>, String> {
-        self.run(Vault::list).await
+    async fn note_list(
+        &self,
+        Parameters(input): Parameters<Page>,
+    ) -> Result<Json<Read<Matches>>, String> {
+        self.run(page(input.offset, input.limit, Vault::list)).await
     }
 
-    /// Match a case-insensitive literal phrase in paths and saved Markdown.
+    /// Match a case-insensitive literal phrase in paths and saved Markdown, one page at a time.
     #[tool]
     async fn note_search(
         &self,
         Parameters(input): Parameters<Search>,
-    ) -> Result<Json<Matches>, String> {
-        self.run(move |v| v.search(&input.query)).await
+    ) -> Result<Json<Read<Matches>>, String> {
+        self.run(page(input.offset, input.limit, move |v| {
+            v.search(&input.query)
+        }))
+        .await
     }
 
     /// Rank passages with citations. Mode is hybrid with a local model or keyword without one.
@@ -115,7 +176,7 @@ impl Server {
     async fn note_retrieve(
         &self,
         Parameters(input): Parameters<Retrieve>,
-    ) -> Result<Json<Results>, String> {
+    ) -> Result<Json<Read<Results>>, String> {
         self.rank(move |r, v| r.search(v, Query::Text(&input.query), input.limit.unwrap_or(5)))
             .await
     }
@@ -125,39 +186,61 @@ impl Server {
     async fn related_notes(
         &self,
         Parameters(input): Parameters<Related>,
-    ) -> Result<Json<Results>, String> {
+    ) -> Result<Json<Read<Results>>, String> {
         self.rank(move |r, v| r.search(v, Query::Related(&input.path), input.limit.unwrap_or(5)))
             .await
     }
 
-    /// Read one saved UTF-8 Markdown note.
+    /// Read part of one saved UTF-8 Markdown note, 64 KiB by default. Continue from
+    /// next_offset while it is present.
     #[tool]
-    async fn note_read(&self, Parameters(input): Parameters<Target>) -> Result<Json<Note>, String> {
-        self.run(move |v| v.read(&input.path)).await
+    async fn note_read(
+        &self,
+        Parameters(input): Parameters<ReadInput>,
+    ) -> Result<Json<Read<NotePage>>, String> {
+        self.run(move |v| {
+            let limit = input.limit.unwrap_or(READ_DEFAULT);
+            if !(1..=READ_MAX).contains(&limit) {
+                return Err(std::io::Error::other("limit must be between 1 and 1048576"));
+            }
+            v.read(&input.path)?
+                .page(input.offset.unwrap_or(0), Some(limit))
+        })
+        .await
     }
 
-    /// List paths containing unchecked Markdown tasks.
+    /// List paths containing unchecked Markdown tasks, one page at a time.
     #[tool]
-    async fn tasks_list(&self) -> Result<Json<Matches>, String> {
-        self.run(Vault::open_tasks).await
+    async fn tasks_list(
+        &self,
+        Parameters(input): Parameters<Page>,
+    ) -> Result<Json<Read<Matches>>, String> {
+        self.run(page(input.offset, input.limit, Vault::open_tasks))
+            .await
     }
 
-    /// List notes linking to the specified path.
+    /// List notes linking to the specified path, one page at a time.
     #[tool]
     async fn backlinks(
         &self,
         Parameters(input): Parameters<Target>,
-    ) -> Result<Json<Matches>, String> {
-        self.run(move |v| v.backlinks(&input.path)).await
+    ) -> Result<Json<Read<Matches>>, String> {
+        self.run(page(input.offset, input.limit, move |v| {
+            v.backlinks(&input.path)
+        }))
+        .await
     }
 
-    /// List resolved Markdown destinations of this note's links.
+    /// List resolved Markdown destinations of this note's links, one page at a time.
     #[tool]
     async fn outgoing_links(
         &self,
         Parameters(input): Parameters<Target>,
-    ) -> Result<Json<Matches>, String> {
-        self.run(move |v| v.links(&input.path)).await
+    ) -> Result<Json<Read<Matches>>, String> {
+        self.run(page(input.offset, input.limit, move |v| {
+            v.links(&input.path)
+        }))
+        .await
     }
 }
 
@@ -165,7 +248,7 @@ impl Server {
     async fn rank(
         &self,
         search: impl FnOnce(&mut Retriever, &Vault) -> std::io::Result<Results> + Send + 'static,
-    ) -> Result<Json<Results>, String> {
+    ) -> Result<Json<Read<Results>>, String> {
         let retrieval = Arc::clone(&self.retrieval);
         self.run(move |vault| {
             let mut retriever = retrieval
@@ -178,7 +261,7 @@ impl Server {
     async fn run<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&Vault) -> std::io::Result<T> + Send + 'static,
-    ) -> Result<Json<T>, String> {
+    ) -> Result<Json<Read<T>>, String> {
         let replica = self.replica;
         let vault = Arc::clone(&self.vault);
         let grant = self.grant.clone();
@@ -191,7 +274,8 @@ impl Server {
             if let Some(grant) = &grant {
                 grant.check()?;
             }
-            Ok::<_, std::io::Error>(result)
+            let replica = view.as_ref().map(|(root, _)| crate::sync::freshness(root));
+            Ok::<_, std::io::Error>(Read { result, replica })
         })
         .await
         .map_err(|e| e.to_string())?
@@ -227,4 +311,33 @@ pub async fn serve(
         .waiting()
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_tools_keep_their_fields_and_add_replica_freshness() {
+        for tool in Server::tool_router().list_all() {
+            let schema = tool.output_schema.expect("structured output");
+            let text = serde_json::to_string(&schema).unwrap();
+            assert!(text.contains("\"replica\""), "{}: {text}", tool.name);
+            if tool.name == "note_list" {
+                assert!(
+                    text.contains("\"paths\"") && text.contains("age_seconds"),
+                    "{text}"
+                );
+            }
+            assert_eq!(schema.get("type").and_then(|t| t.as_str()), Some("object"));
+        }
+        let read = Read {
+            result: Matches::default(),
+            replica: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&read).unwrap(),
+            serde_json::json!({"paths": [], "warnings": []})
+        );
+    }
 }

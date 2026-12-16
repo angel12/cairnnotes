@@ -17,7 +17,7 @@ Deleting any `ops` row would break fresh pairing, existing cursors or the curren
 
 - A client that follows this contract sends `X-Cairn-Retention: 1` on snapshot and live-room requests.
 - Authorized snapshot and live-room responses carry `X-Cairn-Retention: 1`.
-- For each credential (the SHA-256 of the bearer token), the server records first and last use and the last time it advertised the capability. It also records the highest sequence the credential confirmed with `GET next/{cursor}`, which is the cursor's own sequence. `cairn-server admin access list` shows these values.
+- For each credential (the SHA-256 of the bearer token), the server records first and last use and the last time it advertised the capability. It also records the highest sequence the credential confirmed with `GET next/{cursor}`, which is the cursor's own sequence. While a credential is still downloading, the server writes that cursor only every 256 operations (or when `last_seen` is a minute old); it always writes it when the credential reaches the end of the log. A lagging cursor only delays pruning. `cairn-server admin access list` shows these values.
 
 Snapshot pruning stays blocked while any of the following holds:
 
