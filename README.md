@@ -103,3 +103,9 @@ App-hosted tests use `@testable import`, so they run in the Debug configuration;
 Run `./scripts/native.sh` for Mac tests or `./scripts/roundtrip.sh <simulator-UDID>` for paired Mac and mobile app-hosted tests. The latter starts the sample relay and a separate SQLite server, tests encrypted note and image exchange, and prints the output directory. Run `python3 scripts/obsidian.py build/roundtrip.<id>/Vault` to check the merged note. Add `--daily` to include seven generated daily notes from the same run.
 
 See the [roadmap](docs/roadmap.md), [architecture](docs/architecture.md) and [Phase 0 experiments](docs/phase-zero.md).
+
+## License and security
+
+Cairn is licensed under the [Apache License 2.0](LICENSE). The server web console includes Kazuhiko Arase's QR Code Generator under the MIT license. Its notice is at the top of `server/web/qrcode.js`.
+
+To report a vulnerability, follow the [security policy](SECURITY.md).
