@@ -79,6 +79,8 @@ def run(root):
             for email in [member["email"], "nobody@example.org"]:
                 native(url, "signin", expected=status, email=email, **fields)
         native(url, "me", expected=401)
+        # Unauthenticated command names are client-chosen and never recorded.
+        native(url, "evil-label-" + "x" * 40, "not-a-session", expected=401)
 
         first = native(url, "signin", label="Reader iPhone", platform="iOS", **member)
         assert first["user"]["id"] == uid and "password" not in json.dumps(first)
@@ -169,14 +171,19 @@ def run(root):
         assert call(url, f"/v1/shares/{spare}/next/start", other)[0] in (200, 204)
 
     with sqlite3.connect(root / "db") as db:
-        events = db.execute("SELECT action,actor,share,status FROM audit_v1").fetchall()
+        events = db.execute("SELECT action,actor,share,status FROM audit_v1 UNION ALL "
+                            "SELECT action,actor,share,status FROM audit_denials_v1").fetchall()
+        refusals = {a for a, _, _, s in db.execute(
+            "SELECT action,actor,share,status FROM audit_denials_v1").fetchall()}
         stored = "\n".join(map(str, db.execute(
             "SELECT * FROM identity_sessions_v1 UNION ALL SELECT hash,session,at,0,0,0,0,0,0,0,0,0 "
             "FROM identity_spent_v1").fetchall()))
     actions = {(a, s) for a, _, _, s in events}
     assert {("account.signin", 401), ("account.signin", 200), ("account.refresh", 200),
             ("account.refresh_reuse", 401), ("account.revoke", 200), ("account.link", 409),
-            ("console.revokeSession", 200)} <= actions, actions
+            ("console.revokeSession", 200), ("account.unauthenticated", 401)} <= actions, actions
+    assert not any("evil-label" in a for a, *_ in events), events
+    assert "account.signin" in refusals, "refused sign-ins live in the denial log"
     dump = (root / "log").read_text() + json.dumps(events) + stored
     for value in secrets_seen + [member["email"], admin["email"]]:
         assert value not in dump, "secret or email leaked into logs, audit or storage"

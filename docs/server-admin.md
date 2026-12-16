@@ -119,7 +119,7 @@ Private grants are issued with `deploy/pair.py` on the administrator machine. Ow
 
 - It needs at least 8 leading hex digits of the token hash shown by `access list`, and it refuses ambiguous matches.
 - It refuses a shared folder's owner grant unless you pass `--allow-owner-lockout`, because that locks out every member.
-- It writes the new file atomically with the old file's owner and mode, validates it exactly as the server does, and keeps the previous file as `grants.json.<time>.bak`.
+- It writes the new file atomically with the old file's owner and mode, validates it exactly as the server does, and keeps the previous file as `grants.json.<time>.bak`. The five newest of these copies are kept (console share creation rewrites the file too); older ones are deleted. A failed or abandoned rewrite leaves no `.bak` or temporary file behind.
 - The server applies the change on the next request.
 
 Afterwards also run `python3 deploy/pair.py revoke <device>` on the administrator machine. Otherwise a later `pair.py export` restores the grant. In Compose the grants directory is read-only inside the container, so run `revoke` on the host against `deploy/config/grants.json`, using `sudo` so the file keeps UID 10001.

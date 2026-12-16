@@ -180,3 +180,50 @@ fn routes_are_classified_with_bounded_labels() {
     assert_eq!(name("/ops/v1/audit"), ("monitor", None));
     assert_eq!(name("/../../etc"), ("other", None));
 }
+
+#[test]
+fn denials_never_evict_other_audit_events() {
+    let db = store();
+    audit(&db, "console.revoke", Some("admin"), Some(A), 200).unwrap();
+    db.execute(
+        "INSERT INTO members_v1(share,id,label,role,expires,wrapped) VALUES(?1,'m','l','viewer',0,'w')",
+        [A],
+    )
+    .unwrap();
+    for status in [401, 403, 429] {
+        for _ in 0..(DENIALS_KEEP + 300) / 3 {
+            audit(&db, "http.ops.put", Some("stranger"), Some(A), status).unwrap();
+        }
+    }
+    let count = |table: &str| -> i64 {
+        db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(
+        count("audit_v1"),
+        2,
+        "authenticated events survive the flood"
+    );
+    assert!(count("audit_denials_v1") <= DENIALS_KEEP + 256);
+    // Readers see both logs merged, newest first, with the same row shape.
+    let rows = recent_audit(&db, AUDIT_MAX, Some(A)).unwrap();
+    let actions: std::collections::BTreeSet<&str> =
+        rows.iter().map(|r| r["action"].as_str().unwrap()).collect();
+    assert!(actions.contains("http.ops.put"));
+    let all = recent_audit(&db, DENIALS_KEEP * 2, Some(A)).unwrap();
+    assert!(all.iter().any(|r| r["action"] == "console.revoke"));
+    assert!(all.iter().any(|r| r["action"] == "member.add"));
+    assert_eq!(
+        storage(&db).unwrap().audit_rows,
+        count("audit_v1") + count("audit_denials_v1")
+    );
+}
+
+#[test]
+fn denial_audit_queue_is_bounded() {
+    let held: Vec<_> = std::iter::from_fn(enqueue).take(AUDIT_QUEUE + 5).collect();
+    assert_eq!(held.len(), AUDIT_QUEUE);
+    assert!(enqueue().is_none());
+    drop(held);
+    assert!(enqueue().is_some());
+}
