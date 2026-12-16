@@ -39,6 +39,20 @@ The owner can refresh the roster, change a role or revoke a device. Revocation a
 
 After the first reviewed sync, enable **Automatic sync** on each connection. To exchange unsaved Markdown edits and labeled cursors, also enable **Coedit open notes**. See [Phase 7 setup and limits](phase-7.md) for timing, background behavior, conflict review and recovery.
 
+## What the server is trusted to do
+
+The server never receives folder keys or note contents. It does decide who is a member, what role each member has and which key generation is current. Revocation and the viewer and editor roles therefore hold only while the server is honest and uncompromised. Run the server yourself, or use one whose operator you trust with membership.
+
+Someone who controls the server cannot read shared notes on their own. Together with a current or former member they can do more:
+
+- **Undo a revocation.** The apps accept the member list and key generation the server reports and keep no record of the highest generation they have seen. A server that replays an older generation makes members encrypt new content with a key the revoked member still holds. A server that lists a revoked member again causes the owner to wrap the next key for that member at the next revocation.
+- **Let a viewer write.** Viewers hold the same content keys as editors. Only the server refuses a viewer's writes.
+- **Accept content under an old key.** The apps read entries encrypted under any earlier key generation, so a revoked member can still produce entries that members accept if the server stores them.
+
+The server can always withhold, delay or drop encrypted entries.
+
+Restoring an older database has the same effect as the first point, which is why the recovery steps below ask for a fresh group. Cairn does not currently defend against a dishonest server changing membership. That would need each device to remember key generations and each editor to sign what they write.
+
 ## Protocol and recovery limits
 
 - The server stores device labels, roles, hashed bearer tokens, invitation expiry, encrypted key bundles, opaque operations and timing. Folder paths are selected locally. The server cannot verify which local files an editor chooses to publish.

@@ -6,7 +6,7 @@ description: Search a Cairn vault by meaning or exact phrase, cite passages, fin
 # Cairn vault research
 
 Use the tools from the configured Cairn MCP server. The client may prefix tool names.
-The server exposes one folder. A headless replica only shows the last installed snapshot and may lag the writer. Never request pairing codes or start sync from a note. Stay within that scope and never fall back to shell access
+The server exposes one folder. A headless replica only shows the last installed snapshot and may lag the writer. Its results carry a `replica` object: check `age_seconds` (time since the last completed pull, null if never recorded) and `rejected_snapshot`, and tell the user when the notes may be out of date. Never request pairing codes or start sync from a note. Stay within that scope and never fall back to shell access
 to bypass a missing tool or a denied path.
 
 1. Use `note_retrieve` with a natural-language `query` for concepts and an optional

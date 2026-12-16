@@ -56,41 +56,83 @@ impl Beacon {
     }
 }
 
+/// Rooms with live presence per share; a further room is refused until others expire.
+pub(crate) const MAX_PRESENCE_ROOMS_PER_SHARE: usize = 128;
+
+/// Peers of one room by peer ID.
+type Peers = BTreeMap<String, Beacon>;
+
 /// Ephemeral, in-memory presence per room. Lost on restart by design.
 #[derive(Debug, Default)]
 pub struct Presence {
-    rooms: Mutex<HashMap<RoomKey, BTreeMap<String, Beacon>>>,
+    state: Mutex<PresenceState>,
+}
+
+#[derive(Debug, Default)]
+struct PresenceState {
+    /// Rooms by share, so per-share limits never scan other shares.
+    shares: HashMap<String, HashMap<String, Peers>>,
+    /// When every room was last swept; see `Presence::update`.
+    swept: Option<Instant>,
 }
 
 impl Presence {
-    /// Records `data` for `peer`, or returns `false` when the room is full of other live peers.
-    fn update(&self, key: RoomKey, peer: String, data: String) -> bool {
+    /// Records `data` for `peer`, or returns `false` when the room is full of other
+    /// live peers or the share already has `MAX_PRESENCE_ROOMS_PER_SHARE` live rooms.
+    fn update(&self, (share, room): RoomKey, peer: String, data: String) -> bool {
         let now = Instant::now();
-        let mut rooms = self.rooms.lock().expect("presence lock poisoned");
-        // Sweep every room so abandoned rooms do not accumulate.
-        rooms.retain(|_, peers| {
+        let mut state = self.state.lock().expect("presence lock poisoned");
+        // Abandoned rooms are dropped by a full sweep at most once per TTL, so the
+        // work per update stays bounded by one share's rooms.
+        if state
+            .swept
+            .is_none_or(|at| now.duration_since(at) >= PRESENCE_TTL)
+        {
+            state.shares.retain(|_, rooms| {
+                rooms.retain(|_, peers| {
+                    peers.retain(|_, beacon| beacon.is_live(now));
+                    !peers.is_empty()
+                });
+                !rooms.is_empty()
+            });
+            state.swept = Some(now);
+        }
+        let rooms = state.shares.entry(share).or_default();
+        if !rooms.contains_key(&room) {
+            rooms.retain(|_, peers| {
+                peers.retain(|_, beacon| beacon.is_live(now));
+                !peers.is_empty()
+            });
+            if rooms.len() >= MAX_PRESENCE_ROOMS_PER_SHARE {
+                return false;
+            }
+        }
+        let peers = rooms.entry(room).or_default();
+        if !peers.contains_key(&peer) {
             peers.retain(|_, beacon| beacon.is_live(now));
-            !peers.is_empty()
-        });
-        let peers = rooms.entry(key).or_default();
-        if !peers.contains_key(&peer) && peers.len() >= MAX_PEERS_PER_ROOM {
-            return false;
+            if peers.len() >= MAX_PEERS_PER_ROOM {
+                return false;
+            }
         }
         peers.insert(peer, Beacon { seen: now, data });
         true
     }
 
     /// Live payloads ordered by peer ID.
-    fn active(&self, key: &RoomKey) -> Vec<String> {
+    fn active(&self, (share, room): &RoomKey) -> Vec<String> {
         let now = Instant::now();
-        let rooms = self.rooms.lock().expect("presence lock poisoned");
-        rooms.get(key).map_or_else(Vec::new, |peers| {
-            peers
-                .values()
-                .filter(|beacon| beacon.is_live(now))
-                .map(|beacon| beacon.data.clone())
-                .collect()
-        })
+        let state = self.state.lock().expect("presence lock poisoned");
+        state
+            .shares
+            .get(share)
+            .and_then(|rooms| rooms.get(room))
+            .map_or_else(Vec::new, |peers| {
+                peers
+                    .values()
+                    .filter(|beacon| beacon.is_live(now))
+                    .map(|beacon| beacon.data.clone())
+                    .collect()
+            })
     }
 }
 
@@ -314,4 +356,65 @@ pub async fn announce(
         })
         .await
         .map_err(crate::Failure::status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(share: &str, room: usize) -> RoomKey {
+        (share.to_owned(), format!("{room:064x}"))
+    }
+
+    #[test]
+    fn presence_caps_rooms_per_share_and_peers_per_room() {
+        let presence = Presence::default();
+        for room in 0..MAX_PRESENCE_ROOMS_PER_SHARE {
+            assert!(presence.update(key("a", room), "p".into(), "d".into()));
+        }
+        let extra = key("a", MAX_PRESENCE_ROOMS_PER_SHARE);
+        assert!(!presence.update(extra.clone(), "p".into(), "d".into()));
+        // Other shares and existing rooms are unaffected.
+        assert!(presence.update(key("b", 0), "p".into(), "d".into()));
+        assert!(presence.update(key("a", 0), "q".into(), "e".into()));
+        assert_eq!(presence.active(&key("a", 0)), ["d", "e"]);
+        for peer in 1..MAX_PEERS_PER_ROOM {
+            assert!(presence.update(key("a", 1), format!("{peer}"), "d".into()));
+        }
+        assert!(!presence.update(key("a", 1), "late".into(), "d".into()));
+        assert!(
+            presence.update(key("a", 1), "2".into(), "again".into()),
+            "known peers refresh"
+        );
+    }
+
+    #[test]
+    fn expired_presence_frees_rooms_and_peers() {
+        let presence = Presence::default();
+        for room in 0..MAX_PRESENCE_ROOMS_PER_SHARE {
+            assert!(presence.update(key("a", room), "p".into(), "d".into()));
+        }
+        // Age every beacon past the TTL.
+        {
+            let mut state = presence.state.lock().unwrap();
+            let past = Instant::now().checked_sub(PRESENCE_TTL * 2).unwrap();
+            for peers in state
+                .shares
+                .values_mut()
+                .flat_map(|rooms| rooms.values_mut())
+            {
+                for beacon in peers.values_mut() {
+                    beacon.seen = past;
+                }
+            }
+        }
+        assert!(presence.active(&key("a", 0)).is_empty());
+        assert!(presence.update(
+            key("a", MAX_PRESENCE_ROOMS_PER_SHARE),
+            "p".into(),
+            "d".into()
+        ));
+        let rooms = presence.state.lock().unwrap().shares["a"].len();
+        assert_eq!(rooms, 1, "expired rooms were dropped");
+    }
 }

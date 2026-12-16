@@ -89,10 +89,14 @@ enum AccessCommand {
         /// grants.json to rewrite atomically.
         #[arg(long)]
         grants: PathBuf,
+        /// SQLite database path. Needed to revoke a paired device, and deletes the
+        /// devices a revoked grant paired.
+        #[arg(long)]
+        db: Option<PathBuf>,
         /// Share ID of the grant.
         #[arg(long)]
         share: String,
-        /// At least 8 leading hex digits of the grant's token hash.
+        /// At least 8 leading hex digits of the grant's token hash or paired device hash.
         #[arg(long)]
         token_hash: String,
         /// Allow revoking a shared folder's owner, which locks out every member.
@@ -122,6 +126,21 @@ enum BackupCommand {
     Verify {
         /// The backup's .sqlite file.
         file: PathBuf,
+    },
+    /// Remove old backups that the newest verified backup makes redundant.
+    ///
+    /// Keeps the --keep newest backups, every pinned backup (those taken by retention
+    /// and purges) and every older backup holding data the newest one lacks.
+    Prune {
+        /// Backup directory.
+        #[arg(long)]
+        dir: PathBuf,
+        /// Number of newest backups always kept.
+        #[arg(long, default_value_t = backup::DEFAULT_KEEP)]
+        keep: usize,
+        /// Actually delete. Without it, only report what would be removed.
+        #[arg(long)]
+        apply: bool,
     },
 }
 
@@ -211,12 +230,14 @@ pub fn main(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<()> {
         }
         Command::Access(AccessCommand::Revoke {
             grants,
+            db,
             share,
             token_hash,
             allow_owner_lockout,
             apply,
         }) => access::revoke(
             &grants,
+            db.as_deref().map(open).transpose()?.as_ref(),
             &share,
             &token_hash,
             if allow_owner_lockout {
@@ -239,6 +260,28 @@ pub fn main(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<()> {
                 manifest.summary.rooms.len(),
                 format_time(Some(manifest.created_at))
             );
+            Ok(())
+        }
+        Command::Backup(BackupCommand::Prune { dir, keep, apply }) => {
+            let mode = Mode::from_apply(apply);
+            let pruned = backup::prune(&dir, keep, mode)?;
+            let verb = if mode == Mode::Apply {
+                "Removed"
+            } else {
+                "Would remove"
+            };
+            for path in &pruned.removed {
+                println!("{verb} {}", path.display());
+            }
+            for path in &pruned.orphans {
+                println!("{verb} leftover {}", path.display());
+            }
+            for (path, reason) in &pruned.kept {
+                println!("Keep {} ({reason})", path.display());
+            }
+            if mode == Mode::DryRun {
+                println!("Dry run: nothing removed. Add --apply to prune.");
+            }
             Ok(())
         }
         Command::Retention(RetentionCommand::Policy) => {

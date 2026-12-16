@@ -183,8 +183,13 @@ def main():
     parser.add_argument("--max-bytes", type=int, default=4096)
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--max-p95-ms", type=float)
-    parser.add_argument("--keep", type=Path, help="keep the temporary store in this directory")
+    parser.add_argument("--keep", type=Path, metavar="DIR",
+                        help="keep the store in DIR, which must be new or empty")
     args = parser.parse_args()
+    # The test writes cairn.sqlite and grants.json, the names a restored store uses.
+    if args.keep and args.keep.exists() and (not args.keep.is_dir() or any(args.keep.iterdir())):
+        parser.error(f"--keep {args.keep} must be a new or empty directory; "
+                     "it would replace cairn.sqlite and grants.json there")
     binary = os.environ.get("CAIRN_SERVER", "target/debug/cairn-server")
     metrics_token = secrets.token_hex(32)
     with tempfile.TemporaryDirectory() as tmp:
@@ -195,7 +200,6 @@ def main():
         (root / "grants.json").write_text(json.dumps([
             {"share": s, "token_hash": hashlib.sha256(t.encode()).hexdigest(), "write": True}
             for s, t in shares]))
-        (root / "cairn.sqlite").unlink(missing_ok=True)
         env = dict(os.environ, CAIRN_PORT="0", CAIRN_WEB_ORIGIN="", CAIRN_METRICS_TOKEN=metrics_token)
         with subprocess.Popen([binary, root / "cairn.sqlite", root / "grants.json"], env=env,
                               text=True, stdout=subprocess.PIPE) as proc:

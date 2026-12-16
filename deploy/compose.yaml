@@ -4,6 +4,9 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
     restart: unless-stopped
+    # A minimal init forwards SIGTERM from `docker compose stop` to the server, which
+    # finishes open requests and exits instead of being killed mid-transaction.
+    init: true
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
@@ -14,11 +17,17 @@ services:
       CAIRN_QUOTAS: ${CAIRN_QUOTAS:-}
       CAIRN_WEB_ORIGIN: ${CAIRN_WEB_ORIGIN:-}
       CAIRN_WEB_BOOTSTRAP: ${CAIRN_WEB_BOOTSTRAP:-}
+      # Console backups go to their own volume, not the database volume.
+      CAIRN_WEB_BACKUPS: /backups
+      CAIRN_WEB_BACKUP_KEEP: ${CAIRN_WEB_BACKUP_KEEP:-}
     # SQLite needs scratch space for `cairn-server admin compact` (VACUUM).
     tmpfs:
       - /tmp
     volumes:
       - data:/data
+      # Replace with a bind mount on another disk, e.g. /mnt/backup/cairn:/backups,
+      # owned by UID 10001 with mode 0700, so losing one disk keeps the other.
+      - backups:/backups
       # grants.json must be mode 0600 and owned by UID 10001; the server
       # refuses to start if it is readable by group or others.
       - ./config:/run/cairn:ro
@@ -59,4 +68,5 @@ services:
         condition: service_healthy
 volumes:
   data:
+  backups:
   certificates:

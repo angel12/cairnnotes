@@ -74,7 +74,7 @@ async function request(url, body, headers, method = body ? "POST" : "GET") {
         403: "Access denied. Check your credentials and permissions.",
         409: "This change conflicts with existing data. Refresh and check your changes.",
         412: "Membership changed. Refresh before trying again.",
-        429: "Too many attempts. Wait a minute and try again.",
+        429: "Too many attempts. Wait up to 15 minutes and try again.",
         503: "Server is busy. Try again shortly.",
       }[r.status] ||
         "Operation failed. Check the server logs and file permissions.",
@@ -363,7 +363,9 @@ function shareDetail(s) {
     const u = account(d.user);
     return [
       esc(d.label || d.source) +
-        sub(d.hash?.slice(0, 16) || "Expires " + date(d.expires)),
+        sub(d.hash
+          ? d.hash.slice(0, 16) + (d.expires ? " · Unused until " + date(d.expires) : "")
+          : "Expires " + date(d.expires)),
       badge(d.source === "owner" ? "owner" : d.role),
       !d.hash
         ? "Pending"
@@ -1063,13 +1065,27 @@ async function act(action, id, f, submit) {
           id === data.me.id ? "Change password" : "Reset password",
           form(
             action,
-            `<p>Sign ${esc(u.name)} out of all web sessions.</p>` + pass(),
+            `<p>Sign ${esc(u.name)} out of all web sessions.</p>` +
+              (id === data.me.id
+                ? field(
+                    "current",
+                    "Current password",
+                    "password",
+                    "",
+                    "autocomplete=current-password",
+                  )
+                : "") +
+              pass(),
             "Save password",
             "primary",
             id,
           ),
         );
-      await api(action, { id, password: f.password });
+      await api(action, {
+        id,
+        password: f.password,
+        ...(id === data.me.id ? { current: f.current } : {}),
+      });
       break;
     case "delete":
       return deleteAccount(id, submit);
@@ -1244,7 +1260,8 @@ async function act(action, id, f, submit) {
       const graphic = qr.createSvgTag({cellSize: 4, title: "Whole-vault pairing QR code"});
       await request("/v1/shares/" + device.share + "/private-devices/" + await digest(device.token),
         null, {Authorization: "Bearer " + parent.token}, "PUT");
-      showCode(device, "Scan in Cairn or transfer the code privately. It grants read and write access to this vault.",
+      showCode(device, "Scan in Cairn or transfer the code privately. It grants read and write access to this vault. " +
+        "Use it within 24 hours: an unused code then stops working.",
         '<div class="pairing-qr">' + graphic + '</div>');
       return refresh();
     }

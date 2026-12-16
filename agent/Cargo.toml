@@ -2,12 +2,16 @@
 name = "cairn-agent"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 publish = false
 
 [[bin]]
 name = "cairn"
 path = "src/main.rs"
 doc = false
+
+[lints]
+workspace = true
 
 [dependencies]
 anyhow = "1"

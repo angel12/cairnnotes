@@ -9,10 +9,30 @@
 #       Backs up a live store, restores the backup into <work-dir>/restored, starts a
 #       server on the restored copy and checks /healthz. Never touches the source.
 #
-# CAIRN_SERVER overrides the binary (default target/debug/cairn-server).
+# CAIRN_SERVER overrides the binary (default target/debug/cairn-server, or
+# cairn-server on PATH when there is no debug build).
 set -euo pipefail
-SERVER=${CAIRN_SERVER:-target/debug/cairn-server}
+if [ -n "${CAIRN_SERVER:-}" ]; then
+  SERVER=$CAIRN_SERVER
+elif [ -x target/debug/cairn-server ]; then
+  SERVER=target/debug/cairn-server
+else
+  SERVER=$(command -v cairn-server || echo target/debug/cairn-server)
+fi
 umask 077
+
+# The drill's throwaway server, stopped on every exit path (die exits the shell,
+# so a RETURN trap would never run).
+server_pid=""
+cleanup() {
+  if [ -n "$server_pid" ]; then
+    kill "$server_pid" 2>/dev/null || true
+    wait "$server_pid" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 die() { echo "error: $*" >&2; exit 1; }
 [ -x "$SERVER" ] || die "no server binary at $SERVER (run cargo build -p cairn-server)"
@@ -55,9 +75,8 @@ drill() {
   local backup=${out#Verified backup: }
   restore "$backup" "$work/restored"
   local log="$work/server.log"
-  CAIRN_PORT=0 CAIRN_WEB_ORIGIN= "$SERVER" "$work/restored/cairn.sqlite" "$work/restored/grants.json" >"$log" 2>&1 &
-  local pid=$!
-  trap 'kill $pid 2>/dev/null || true' RETURN
+  CAIRN_PORT=0 CAIRN_WEB_ORIGIN="" "$SERVER" "$work/restored/cairn.sqlite" "$work/restored/grants.json" >"$log" 2>&1 &
+  server_pid=$!
   local url=""
   for _ in $(seq 50); do
     url=$(head -n1 "$log" 2>/dev/null | grep -o 'http://[^ ]*' || true)
@@ -68,6 +87,8 @@ drill() {
   local health; health=$(curl -fsS "$url/healthz") || die "restored server is unhealthy"
   [ "$health" = "ok" ] || die "unexpected health answer: $health"
   echo "Drill passed: restored server at $url is healthy"
+  cleanup
+  server_pid=""
 }
 
 case "${1:-}" in

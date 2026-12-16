@@ -4,7 +4,8 @@
 //! these entry points may panic, hang or allocate without bound on hostile
 //! input. Raise PROPTEST_CASES to search harder (CI uses a larger value).
 use cairn::{
-    BaseInput, base_table, base_views, edit, index_note, markdown_spans, markdown_tables, merge,
+    BaseInput, CanvasChange, base_table, base_views, edit, edit_canvas, index_note, inspect_canvas,
+    live_anchor, live_delta, live_offset, live_seed, markdown_spans, markdown_tables, merge,
     merge_markdown, note_links, resolve, resolve_asset,
 };
 use proptest::prelude::*;
@@ -119,6 +120,95 @@ proptest! {
             bytes[i] = value;
         }
         let _ = merge(&seed.bytes, &bytes);
+    }
+
+    #[test]
+    fn live_cursors_reject_or_accept_arbitrary_bytes(
+        state in prop::collection::vec(any::<u8>(), 0..512),
+        anchor in prop::collection::vec(any::<u8>(), 0..64),
+        offset in any::<u32>(),
+    ) {
+        let seed = live_seed("seed 🌲 camp");
+        let real = live_anchor(&seed.bytes, 3).unwrap();
+        let _ = live_delta(&state, &seed.bytes);
+        let _ = live_delta(&seed.bytes, &state);
+        let _ = live_anchor(&state, offset);
+        let _ = live_offset(&state, &real);
+        let _ = live_offset(&seed.bytes, &anchor);
+        let _ = live_offset(&state, &anchor);
+    }
+
+    #[test]
+    fn live_cursors_survive_corrupted_real_input(
+        flips in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..6),
+        anchor_flips in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..3),
+    ) {
+        let seed = live_seed("camp 山 🌲");
+        let mut bytes = edit(&seed.bytes, "camp at the lake 山 🌲", "Lake.md").unwrap().bytes;
+        let mut anchor = live_anchor(&bytes, 7).unwrap();
+        for (at, value) in flips {
+            let i = at.index(bytes.len());
+            bytes[i] = value;
+        }
+        for (at, value) in anchor_flips {
+            let i = at.index(anchor.len());
+            anchor[i] = value;
+        }
+        let _ = live_delta(&bytes, &seed.bytes);
+        let _ = live_delta(&seed.bytes, &bytes);
+        let _ = live_anchor(&bytes, 7);
+        let _ = live_offset(&bytes, &anchor);
+        let _ = live_offset(&seed.bytes, &anchor);
+    }
+
+    #[test]
+    fn canvas_edits_survive_damaged_files(
+        flips in prop::collection::vec((any::<prop::sample::Index>(), prop::sample::select(vec![
+            "", "{", "}", "[", "]", ",", ":", "\"", "\\", "null", "1.5", "-", "\n\t", "\"id\"", "🌲",
+        ])), 0..4),
+        x in -20_000_000i32..20_000_000,
+    ) {
+        let mut source = String::from(concat!(
+            "{\n\t\"nodes\":[\n",
+            "\t\t{\"id\":\"a\",\"type\":\"text\",\"text\":\"山 🌲\",\"x\":1,\"y\":2,\"width\":50,\"height\":50},\n",
+            "\t\t{\"id\":\"b\",\"type\":\"group\",\"label\":\"L\",\"x\":-5,\"y\":0,\"width\":90,\"height\":9.5}\n",
+            "\t],\n\t\"edges\":[\n",
+            "\t\t{\"id\":\"w\",\"fromNode\":\"a\",\"toNode\":\"b\",\"label\":\"x\"}\n",
+            "\t]\n}",
+        ));
+        for (at, text) in flips {
+            let mut i = at.index(source.len() + 1);
+            while !source.is_char_boundary(i) {
+                i -= 1;
+            }
+            source.insert_str(i, text);
+        }
+        let Ok(scene) = inspect_canvas(&source) else {
+            return Ok(());
+        };
+        let mut changes = vec![
+            CanvasChange::Remove { id: "w".into() },
+            CanvasChange::Remove { id: "a".into() },
+            CanvasChange::Insert { id: "n".into(), kind: "text".into(), content: "\"q\"".into(), x, y: 0 },
+            CanvasChange::Connect { id: "v".into(), source: "a".into(), target: "b".into(), label: String::new() },
+        ];
+        for card in &scene.cards {
+            changes.push(CanvasChange::Move { id: card.id.clone(), x, y: -x });
+            changes.push(CanvasChange::Update { id: card.id.clone(), content: "c".into(), width: 20, height: 30 });
+        }
+        for change in changes {
+            if let Ok(output) = edit_canvas(&source, change) {
+                prop_assert!(inspect_canvas(&output).is_ok());
+            }
+        }
+        // Moving a shown card away and back restores the file exactly.
+        if let Some(card) = scene.cards.first() {
+            let away = edit_canvas(&source, CanvasChange::Move { id: card.id.clone(), x: 7, y: 8 }).unwrap();
+            let back = edit_canvas(&away, CanvasChange::Move { id: card.id.clone(), x: card.x, y: card.y }).unwrap();
+            if !source.contains('.') {
+                prop_assert_eq!(back, source);
+            }
+        }
     }
 
     #[test]
@@ -261,6 +351,74 @@ fn pathological_markdown_finishes() {
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
 }
 
+/// A corrupted replica on which yrs overflows while integrating (debug
+/// builds, which the apps link). Found by fuzzing; the live cursor functions
+/// panicked through UniFFI instead of reporting an invalid replica.
+#[test]
+fn live_cursors_report_yrs_panics_as_invalid() {
+    let corrupted: &[u8] = &[
+        2, 2, 241, 213, 220, 209, 12, 0, 168, 210, 174, 183, 155, 1, 0, 1, 119, 7, 76, 97, 107,
+        101, 46, 109, 100, 196, 210, 174, 183, 155, 1, 5, 210, 174, 183, 155, 1, 6, 12, 97, 116,
+        32, 116, 104, 101, 32, 108, 97, 107, 101, 32, 3, 210, 174, 118, 155, 1, 0, 33, 1, 4, 109,
+        101, 116, 97, 4, 110, 97, 109, 101, 1, 4, 1, 4, 98, 111, 100, 121, 5, 99, 97, 109, 112, 32,
+        132, 210, 174, 183, 155, 1, 5, 8, 229, 177, 177, 32, 240, 159, 140, 178, 247, 210, 227,
+        183, 155, 1, 1, 0, 1,
+    ];
+    let seed = live_seed("camp");
+    let anchor = live_anchor(&seed.bytes, 2).unwrap();
+    let results = [
+        live_delta(corrupted, &[]).map(drop),
+        live_delta(&seed.bytes, corrupted).map(drop),
+        live_anchor(corrupted, 1).map(drop),
+        live_offset(corrupted, &anchor).map(drop),
+    ];
+    if cfg!(debug_assertions) {
+        assert!(results.iter().all(Result::is_err));
+    }
+}
+
+/// pulldown-cmark pads every row of a table to its header width before any
+/// event reaches the cell limit, including tables inside blockquotes and
+/// list items. A 1 MB note of wide quoted tables took seconds and gigabytes.
+#[test]
+fn nested_table_floods_finish() {
+    let containers = [
+        ("> ", "> "),
+        (">", ">"),
+        ("> > ", "> > "),
+        ("- ", "  "),
+        ("1. ", "   "),
+        ("> - ", ">   "),
+        ("- > ", "  > "),
+    ];
+    for (first, rest) in containers {
+        let mut source = String::new();
+        while source.len() < 1_000_000 {
+            source.push_str(&format!("{first}{}|\n", "|h".repeat(500)));
+            source.push_str(&format!("{rest}{}|\n", "|-".repeat(500)));
+            for _ in 0..520 {
+                source.push_str(&format!("{rest}x\n"));
+            }
+            source.push('\n');
+        }
+        let started = std::time::Instant::now();
+        let result = markdown_tables(&source);
+        assert!(result.tables.len() <= 1, "{first:?}");
+        assert!(
+            result
+                .notices
+                .iter()
+                .any(|n| n.starts_with("Stopped reading")),
+            "{first:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{first:?} took {:?}",
+            started.elapsed()
+        );
+    }
+}
+
 /// The classic alias bomb, as a base definition and as note frontmatter.
 #[test]
 fn yaml_alias_bombs_are_refused() {
@@ -309,4 +467,83 @@ fn multibyte_edit_rounds_are_exact() {
     assert_eq!(merge(&left.bytes, &right.bytes).unwrap().body, "x山🌲山y");
     let inner = edit(&origin.bytes, "山🌲é山", "Camp.md").unwrap();
     assert_eq!(merge(&left.bytes, &inner.bytes).unwrap().body, "x山🌲é山");
+}
+
+/// Text weighted toward inline links, images, escapes and entities nested in
+/// each other, for the rename rewriter's destination ranges.
+fn linkish() -> impl Strategy<Value = String> {
+    let piece = prop_oneof![
+        Just("[".to_owned()),
+        Just("]".to_owned()),
+        Just("![".to_owned()),
+        Just("](".to_owned()),
+        Just("(".to_owned()),
+        Just(")".to_owned()),
+        Just("<".to_owned()),
+        Just(">".to_owned()),
+        Just("[[".to_owned()),
+        Just("]]".to_owned()),
+        Just("|".to_owned()),
+        Just("\\".to_owned()),
+        Just("\\|".to_owned()),
+        Just("&amp;".to_owned()),
+        Just("&#40;".to_owned()),
+        Just("\"t\"".to_owned()),
+        Just("`".to_owned()),
+        Just("> ".to_owned()),
+        Just("| ".to_owned()),
+        Just(" ".to_owned()),
+        Just("\n".to_owned()),
+        Just("a.md".to_owned()),
+        Just("img.png".to_owned()),
+        Just("🌲".to_owned()),
+        Just("山".to_owned()),
+        Just("e\u{301}".to_owned()),
+        "[a-z]{1,4}",
+    ];
+    prop::collection::vec(piece, 0..48).prop_map(|parts| parts.concat())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(256),
+        ..ProptestConfig::default()
+    })]
+
+    /// Issue #72: the rename rewriter replaces destination ranges in reverse
+    /// order, so they must be in bounds, on UTF-16 boundaries, inside their
+    /// link and pairwise disjoint.
+    #[test]
+    fn link_destinations_are_disjoint_source_ranges(source in prop_oneof![linkish(), markdownish()]) {
+        let utf16: Vec<u16> = source.encode_utf16().collect();
+        let boundary = |at: u64| {
+            at as usize == utf16.len()
+                || (at as usize) < utf16.len() && !(0xDC00..0xE000).contains(&utf16[at as usize])
+        };
+        let links = note_links(&source);
+        prop_assert_eq!(&links, &index_note(&source).links);
+        for link in &links {
+            let end = link.destination + link.destination_length;
+            prop_assert!(end as usize <= utf16.len(), "out of bounds: {:?}", link);
+            prop_assert!(boundary(link.destination) && boundary(end), "split pair: {:?}", link);
+            prop_assert!(link.destination_length > 0, "empty destination: {:?}", link);
+            prop_assert!(
+                link.start <= link.destination && end <= link.start + link.length,
+                "destination outside its link: {:?}", link
+            );
+            let text = String::from_utf16(&utf16[link.destination as usize..end as usize]).unwrap();
+            if link.wiki || !text.contains(['\\', '&']) {
+                prop_assert_eq!(&text, &link.target);
+            }
+        }
+        prop_assert!(links.is_sorted_by_key(|link| link.start), "not in document order: {:?}", links);
+        let mut ordered: Vec<_> = links.iter().collect();
+        ordered.sort_by_key(|link| link.destination);
+        for pair in ordered.windows(2) {
+            prop_assert!(
+                pair[0].destination + pair[0].destination_length <= pair[1].destination,
+                "overlapping destinations: {:?}", links
+            );
+        }
+    }
 }
