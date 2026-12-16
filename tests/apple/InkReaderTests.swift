@@ -48,7 +48,7 @@ final class InkReaderTests: XCTestCase {
     XCTAssertLessThanOrEqual(image.width, 4096)
   }
 
-  @MainActor func testLinksFromEditorAndReader() throws {
+  @MainActor func testLinksFromEditorAndReader() async throws {
     let disk = try vault()
     let path = "Art/Curve notes.cairnink"
     let source = "Summary.md"
@@ -100,6 +100,19 @@ final class InkReaderTests: XCTestCase {
     library.navigate(path, fragment: links[1].fragment)
     XCTAssertEqual(library.inkJump?.fragment, "page=p1&x=145&y=100")
     XCTAssertEqual(library.tabs, [source, path])
+    // Closing a drawing after receiving remote strokes rescans the same file.
+    // Preserve the link back to the source and the active sidebar query.
+    let jump = try XCTUnwrap(library.inkJump)
+    library.search = "curve"
+    library.open(disk.root, select: path, preserveDrawingContext: true)
+    let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+    while library.loading && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    XCTAssertFalse(library.loading)
+    XCTAssertNil(library.error)
+    XCTAssertEqual(library.inkJump, jump)
+    XCTAssertEqual(library.search, "curve")
     library.navigate(source, fragment: "Heading")
     XCTAssertNil(library.inkJump)
     XCTAssertEqual(library.anchor, "Heading")

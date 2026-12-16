@@ -391,7 +391,7 @@ private final class InkCheckpoint: @unchecked Sendable {
     revision += 1
   }
 
-  /// Set by the first edit. An untouched session wrote nothing to disk.
+  /// Local edits and incoming drawing installs both invalidate the reader.
   private(set) var edited = false
 
   @Published var previewStatus = ""
@@ -606,6 +606,61 @@ private final class InkCheckpoint: @unchecked Sendable {
 
   let presence: InkPresence
 
+  enum JoinError: Error { case readerLoading, vaultBusy }
+
+  /// Let an automatic install and its reader reload finish before capturing
+  /// bytes. Reserve the same slot through join so another poll cannot race us.
+  static func join(
+    root: URL, path: String, entry: SavedPair, storage: URL? = nil,
+    timeout: Duration = .seconds(10), loadedBytes: () throws -> Data?
+  ) async throws -> InkTogether {
+    let generation = SavedPair.generation
+    let account = try SyncIdentity.account(root)
+    let deadline = ContinuousClock.now.advanced(by: timeout)
+    while true {
+      try Task.checkCancellation()
+      guard generation == SavedPair.generation else { throw CancellationError() }
+      let waitingForReader: Bool
+      if Library.pollingVaults.contains(account) {
+        waitingForReader = false
+      } else if let bytes = try loadedBytes() {
+        Library.pollingVaults.insert(account)
+        defer { Library.pollingVaults.remove(account) }
+        try entry.checkFolder(root)
+        // A different window may have advanced the cursor while holding sync.lock.
+        // Recreate the engine on retry so it reads the committed cursor.
+        let engine = try VaultSync(
+          root: root, scope: entry.folder, pair: entry.pair, storage: storage,
+          expectedIdentity: entry.folderIdentity)
+        let relative = entry.folder.isEmpty ? path : String(path.dropFirst(entry.folder.count + 1))
+        do {
+          let installed = try await engine.joinDrawing(path: relative, bytes: bytes)
+          try Task.checkCancellation()
+          guard generation == SavedPair.generation else { throw CancellationError() }
+          // The index can reload while the network request is suspended.
+          if let current = try loadedBytes() {
+            guard current == installed.bytes else { throw NoteError.changed }
+            return try InkTogether(
+              engine: engine, installed: installed, generation: generation, pair: entry.pair)
+          }
+          waitingForReader = true
+        } catch {
+          try Task.checkCancellation()
+          guard error as? SyncFault == .busy else { throw error }
+          waitingForReader = false
+        }
+      } else {
+        waitingForReader = true
+      }
+      try Task.checkCancellation()
+      guard ContinuousClock.now < deadline else {
+        if waitingForReader { throw JoinError.readerLoading }
+        throw SyncFault.busy
+      }
+      try await Task.sleep(until: min(deadline, .now.advanced(by: .milliseconds(150))), clock: .continuous)
+    }
+  }
+
   init(engine: VaultSync, installed: VaultSync.Drawing, generation: UUID, pair: SyncPair) throws {
     presence = try InkPresence(
       pair: pair, file: installed.file,
@@ -691,6 +746,7 @@ extension InkSession {
     let needsRender = integrated != current.document
     let previousIndex = current.index
     cancel()
+    if received.bytes != original { edited = true }
     original = received.bytes
     base = VaultDisk.digest(original)
     shared.installed = received

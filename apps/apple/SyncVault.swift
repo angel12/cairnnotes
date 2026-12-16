@@ -513,10 +513,15 @@ actor VaultSync {
   typealias DrawingInstaller = @Sendable (Drawing, NoteFile, Data) throws -> Void
 
   private func drawingBase(path: String) throws -> (UUID, Data) {
-    guard privateVault, path.lowercased().hasSuffix(".cairnink"), !hasPendingWork,
-      !FileManager.default.fileExists(atPath: deferredBase.path),
-      FileManager.default.fileExists(atPath: baseline.path)
-    else { throw VaultIssue("Complete a private vault sync before drawing together.") }
+    guard privateVault, path.lowercased().hasSuffix(".cairnink") else {
+      throw VaultIssue("Draw together requires a drawing in a private vault.")
+    }
+    guard !hasPendingWork, !FileManager.default.fileExists(atPath: deferredBase.path) else {
+      throw VaultIssue("A sync is unfinished on this device. Open Private sync and choose Preview changes.")
+    }
+    guard FileManager.default.fileExists(atPath: baseline.path) else {
+      throw VaultIssue("Complete the first private sync on this device before drawing together.")
+    }
     try folder.validate()
     let bytes = try folder.disk.file(path).read(limit: InkDocument.byteLimit)
     let installed = try JSONDecoder().decode(UUID.self, from: Data(contentsOf: baseline))
@@ -537,12 +542,14 @@ actor VaultSync {
     defer { Darwin.close(lock) }
     let (installed, current) = try drawingBase(path: path)
     guard current == bytes else { throw NoteError.changed }
+    try Task.checkCancellation()
     try await archive.transport.checkOwnership()
+    try Task.checkCancellation()
     try await refresh()
     guard await archive.transport.access == .editor else { throw SyncFault.http(403) }
     guard let file = try await archive.files(installed, matching: path).first,
       file.bytes == bytes, file.document == nil
-    else { throw VaultIssue("Sync this drawing before joining.") }
+    else { throw VaultIssue("This drawing has local changes. Open Private sync and choose Preview changes.") }
     _ = try await archive.inkHead(from: installed, file: file.fileID)
     return Drawing(path: path, file: file.fileID, version: installed, bytes: bytes,
       document: try InkDocument.read(bytes))

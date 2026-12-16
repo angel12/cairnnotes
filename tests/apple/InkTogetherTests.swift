@@ -1,5 +1,6 @@
 import Combine
 import CryptoKit
+import Darwin
 import XCTest
 
 @testable import Cairn
@@ -105,6 +106,53 @@ final class InkTogetherTests: XCTestCase {
     XCTAssertTrue(writer.local.points.isEmpty)
   }
 
+  @MainActor func testJoinWaitReasonsAndCancellation() async throws {
+    let pair = SyncPair(
+      server: URL(string: "http://127.0.0.1:1")!, share: String(repeating: "a", count: 32),
+      token: String(repeating: "b", count: 64), key: Data(repeating: 42, count: 32))
+    let entry = SavedPair(pair: pair, folder: "", live: true)
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let vault = root.appending(path: "Vault")
+    try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
+    let account = try SyncIdentity.account(vault)
+    let path = "Shared.cairnink"
+    XCTAssertThrowsError(try InkReader.readyToJoin(.background)) { error in
+      XCTAssertTrue(error is CancellationError)
+    }
+    do {
+      _ = try await InkTogether.join(root: vault, path: path, entry: entry, timeout: .zero) { nil }
+      XCTFail("Joined without loaded bytes")
+    } catch InkTogether.JoinError.readerLoading {}
+    Library.pollingVaults.insert(account)
+    defer { Library.pollingVaults.remove(account) }
+    do {
+      _ = try await InkTogether.join(root: vault, path: path, entry: entry, timeout: .zero) {
+        XCTFail("Read during an active poll")
+        return nil
+      }
+      XCTFail("Joined during an active poll")
+    } catch SyncFault.busy {}
+    XCTAssertTrue(Library.pollingVaults.contains(account))
+    Library.pollingVaults.remove(account)
+
+    // Cancel after the reader supplies bytes. Even a failing disk check must
+    // surface as cancellation and release the reservation.
+    let cancelled = Task { @MainActor in
+      _ = try await InkTogether.join(
+        root: vault, path: path, entry: entry, storage: root.appending(path: "sync")
+      ) {
+        withUnsafeCurrentTask { $0?.cancel() }
+        return Data()
+      }
+    }
+    do {
+      try await cancelled.value
+      XCTFail("Cancelled join succeeded")
+    } catch is CancellationError {}
+    XCTAssertFalse(Library.pollingVaults.contains(account))
+  }
+
   @MainActor func testDrawTogether() async throws {
     let env = ProcessInfo.processInfo.environment
     let config = (env["CAIRN_TEST_PAIR"] ?? "").components(separatedBy: ":")
@@ -138,6 +186,15 @@ final class InkTogetherTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(100))
       }
     #endif
+    let readers = [root.appending(path: "A"), root.appending(path: "B")]
+    // Two readers have the saved drawing open before anyone writes.
+    for reader in readers {
+      let vault = reader.appending(path: "Vault")
+      try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
+      let client = try VaultSync(
+        root: vault, scope: "", pair: pair, storage: reader.appending(path: "sync"))
+      try await client.apply(client.preview().plan)
+    }
     let bytes = try Data(contentsOf: url)
     let initial = try await engine.joinDrawing(path: path, bytes: bytes)
     let shared = try InkTogether(
@@ -328,6 +385,70 @@ final class InkTogetherTests: XCTestCase {
       XCTAssertEqual(try Data(contentsOf: other), Data("baseline".utf8))
     #endif
     try await session.finishTogether()
+    // Join after several remote commits, while one reader is polling and
+    // the other has a different window holding its sync lock.
+    let first = readers[0].appending(path: "Vault")
+    let second = readers[1].appending(path: "Vault")
+    let account = try SyncIdentity.account(first)
+    Library.pollingVaults.insert(account)
+    defer { Library.pollingVaults.remove(account) }
+    let lock = try SyncFileAction.directory(
+      root: second, scope: "", pair: pair, storage: readers[1].appending(path: "sync")
+    ).appending(path: pair.share).appending(path: "sync.lock")
+    let fd = Darwin.open(lock.path, O_RDWR)
+    XCTAssertGreaterThanOrEqual(fd, 0)
+    defer { Darwin.close(fd) }
+    XCTAssertEqual(flock(fd, LOCK_EX | LOCK_NB), 0)
+    let joins = readers.map { reader in
+      Task { @MainActor in
+        let vault = reader.appending(path: "Vault")
+        var reads = 0
+        let shared = try await InkTogether.join(
+          root: vault, path: path, entry: SavedPair(pair: pair, folder: "", live: true),
+          storage: reader.appending(path: "sync")
+        ) {
+          reads += 1
+          // The second reader is briefly inactive, then resumes joining.
+          if vault == second && reads == 1 {
+            XCTAssertFalse(try InkReader.readyToJoin(.inactive))
+            return nil
+          }
+          guard try InkReader.readyToJoin(.active) else { return nil }
+          // The first reader starts reloading while its first join is in flight.
+          if vault == first && reads == 2 { return nil }
+          return try Data(contentsOf: vault.appending(path: path))
+        }
+        if vault == first { XCTAssertGreaterThanOrEqual(reads, 4) }
+        return try await shared.engine.exchangeDrawing(shared.installed, changes: nil)
+      }
+    }
+    try await Task.sleep(for: .milliseconds(250))
+    Library.pollingVaults.remove(account)
+    XCTAssertEqual(flock(fd, LOCK_UN), 0)
+    for join in joins {
+      let received = try await join.value
+      XCTAssertEqual(received.document, session.current.document)
+    }
+
+    // A stale reader must not replace the installed drawing. A locally
+    // modified drawing must stay untouched even if the reader matches it.
+    let file = first.appending(path: path)
+    let saved = try Data(contentsOf: file)
+    let entry = SavedPair(pair: pair, folder: "", live: true)
+    let storage = readers[0].appending(path: "sync")
+    do {
+      _ = try await InkTogether.join(root: first, path: path, entry: entry, storage: storage) { bytes }
+      XCTFail("Joined with stale reader bytes")
+    } catch NoteError.changed {}
+    XCTAssertEqual(try Data(contentsOf: file), saved)
+    try bytes.write(to: file)
+    do {
+      _ = try await InkTogether.join(root: first, path: path, entry: entry, storage: storage) { bytes }
+      XCTFail("Joined with unpublished local changes")
+    } catch is VaultIssue {}
+    XCTAssertEqual(try Data(contentsOf: file), bytes)
+    XCTAssertFalse(Library.pollingVaults.contains(account))
+
     // An outside edit must win the disk comparison even if another stroke
     // would otherwise be valid.
     try bytes.write(to: url)
