@@ -52,6 +52,15 @@ jobs:
         run: rustup toolchain install
       - name: Prepare bindings, libraries and project
         run: ./scripts/prepare.sh
+      - name: Use ad hoc signing for Mac debug builds and tests
+        # Keep the runner's personal signing identity out of both the app and test bundle.
+        run: |
+          cat > "$RUNNER_TEMP/ci-signing.xcconfig" <<'EOF'
+          CODE_SIGN_STYLE[sdk=macosx*][config=Debug] = Manual
+          CODE_SIGN_IDENTITY[sdk=macosx*][config=Debug] = -
+          DEVELOPMENT_TEAM[sdk=macosx*][config=Debug] =
+          EOF
+          echo "XCODE_XCCONFIG_FILE=$RUNNER_TEMP/ci-signing.xcconfig" >> "$GITHUB_ENV"
       - name: Build Mac and iOS simulator apps
         run: ./scripts/build.sh
       - name: Mac app-hosted tests
