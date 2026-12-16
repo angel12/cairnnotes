@@ -161,17 +161,35 @@ final class InkTogetherTests: XCTestCase {
     reader.reconcile(current: first, installed: first, version: v2)
     XCTAssertTrue(reader.previews.isEmpty)
 
-    // An undone, never committed stroke disappears once both sides agree.
+    // A preview trimmed from a full packet is not an undo. The ink stays.
     var second = first
     second.pages[0].strokes.append(fixture[1])
     writer.share([fixture[1]], page: page.id)
     try send()
     XCTAssertEqual(reader.previews.map(\.id), [fixture[1].id])
     XCTAssertTrue(reader.previews[0].marker)
+    sequence += 1
+    var trimmed = writer.local
+    trimmed.sequence = sequence
+    trimmed.strokes = nil
+    reader.receive([try writer.seal(trimmed)], pages: saved.pages)
+    XCTAssertEqual(reader.previews.map(\.id), [fixture[1].id])
+
+    // An undone, never committed stroke disappears as soon as the undo arrives.
     writer.reconcile(current: first, installed: first, version: v2)
+    XCTAssertEqual(writer.local.undone, [fixture[1].id])
     try send()
     XCTAssertTrue(reader.previews.isEmpty)
     XCTAssertEqual(commits, 1)
+    // Redo withdraws the undo, so the stroke can be previewed again.
+    writer.share([fixture[1]], page: page.id)
+    writer.reconcile(current: second, installed: first, version: v2)
+    XCTAssertNil(writer.local.undone)
+    try send()
+    XCTAssertEqual(reader.previews.map(\.id), [fixture[1].id])
+    writer.reconcile(current: first, installed: first, version: v2)
+    try send()
+    XCTAssertTrue(reader.previews.isEmpty)
 
     // A busy writer still fits the relay's limit, keeping its newest ink.
     for _ in 0..<16 { writer.share([fixture[0]], page: page.id) }

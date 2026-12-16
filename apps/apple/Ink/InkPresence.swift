@@ -118,6 +118,9 @@ struct InkPeer: Codable, Identifiable, Equatable {
   var version: UUID? = nil
   /// Finished strokes not yet in `version`, oldest first.
   var strokes: [InkStrokePreview]? = nil
+  /// IDs of strokes this sender recently undid before committing them. A
+  /// stroke missing from `strokes` may only have been trimmed to fit.
+  var undone: [String]? = nil
   var color: Color {
     let colors: [Color] = [.indigo, .pink, .teal, .orange, .purple, .blue]
     return colors[Int(id.uuid.0) % colors.count]
@@ -145,7 +148,9 @@ struct InkPeer: Codable, Identifiable, Equatable {
   private var installedVersion: UUID?
   private var present = Set<String>()
   private var previewState: [String: (listed: Bool, at: ContinuousClock.Instant)] = [:]
+  private var undone: [(id: String, at: ContinuousClock.Instant)] = []
   private static let maxLocalStrokes = 16
+  private static let previewLifetime = Duration.seconds(10)
   private var seen: [UUID: ContinuousClock.Instant] = [:]
   private var changed = true
   private var heartbeat = ContinuousClock.now
@@ -223,32 +228,47 @@ struct InkPeer: Codable, Identifiable, Equatable {
       present.contains($0.id) && !committed.contains($0.id)
     }
     let strokes = pending.isEmpty ? nil : pending
+    let now = ContinuousClock.now
+    // A shared stroke that left the document without being committed was undone.
+    for stroke in local.strokes ?? []
+    where !present.contains(stroke.id) && !committed.contains(stroke.id) {
+      undone.append((stroke.id, now))
+    }
+    undone.removeAll { present.contains($0.id) }
     if local.version != version || local.strokes != strokes {
       local.version = version
       local.strokes = strokes
       changed = true
     }
+    publishUndone(now: now)
     installedVersion = version
-    settle(now: .now)
+    settle(now: now)
   }
 
-  /// A preview the peer still lists stays until it is drawn here. One the
-  /// peer dropped stays until this device has caught up with that peer's
-  /// commit, so committed ink never disappears before the real stroke lands.
-  /// Once caught up, a dropped preview that is still missing was undone.
-  /// Either way a preview is gone after 10 s, so a stalled exchange cannot
-  /// leave ghost ink behind.
+  /// Advertise undos for as long as peers may still show their previews.
+  private func publishUndone(now: ContinuousClock.Instant) {
+    undone.removeAll { $0.at.duration(to: now) >= Self.previewLifetime }
+    if undone.count > Self.maxLocalStrokes {
+      undone.removeFirst(undone.count - Self.maxLocalStrokes)
+    }
+    let ids = undone.isEmpty ? nil : undone.map(\.id)
+    if local.undone != ids {
+      local.undone = ids
+      changed = true
+    }
+  }
+
+  /// A preview stays until its stroke is drawn here or its sender reports
+  /// undoing it. A sender may stop listing a preview because it committed
+  /// the stroke or trimmed it to fit a packet, so absence alone proves
+  /// nothing. Every preview is gone 10 s after it was last listed, so a
+  /// stalled exchange cannot leave ghost ink behind.
   private func settle(now: ContinuousClock.Instant) {
     let kept = previews.filter { preview in
       guard !present.contains(preview.id), let state = previewState[preview.id] else {
         return false
       }
-      guard state.at.duration(to: now) < .seconds(10) else { return false }
-      if state.listed { return true }
-      let caughtUp =
-        installedVersion != nil
-        && peers.first(where: { $0.id == preview.peer })?.version == installedVersion
-      return !caughtUp
+      return state.at.duration(to: now) < Self.previewLifetime
     }
     if kept != previews {
       previews = kept
@@ -259,6 +279,15 @@ struct InkPeer: Codable, Identifiable, Equatable {
 
   private func accept(_ peer: InkPeer, pages: [InkDocument.Page], now: ContinuousClock.Instant) {
     let listed = Set((peer.strokes ?? []).map(\.id))
+    let undone = Set(peer.undone ?? []).subtracting(listed)
+    if !undone.isEmpty {
+      let kept = previews.filter { !($0.peer == peer.id && undone.contains($0.id)) }
+      if kept.count != previews.count {
+        let gone = Set(previews.map(\.id)).subtracting(kept.map(\.id))
+        previews = kept
+        for id in gone { previewState.removeValue(forKey: id) }
+      }
+    }
     for (id, state) in previewState where state.listed && !listed.contains(id)
       && previews.contains(where: { $0.id == id && $0.peer == peer.id })
     {
@@ -296,6 +325,8 @@ struct InkPeer: Codable, Identifiable, Equatable {
       } catch SyncFault.tooLarge where packet.strokes != nil {
         packet.strokes?.removeFirst()
         if packet.strokes?.isEmpty == true { packet.strokes = nil }
+      } catch SyncFault.tooLarge where packet.undone != nil {
+        packet.undone = nil
       }
     }
   }
@@ -321,10 +352,13 @@ struct InkPeer: Codable, Identifiable, Equatable {
         peer.points.count <= (peer.drawing ? 96 : 1),
         peer.points.allSatisfy({
           page.clamped($0) == $0
-        }), (peer.strokes?.count ?? 0) <= Self.maxLocalStrokes
+        }), (peer.strokes?.count ?? 0) <= Self.maxLocalStrokes,
+        (peer.undone?.count ?? 0) <= Self.maxLocalStrokes,
+        (peer.undone ?? []).allSatisfy({ $0.utf8.count <= 64 })
       else { continue }
       var stored = peer
       stored.strokes = nil
+      stored.undone = nil
       let prior: UUID?
       if let i = next.firstIndex(where: { $0.id == peer.id }) {
         guard peer.sequence > next[i].sequence else { continue }
@@ -406,6 +440,7 @@ struct InkPeer: Codable, Identifiable, Equatable {
       local.page = page.id
     }
     if let lifted, lifted.duration(to: .now) >= .seconds(1) { lift(cancelled: true) }
+    publishUndone(now: .now)
     if changed || .now >= heartbeat {
       local.sequence += 1
       changed = false
@@ -432,6 +467,8 @@ struct InkPeer: Codable, Identifiable, Equatable {
         peers = []
         previews = []
         previewState.removeAll()
+        undone.removeAll()
+        local.undone = nil
         seen.removeAll()
         refresh = .now
         wire = LiveWire()
