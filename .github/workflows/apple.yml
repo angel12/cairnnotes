@@ -1,6 +1,5 @@
 # Builds the Mac and iOS simulator apps and runs the Mac app-hosted tests.
-# macOS runners are slow and costly, so pull requests run this only when the
-# apps, the Rust core they link, the project or the scripts change.
+# Limit pull requests to changes that affect the Apple builds or tests.
 name: Apple
 
 on:
@@ -31,10 +30,17 @@ env:
 
 jobs:
   apps:
-    runs-on: macos-15
+    # Keep code from forks off the persistent Mac mini.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, macOS, ARM64, Hermes-Mini]
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Locate Homebrew and Rust tools outside interactive shells
+        run: |
+          printf '%s\n' /opt/homebrew/bin /opt/homebrew/opt/rustup/bin "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Install XcodeGen
         run: |
           curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" \
