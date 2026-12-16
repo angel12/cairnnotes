@@ -49,3 +49,38 @@ fn old_and_new_edits_merge_once() {
     assert_eq!(merge(&new.bytes, &old).unwrap().body, "lake camp 🌲");
     assert_eq!(merge(&old, &new.bytes).unwrap().body, "lake camp 🌲");
 }
+
+/// Edits applied as grouped runs (one yrs operation per changed run) load in
+/// yrs 0.25 and merge with an older install's concurrent edit.
+#[test]
+fn grouped_run_edits_round_trip_through_yrs_025() {
+    let origin = edit(&[], "camp by the lake at sunrise", "Note.md").unwrap();
+    let rounds = [
+        "camp 🌲 by the 山 lake at dawn",
+        "Pack list\n\ncamp 🌲 by the 山 lake at dawn\n- map\n- rope",
+        "",
+        "a fresh start",
+    ];
+    let mut state = origin.bytes.clone();
+    for body in rounds {
+        let replica = edit(&state, body, "Note.md").unwrap();
+        let old = through_old(&replica.bytes);
+        assert_eq!(merge(&[], &old).unwrap().body, body);
+        assert_eq!(merge(&old, &replica.bytes).unwrap().body, body);
+        state = replica.bytes;
+    }
+    // An older install inserts concurrently into the original text.
+    let doc = Doc::new();
+    doc.transact_mut()
+        .apply_update(Update::decode_v1(&through_old(&origin.bytes)).unwrap())
+        .unwrap();
+    let text = doc.get_or_insert_text("body");
+    text.insert(&mut doc.transact_mut(), 4, " site");
+    let old = doc
+        .transact()
+        .encode_state_as_update_v1(&StateVector::default());
+    let new = edit(&origin.bytes, "camp 🌲 by the 山 lake at dawn", "Note.md").unwrap();
+    let ab = merge(&new.bytes, &old).unwrap();
+    assert_eq!(ab.body, merge(&old, &new.bytes).unwrap().body);
+    assert_eq!(ab.body, "camp site 🌲 by the 山 lake at dawn");
+}
