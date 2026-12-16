@@ -5,7 +5,7 @@ use cairn::link_key;
 use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map};
 use uuid::Uuid;
 
 const LIMIT: usize = 256 * 1024 * 1024;
@@ -41,7 +41,12 @@ pub struct Archive {
     parts: HashMap<Hash, Vec<u8>>,
     snapshots: HashMap<Uuid, Vec<String>>,
     size: usize,
+    /// Latest snapshot in the authenticated chain, installable or not.
+    tip: Option<Uuid>,
+    /// Latest snapshot whose manifest can be materialized on disk.
     pub head: Option<Uuid>,
+    /// The chain tip when it was skipped for an unusable layout, with the reason.
+    pub rejected: Option<(Uuid, String)>,
     pub cursor: String,
 }
 
@@ -55,7 +60,9 @@ impl Archive {
             operations: HashSet::new(),
             parts: HashMap::new(),
             snapshots: HashMap::new(),
+            tip: None,
             head: None,
+            rejected: None,
             size: 0,
             cursor: "start".into(),
         })
@@ -107,20 +114,17 @@ impl Archive {
                 let version: Snapshot = serde_json::from_slice(&bytes)?;
                 ensure!(
                     version.id == revision.id
-                        && version.parent == self.head
+                        && version.parent == self.tip
                         && !self.snapshots.contains_key(&version.id),
                     "snapshot chain changed"
                 );
                 let manifest = self.join(&version.manifest, MANIFEST_LIMIT)?;
                 let entries: Vec<Entry> = serde_json::from_slice(&manifest)?;
                 let mut ids = HashSet::new();
-                let mut names = HashSet::new();
                 let mut total = 0;
                 for entry in &entries {
                     ensure!(
-                        safe_path(&entry.path)
-                            && ids.insert(entry.id)
-                            && names.insert(link_key(&entry.path)),
+                        safe_path(&entry.path) && ids.insert(entry.id),
                         "unsafe or duplicate manifest entry"
                     );
                     for hash in &entry.parts {
@@ -128,10 +132,21 @@ impl Archive {
                         ensure!(total <= LIMIT, "replica exceeds 256 MiB");
                     }
                 }
+                // A key holder wrote this snapshot, so it stays in the chain and
+                // later snapshots can descend from it. If its paths cannot coexist
+                // on disk, keep serving the previous head until a usable one arrives.
+                let usable = layout(&entries);
                 persist()?;
                 // Retain references only. Many revisions can reuse the same manifest.
                 self.snapshots.insert(version.id, version.manifest);
-                self.head = Some(version.id);
+                self.tip = Some(version.id);
+                match usable {
+                    Ok(()) => {
+                        self.head = Some(version.id);
+                        self.rejected = None;
+                    }
+                    Err(reason) => self.rejected = Some((version.id, reason.to_string())),
+                }
             }
             _ => bail!("unknown encrypted record type"),
         }
@@ -179,6 +194,41 @@ impl Archive {
     }
 }
 
+/// Reject manifests whose paths cannot all exist in one directory tree on a
+/// case- or normalisation-insensitive filesystem: two files with the same
+/// `link_key`, a file that is also a folder prefix, or one folder spelled two ways.
+fn layout(entries: &[Entry]) -> Result<()> {
+    let mut files = HashMap::new();
+    let mut folders = HashMap::new();
+    for entry in entries {
+        if let Some(other) = files.insert(link_key(&entry.path), entry.path.as_str()) {
+            bail!(
+                "paths {other:?} and {:?} differ only by case or normalisation",
+                entry.path
+            );
+        }
+        for (end, _) in entry.path.match_indices('/') {
+            let folder = &entry.path[..end];
+            match folders.entry(link_key(folder)) {
+                hash_map::Entry::Vacant(slot) => {
+                    slot.insert(folder);
+                }
+                hash_map::Entry::Occupied(slot) => ensure!(
+                    *slot.get() == folder,
+                    "folders {:?} and {folder:?} differ only by case or normalisation",
+                    slot.get()
+                ),
+            }
+        }
+    }
+    for entry in entries {
+        if let Some(folder) = folders.get(&link_key(&entry.path)) {
+            bail!("{:?} is both a file and the folder {folder:?}", entry.path);
+        }
+    }
+    Ok(())
+}
+
 fn safe_path(path: &str) -> bool {
     path.len() <= 4096
         && !path.chars().any(char::is_control)
@@ -186,6 +236,82 @@ fn safe_path(path: &str) -> bool {
         && path
             .split('/')
             .all(|s| !s.is_empty() && !s.starts_with('.') && s.len() <= 255)
+}
+
+/// Seal records the way the Apple writer does, for tests across the sync module.
+#[cfg(test)]
+pub mod fixture {
+    use super::*;
+
+    pub const KEY: [u8; 32] = [7; 32];
+
+    pub fn share() -> String {
+        "c".repeat(32)
+    }
+
+    pub fn archive() -> Archive {
+        Archive::new(share(), &KEY).unwrap()
+    }
+
+    #[derive(Default)]
+    pub struct Writer {
+        parent: Option<Uuid>,
+        /// Operation ID and sealed envelope, in server order.
+        pub records: Vec<(String, Vec<u8>)>,
+    }
+
+    impl Writer {
+        fn push(&mut self, file: Uuid, path: &str, bytes: &[u8]) {
+            let operation = format!("{:032x}", self.records.len() + 1);
+            let iv = [self.records.len() as u8; 12];
+            let mut sealed = serde_json::to_vec(&serde_json::json!({
+                "fileID": file, "path": path, "bytes": BASE64_STANDARD.encode(bytes)
+            }))
+            .unwrap();
+            let aad = format!("cairn/v1/{}/{operation}", share());
+            let key = LessSafeKey::new(UnboundKey::new(&aead::AES_256_GCM, &KEY).unwrap());
+            key.seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(iv),
+                Aad::from(aad.as_bytes()),
+                &mut sealed,
+            )
+            .unwrap();
+            self.records
+                .push((operation, [iv.as_slice(), &sealed].concat()));
+        }
+
+        fn part(&mut self, bytes: &[u8]) -> String {
+            self.push(Uuid::new_v4(), ":part", bytes);
+            BASE64_STANDARD.encode(Sha256::digest(bytes))
+        }
+
+        /// Publish a snapshot of these files as a child of the previous one.
+        pub fn snapshot(&mut self, files: &[(&str, &[u8])]) -> Uuid {
+            let entries: Vec<_> = files
+                .iter()
+                .map(|(path, bytes)| {
+                    serde_json::json!({
+                        "id": Uuid::new_v4(), "path": path, "parts": [self.part(bytes)]
+                    })
+                })
+                .collect();
+            let manifest = self.part(&serde_json::to_vec(&entries).unwrap());
+            let id = Uuid::new_v4();
+            let snapshot = serde_json::json!({
+                "id": id, "parent": self.parent, "manifest": [manifest]
+            });
+            self.push(id, ":snapshot", snapshot.to_string().as_bytes());
+            self.parent = Some(id);
+            id
+        }
+
+        /// Ingest every record the archive has not seen yet.
+        pub fn feed(&self, archive: &mut Archive) {
+            for (id, envelope) in &self.records[archive.sequence()..] {
+                archive.ingest(id, envelope, || Ok(())).unwrap();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -277,5 +403,67 @@ mod tests {
         ] {
             assert!(!safe_path(path));
         }
+    }
+
+    #[test]
+    fn conflicting_layout_is_skipped_until_a_usable_snapshot_arrives() {
+        let nfc = "Journal/Cr\u{e9}te.md";
+        let nfd = "Journal/Cre\u{301}te.md";
+        for files in [
+            [("A", b"x".as_slice()), ("A/b.md", b"y")],
+            [("a/b.md", b"x"), ("A", b"y")],
+            [("Notes/a.md", b"x"), ("notes/b.md", b"y")],
+            [("Note.md", b"x"), ("note.md", b"y")],
+            [(nfc, b"x"), (nfd, b"y")],
+        ] {
+            let mut writer = fixture::Writer::default();
+            let good = writer.snapshot(&[("Notes/a.md", b"1"), ("A.md", b"2")]);
+            let bad = writer.snapshot(&files);
+            let mut archive = fixture::archive();
+            writer.feed(&mut archive);
+            assert_eq!(archive.head, Some(good), "{files:?}");
+            assert_eq!(archive.rejected.as_ref().map(|(id, _)| *id), Some(bad));
+            // Restarting from the cache reaches the same state.
+            let mut restored = fixture::archive();
+            writer.feed(&mut restored);
+            assert_eq!(restored.head, Some(good));
+            assert_eq!(restored.cursor, archive.cursor);
+            // The writer fixes the layout; the child of the bad snapshot installs.
+            let fixed = writer.snapshot(&[("Notes/a.md", b"1"), ("Notes/b.md", b"3")]);
+            writer.feed(&mut archive);
+            assert_eq!(archive.head, Some(fixed));
+            assert!(archive.rejected.is_none());
+        }
+    }
+
+    #[test]
+    fn layout_accepts_distinct_paths_and_reports_the_conflict() {
+        let entry = |path: &str| Entry {
+            id: Uuid::new_v4(),
+            path: path.into(),
+            parts: vec![],
+        };
+        layout(&[entry("A.md"), entry("A/b.md"), entry("A/c/d.md")]).unwrap();
+        let error = layout(&[entry("A/b.md"), entry("a")]).unwrap_err();
+        assert!(
+            error.to_string().contains("\"a\" is both a file"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn hostile_paths_still_fail_without_advancing() {
+        let mut writer = fixture::Writer::default();
+        writer.snapshot(&[("../escape.md", b"x")]);
+        let mut archive = fixture::archive();
+        let (last, earlier) = writer.records.split_last().unwrap();
+        for (id, envelope) in earlier {
+            archive.ingest(id, envelope, || Ok(())).unwrap();
+        }
+        let error = archive
+            .ingest(&last.0, &last.1, || panic!("persisted unsafe snapshot"))
+            .unwrap_err();
+        assert!(error.to_string().contains("unsafe"));
+        assert_eq!((archive.head, archive.rejected.is_none()), (None, true));
     }
 }

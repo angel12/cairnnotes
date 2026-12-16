@@ -115,7 +115,8 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             .replica
             .as_deref()
             .ok_or("sync requires --replica <directory>")?;
-        return sync::run(root, watch, args.json).map_err(Into::into);
+        // Show the whole chain, so local-change errors name the offending path.
+        return sync::run(root, watch, args.json).map_err(|error| format!("{error:#}").into());
     }
     let root = args
         .replica
@@ -134,6 +135,7 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     }
     let view = replica.then(|| source.replica_view()).transpose()?;
     let vault = view.as_ref().map_or(&source, |(_, snapshot)| snapshot);
+    let fresh = view.as_ref().map(|(root, _)| sync::freshness(root));
     let result: Matches = match &args.command {
         Command::Retrieve { limit, .. } | Command::Related { limit, .. } => {
             let query = match &args.command {
@@ -143,7 +145,7 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             };
             let results = retrieval.search(vault, query, *limit)?;
             if args.json {
-                println!("{}", serde_json::to_string(&results)?);
+                println!("{}", with_replica(&results, fresh.as_ref())?);
             } else {
                 if results.mode == "keyword" {
                     eprintln!(
@@ -175,7 +177,7 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         Command::Read { path } => {
             let note = vault.read(path)?;
             if args.json {
-                println!("{}", serde_json::to_string(&note)?);
+                println!("{}", with_replica(&note, fresh.as_ref())?);
             } else {
                 print!("{}", note.body);
             }
@@ -198,7 +200,7 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         Command::InstallModel | Command::Mcp | Command::Sync { .. } => unreachable!(),
     };
     if args.json {
-        println!("{}", serde_json::to_string(&result)?);
+        println!("{}", with_replica(&result, fresh.as_ref())?);
     } else {
         for path in result.paths {
             println!("{path}");
@@ -208,4 +210,16 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+/// Add replica freshness to a JSON object result without changing its other fields.
+fn with_replica(
+    value: &impl serde::Serialize,
+    replica: Option<&sync::Freshness>,
+) -> serde_json::Result<String> {
+    let mut value = serde_json::to_value(value)?;
+    if let (Some(replica), Some(object)) = (replica, value.as_object_mut()) {
+        object.insert("replica".into(), serde_json::to_value(replica)?);
+    }
+    serde_json::to_string(&value)
 }

@@ -55,6 +55,16 @@ struct Related {
     limit: Option<usize>,
 }
 
+/// A tool result, with replica freshness when reading a headless replica.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+struct Read<T> {
+    #[serde(flatten)]
+    result: T,
+    /// Installed snapshot and age of the last completed pull. Only for replicas.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replica: Option<crate::sync::Freshness>,
+}
+
 struct Server {
     retrieval: Arc<Mutex<Retriever>>,
     replica: bool,
@@ -78,7 +88,7 @@ impl Server {
     async fn propose_create(
         &self,
         Parameters(input): Parameters<Create>,
-    ) -> Result<Json<Receipt>, String> {
+    ) -> Result<Json<Read<Receipt>>, String> {
         let grant = self.grant.clone().ok_or("no grant")?;
         self.run(move |v| grant.propose(v, &input.path, &input.text, None))
             .await
@@ -89,7 +99,7 @@ impl Server {
     async fn propose_append(
         &self,
         Parameters(input): Parameters<Append>,
-    ) -> Result<Json<Receipt>, String> {
+    ) -> Result<Json<Read<Receipt>>, String> {
         let grant = self.grant.clone().ok_or("no grant")?;
         self.run(move |v| grant.propose(v, &input.path, &input.text, Some(&input.revision)))
             .await
@@ -97,7 +107,7 @@ impl Server {
 
     /// List visible Markdown paths in the selected vault.
     #[tool]
-    async fn note_list(&self) -> Result<Json<Matches>, String> {
+    async fn note_list(&self) -> Result<Json<Read<Matches>>, String> {
         self.run(Vault::list).await
     }
 
@@ -106,7 +116,7 @@ impl Server {
     async fn note_search(
         &self,
         Parameters(input): Parameters<Search>,
-    ) -> Result<Json<Matches>, String> {
+    ) -> Result<Json<Read<Matches>>, String> {
         self.run(move |v| v.search(&input.query)).await
     }
 
@@ -115,7 +125,7 @@ impl Server {
     async fn note_retrieve(
         &self,
         Parameters(input): Parameters<Retrieve>,
-    ) -> Result<Json<Results>, String> {
+    ) -> Result<Json<Read<Results>>, String> {
         self.rank(move |r, v| r.search(v, Query::Text(&input.query), input.limit.unwrap_or(5)))
             .await
     }
@@ -125,20 +135,23 @@ impl Server {
     async fn related_notes(
         &self,
         Parameters(input): Parameters<Related>,
-    ) -> Result<Json<Results>, String> {
+    ) -> Result<Json<Read<Results>>, String> {
         self.rank(move |r, v| r.search(v, Query::Related(&input.path), input.limit.unwrap_or(5)))
             .await
     }
 
     /// Read one saved UTF-8 Markdown note.
     #[tool]
-    async fn note_read(&self, Parameters(input): Parameters<Target>) -> Result<Json<Note>, String> {
+    async fn note_read(
+        &self,
+        Parameters(input): Parameters<Target>,
+    ) -> Result<Json<Read<Note>>, String> {
         self.run(move |v| v.read(&input.path)).await
     }
 
     /// List paths containing unchecked Markdown tasks.
     #[tool]
-    async fn tasks_list(&self) -> Result<Json<Matches>, String> {
+    async fn tasks_list(&self) -> Result<Json<Read<Matches>>, String> {
         self.run(Vault::open_tasks).await
     }
 
@@ -147,7 +160,7 @@ impl Server {
     async fn backlinks(
         &self,
         Parameters(input): Parameters<Target>,
-    ) -> Result<Json<Matches>, String> {
+    ) -> Result<Json<Read<Matches>>, String> {
         self.run(move |v| v.backlinks(&input.path)).await
     }
 
@@ -156,7 +169,7 @@ impl Server {
     async fn outgoing_links(
         &self,
         Parameters(input): Parameters<Target>,
-    ) -> Result<Json<Matches>, String> {
+    ) -> Result<Json<Read<Matches>>, String> {
         self.run(move |v| v.links(&input.path)).await
     }
 }
@@ -165,7 +178,7 @@ impl Server {
     async fn rank(
         &self,
         search: impl FnOnce(&mut Retriever, &Vault) -> std::io::Result<Results> + Send + 'static,
-    ) -> Result<Json<Results>, String> {
+    ) -> Result<Json<Read<Results>>, String> {
         let retrieval = Arc::clone(&self.retrieval);
         self.run(move |vault| {
             let mut retriever = retrieval
@@ -178,7 +191,7 @@ impl Server {
     async fn run<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&Vault) -> std::io::Result<T> + Send + 'static,
-    ) -> Result<Json<T>, String> {
+    ) -> Result<Json<Read<T>>, String> {
         let replica = self.replica;
         let vault = Arc::clone(&self.vault);
         let grant = self.grant.clone();
@@ -191,7 +204,8 @@ impl Server {
             if let Some(grant) = &grant {
                 grant.check()?;
             }
-            Ok::<_, std::io::Error>(result)
+            let replica = view.as_ref().map(|(root, _)| crate::sync::freshness(root));
+            Ok::<_, std::io::Error>(Read { result, replica })
         })
         .await
         .map_err(|e| e.to_string())?
@@ -227,4 +241,33 @@ pub async fn serve(
         .waiting()
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_tools_keep_their_fields_and_add_replica_freshness() {
+        for tool in Server::tool_router().list_all() {
+            let schema = tool.output_schema.expect("structured output");
+            let text = serde_json::to_string(&schema).unwrap();
+            assert!(text.contains("\"replica\""), "{}: {text}", tool.name);
+            if tool.name == "note_list" {
+                assert!(
+                    text.contains("\"paths\"") && text.contains("age_seconds"),
+                    "{text}"
+                );
+            }
+            assert_eq!(schema.get("type").and_then(|t| t.as_str()), Some("object"));
+        }
+        let read = Read {
+            result: Matches::default(),
+            replica: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&read).unwrap(),
+            serde_json::json!({"paths": [], "warnings": []})
+        );
+    }
 }
