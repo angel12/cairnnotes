@@ -8,12 +8,12 @@ use std::{
     collections::{HashMap, hash_map},
     fs::{self, DirBuilder, File},
     io::Write,
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt as _},
     path::{Path, PathBuf},
 };
 use tempfile::TempDir;
 use uuid::Uuid;
-use walkdir::WalkDir;
+use walkdir::{WalkDir, os::unix::MetadataExt as _};
 
 pub const MARKER: &str = ".cairn-snapshot";
 
@@ -346,6 +346,13 @@ mod tests {
         fs::write(vault.join("Notes/._draft.md"), b"mine").unwrap();
         assert!(message(install(&root, &archive)).contains("._draft.md"));
         fs::remove_file(vault.join("Notes/._draft.md")).unwrap();
+        let alias = root.join("alias.md");
+        fs::hard_link(vault.join("Notes/a.md"), &alias).unwrap();
+        assert!(
+            message(install(&root, &archive))
+                .contains("unexpected replica file type at Notes/a.md")
+        );
+        fs::remove_file(alias).unwrap();
         fs::write(vault.join("Notes/a.md"), b"edit").unwrap();
         assert!(message(install(&root, &archive)).contains("local bytes changed in Notes/a.md"));
         fs::remove_file(vault.join("Notes/a.md")).unwrap();
