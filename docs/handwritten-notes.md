@@ -10,6 +10,14 @@ Phase 7 · Drawing feedback, recovery and link navigation · December 2026
 4. Choose **Pin** and tap a location, then **Save and copy link to here**. Paste the wikilink into a Markdown note. Drag the pin in Pin mode to change its location while keeping the same link. **Copy fixed coordinates** works during editing if the page and point already exist in the saved drawing. Save new pages or extended areas first. If saving a pin fails, retry or copy a valid fixed location. A fixed link stays at the same coordinates when the pin moves. On iPad or iPhone with finger drawing off, you can also long-press with a finger in Pen or Marker mode.
 5. Finish the current stroke before choosing **Save** to return to the reader. If an edit exceeds a drawing limit, Cairn rejects that edit and keeps the previous version available to save. **Discard** removes unsaved changes and keeps the last saved file. Discarding the first edits leaves the blank drawing in the vault.
 
+### Thickness, photos and recordings
+
+- Choose **Pen** or **Marker**, then open the point-size menu next to the color swatch. Each tool remembers its own width on this device. Changes apply to new strokes.
+- Choose **Photo**, pick an image and tap the page to place its upper-left corner. Cairn saves a JPEG copy up to 2,048 pixels on its longest edge. Photos sit above the ink and appear in PDF exports.
+- Choose **Record audio** and continue drawing. **Stop and insert** adds a recording near the top of the current page. **Cancel** discards it. Recording stops automatically after 30 minutes or when the app enters the background. Tap a recording in the reader to play or pause it.
+- In **Text** mode, drag a photo or recording to move it. Tap it to resize the photo, play the recording or remove the attachment from the page. Undo and redo include these edits. Adding media is available during ordinary editing outside **Draw together**.
+- Cairn writes attachments beside the drawing as soon as you place a photo or finish recording. Removing an attachment or discarding the drawing edits leaves those files in the vault. Paired vaults can sync them even before you save the drawing.
+
 ### Paper, labels and links
 
 - While editing, open the page counter → **Paper template** or use the grid button on an infinite canvas. Choose blank paper, ruled lines spaced 20, 28 or 36 points apart, or graph squares measuring 12, 20 or 32 points. Guides appear in the editor, reader and PDF, and stay separate from erasable ink and handwriting recognition.

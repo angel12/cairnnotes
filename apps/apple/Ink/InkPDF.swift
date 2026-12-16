@@ -14,7 +14,9 @@ struct InkPDF: FileDocument {
     FileWrapper(regularFileWithContents: data)
   }
 
-  @MainActor init(document: InkDocument, index: VaultIndex, path: String) async throws {
+  @MainActor init(document: InkDocument, index: VaultIndex, path: String, disk: VaultDisk? = nil)
+    async throws
+  {
     let buffer = NSMutableData()
     guard let consumer = CGDataConsumer(data: buffer),
       let context = CGContext(consumer: consumer, mediaBox: nil, nil)
@@ -44,6 +46,22 @@ struct InkPDF: FileDocument {
       }
       context.draw(bitmap, in: bounds)
       for box in page.boxes {
+        if let disk, let target = box.media(in: index, from: path), VaultIndex.isImage(target) {
+          let photo = try await Task.detached {
+            try NotePhoto.thumbnail(disk.file(target).read(limit: InkDocument.byteLimit))
+          }.value
+          guard let photo else { throw VaultIssue("Couldn’t export " + target) }
+          let ratio = min(box.width / CGFloat(photo.width), box.height / CGFloat(photo.height))
+          let width = CGFloat(photo.width) * ratio
+          let height = CGFloat(photo.height) * ratio
+          context.draw(
+            photo,
+            in: CGRect(
+              x: box.x - page.bounds.minX + (box.width - width) / 2,
+              y: page.bounds.maxY - box.y - (box.height + height) / 2, width: width, height: height)
+          )
+          continue
+        }
         let text =
           box.markdown == true
           ? ReadingLine(box.text, index: index, path: path, includeNotes: true).text

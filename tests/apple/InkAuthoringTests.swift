@@ -405,6 +405,20 @@ final class InkAuthoringTests: XCTestCase {
       XCTAssertNotEqual(split[1].id, "first")
     }
 
+    @MainActor func testChangingThicknessReconfiguresCurrentPencilTool() throws {
+      let session = try editor(vault())
+      let surface = InkCanvas.Surface(frame: CGRect(x: 0, y: 0, width: 400, height: 500))
+      for (mode, width) in [(InkMode.pen, 3.0), (.pen, 5.0), (.marker, 18.0), (.marker, 24.0)] {
+        surface.update(
+          InkCanvas(
+            session: session, mode: mode, thickness: width, color: .black, finger: false,
+            revision: session.canvasRevision, tap: { _, _ in }, pin: { _, _ in }))
+        let tool = try XCTUnwrap(surface.canvas.tool as? PKInkingTool)
+        XCTAssertEqual(tool.width, width)
+      }
+      XCTAssertFalse(session.dirty)
+    }
+
     @MainActor func testResizePreservesZoomAndCenter() throws {
       let session = try editor(vault())
       let surface = InkCanvas.Surface(frame: CGRect(x: 0, y: 0, width: 400, height: 500))

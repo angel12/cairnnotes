@@ -94,6 +94,8 @@ enum InkMode: String, CaseIterable {
   struct InkCanvas: UIViewRepresentable {
     let session: InkSession
     let mode: InkMode
+    var thickness: CGFloat = 3
+    var index = VaultIndex()
     let color: UIColor
     let finger: Bool
     let revision: UUID
@@ -106,6 +108,7 @@ enum InkMode: String, CaseIterable {
     final class Surface: UIView, PKCanvasViewDelegate, UIGestureRecognizerDelegate {
       let canvas = PKCanvasView()
       private let overlay = UIView()
+      private var photos: [String: UILabel] = [:]
       private let paper = UIView()
       private let guides = CAShapeLayer()
       private var cursors: (UIView & UIContentView)?
@@ -246,12 +249,14 @@ enum InkMode: String, CaseIterable {
             return
           }
         }
-        if prior?.mode != value.mode || prior?.color != value.color || prior?.finger != value.finger
+        if prior?.thickness != value.thickness || prior?.mode != value.mode
+          || prior?.color != value.color || prior?.finger != value.finger
         {
           canvas.drawingPolicy = value.finger ? .anyInput : .pencilOnly
           switch value.mode {
-          case .pen: canvas.tool = PKInkingTool(.pen, color: value.color, width: 3)
-          case .marker: canvas.tool = PKInkingTool(.marker, color: value.color, width: 18)
+          case .pen: canvas.tool = PKInkingTool(.pen, color: value.color, width: value.thickness)
+          case .marker:
+            canvas.tool = PKInkingTool(.marker, color: value.color, width: value.thickness)
           case .erase: canvas.tool = PKEraserTool(.bitmap)
           case .select: canvas.tool = PKLassoTool()
           case .text, .pin: break
@@ -268,9 +273,35 @@ enum InkMode: String, CaseIterable {
             && (value.mode == .pen || value.mode == .marker)
         }
         for view in overlay.subviews { view.removeFromSuperview() }
+        var visiblePhotos: [String: UILabel] = [:]
         for box in page.boxes {
-          let label = UILabel()
-          label.text = box.text
+          let target = box.media(in: value.index, from: value.session.path)
+          let key = box.id + ":" + (target ?? "")
+          let label = photos[key] ?? UILabel()
+          if let target, VaultIndex.isImage(target) { visiblePhotos[key] = label }
+          if photos[key] == nil {
+            label.text = box.text
+            if let target {
+              if VaultIndex.isImage(target) {
+                let photo = UIImageView()
+                photo.contentMode = .scaleAspectFit
+                photo.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                label.addSubview(photo)
+                Task { [weak photo, weak label, disk = value.session.disk] in
+                  let image = await Task.detached {
+                    (try? disk.file(target).read(limit: InkDocument.byteLimit)).flatMap(
+                      NotePhoto.thumbnail)
+                  }.value
+                  if let image {
+                    label?.text = nil
+                    photo?.image = UIImage(cgImage: image)
+                  }
+                }
+              } else {
+                label.text = "♫ Recording"
+              }
+            }
+          }
           label.textColor = .black
           label.numberOfLines = 0
           label.accessibilityIdentifier = box.id
@@ -278,6 +309,7 @@ enum InkMode: String, CaseIterable {
           label.layer.borderWidth = value.mode == .text ? 1 : 0
           overlay.addSubview(label)
         }
+        photos = visiblePhotos
         if value.mode == .pin {
           for pin in page.pins {
             let icon = UIImageView(image: UIImage(systemName: "mappin.circle.fill"))
@@ -331,7 +363,7 @@ enum InkMode: String, CaseIterable {
               .height
             label.frame = CGRect(
               x: box.x * z - offset.x, y: box.y * z - offset.y, width: width,
-              height: min(height, box.height * z))
+              height: label.subviews.isEmpty ? min(height, box.height * z) : box.height * z)
           } else if page.pins.indices.contains(i - page.boxes.count) {
             let p = page.pins[i - page.boxes.count]
             view.frame = CGRect(

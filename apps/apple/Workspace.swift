@@ -317,7 +317,10 @@ enum VaultAction: String, Identifiable {
   @Published var syncProgress: Double?
   @Published var syncNeedsAttention = false
   @Published var busy = false
-  var locked: Bool { busy || loading || (noteSheetOpen && selection.map(VaultIndex.isInk) == true) }
+  @Published var recording = false
+  var locked: Bool {
+    recording || busy || loading || (noteSheetOpen && selection.map(VaultIndex.isInk) == true)
+  }
   let demo = URL.applicationSupportDirectory.appending(path: "Trail journal")
   private var scope: URL?
   deinit { scope?.stopAccessingSecurityScopedResource() }

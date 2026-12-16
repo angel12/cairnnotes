@@ -83,6 +83,13 @@ struct NoteView: View {
   @State private var properties: Properties?
   @State private var showingTables = false
   @State private var tables: [[[String]]] = []
+  @StateObject private var recorder = NoteRecorder()
+  private var recordings: [String] {
+    let saved = links.isEmpty && dirty ? library.index.links[path] ?? [] : links
+    var seen = Set<String>()
+    return saved.filter(\.embed).compactMap { library.index.target($0, from: path) }
+      .filter { VaultIndex.isAudio($0) && seen.insert($0).inserted }
+  }
   private var images: [String] {
     var seen = Set<String>()
     return links.filter(\.embed).compactMap { library.index.target($0, from: path) }.filter {
@@ -105,8 +112,28 @@ struct NoteView: View {
         editable: !busy && !syncPending && !library.loading && original != nil,
         session: editor, mode: mode
       )
-      if mode == .formatted && !images.isEmpty { attachments }
+      if recorder.active {
+        RecordingBar(recorder: recorder) { data in
+          guard library.root == root, library.selection == path, !busy, !syncPending,
+            original != nil
+          else { throw VaultIssue("Wait for the note to finish loading, then retry.") }
+          let asset = try disk.addMedia(data, beside: path, audio: true)
+          library.index.addAsset(asset)
+          editor.insert("![[" + (asset as NSString).lastPathComponent + "]]")
+          flushAutosave()
+        }
+      }
+      if !recordings.isEmpty || (mode == .formatted && !images.isEmpty) { attachments }
       footer
+    }
+    .onChange(of: recorder.active) { _, active in library.recording = active }
+    .alert(
+      "Recording",
+      isPresented: Binding(get: { recorder.issue != nil }, set: { if !$0 { recorder.issue = nil } })
+    ) {
+      Button("OK") {}
+    } message: {
+      Text(recorder.issue ?? "")
     }
     .navigationTitle(title)
     .navigationSubtitleOnMac(folder.isEmpty ? (library.root?.lastPathComponent ?? "") : folder)
@@ -183,6 +210,8 @@ struct NoteView: View {
     }
     .onChange(of: scenePhase) { _, phase in if phase != .active { flushAutosave() } }
     .onDisappear {
+      recorder.cancel()
+      library.recording = false
       library.noteSheetOpen = false
       flushAutosave()
       if library.composer === editor { library.composer = nil }
@@ -469,6 +498,8 @@ struct NoteView: View {
       }.disabled(busy || syncPending || original == nil)
       Button("Rename or move…", systemImage: "folder") { library.action = .move }
         .disabled(dirty || library.locked)
+      Button("Record audio", systemImage: "mic") { recorder.start() }
+        .disabled(recorder.active || busy || syncPending || library.loading || original == nil)
       Button("Paste image", systemImage: "photo") {
         if let bytes = CairnTextView.clipboardImage() {
           paste(bytes)
@@ -509,7 +540,10 @@ struct NoteView: View {
       Divider()
       ScrollView(.horizontal, showsIndicators: false) {
         HStack(spacing: 10) {
-          ForEach(images, id: \.self) { name in
+          ForEach(recordings, id: \.self) { name in
+            RecordingPlayer(disk: disk, path: name)
+          }
+          ForEach(mode == .formatted ? images : [], id: \.self) { name in
             Button {
               previewImage = name
             } label: {

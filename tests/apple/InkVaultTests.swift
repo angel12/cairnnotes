@@ -21,6 +21,44 @@ final class InkVaultTests: XCTestCase {
     return disk
   }
 
+  @MainActor func testMediaEmbedsSurviveDrawingAndMarkdownReload() async throws {
+    let disk = try vault()
+    let audio = try disk.addMedia(Data([1, 2, 3]), beside: drawing, audio: true)
+    let png = try XCTUnwrap(
+      Data(
+        base64Encoded:
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+      ))
+    let (jpeg, size) = try NotePhoto.prepare(png)
+    XCTAssertEqual(size, CGSize(width: 320, height: 320))
+    let photo = try disk.addMedia(jpeg, beside: drawing, audio: false)
+    var page = InkDocument.Page.blank()
+    for asset in [audio, photo] {
+      XCTAssertTrue(asset.hasPrefix("Field/"))
+      page.boxes.append(
+        .init(
+          id: UUID().uuidString,
+          text: "![[" + (asset as NSString).lastPathComponent + "]]", markdown: true,
+          x: 20, y: asset == photo ? 100 : 20, width: 320, height: asset == photo ? 320 : 44,
+          fontSize: 18))
+    }
+    let source = "Field/Media.cairnink"
+    try disk.create(source, data: InkDocument(pages: [page]).encoded())
+    try disk.create("Field/Media.md", data: Data(page.boxes[0].text.utf8))
+    let index = try VaultIndex(disk)
+    let link = try XCTUnwrap(index.links["Field/Media.md"]?.first)
+    XCTAssertEqual(index.target(link, from: "Field/Media.md"), audio)
+    let doc = try InkDocument.read(disk.file(source).read())
+    XCTAssertEqual(
+      doc.pages[0].boxes.compactMap { $0.media(in: index, from: source) }, [audio, photo])
+    var mixed = page.boxes[0]
+    mixed.text += " text " + page.boxes[1].text
+    XCTAssertNil(mixed.media(in: index, from: source))
+    let pdf = try await InkPDF(document: doc, index: index, path: source, disk: disk)
+    XCTAssertEqual(PDFDocument(data: pdf.data)?.pageCount, 1)
+    XCTAssertThrowsError(try disk.addMedia(Data(), beside: source, audio: true))
+  }
+
   func testInterruptedDrawingInstallRecognizesOnlyTheTwoExpectedBases() throws {
     let disk = try vault()
     let file = try disk.file(drawing)
@@ -305,6 +343,9 @@ final class InkVaultTests: XCTestCase {
         [.zero, CGPoint(x: 10, y: 42)], color: .black, marker: false)
       XCTAssertEqual(try stroke.pencilStroke().path.count, 2)
       XCTAssertEqual(stroke.tool, .pen)
+      let thick = try InkDocument.Stroke.pointer(
+        [.zero, CGPoint(x: 5, y: 10)], color: .blue, marker: true, thickness: 24)
+      XCTAssertEqual(thick.points.map(\.width), [24, 24])
       XCTAssertTrue(stroke.hit(CGPoint(x: 5, y: 21)))
       XCTAssertFalse(stroke.hit(CGPoint(x: 0, y: 42)))
     #endif
