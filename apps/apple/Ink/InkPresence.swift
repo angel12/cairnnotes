@@ -235,17 +235,20 @@ struct InkPeer: Codable, Identifiable, Equatable {
   /// A preview the peer still lists stays until it is drawn here. One the
   /// peer dropped stays until this device has caught up with that peer's
   /// commit, so committed ink never disappears before the real stroke lands.
+  /// Once caught up, a dropped preview that is still missing was undone.
+  /// Either way a preview is gone after 10 s, so a stalled exchange cannot
+  /// leave ghost ink behind.
   private func settle(now: ContinuousClock.Instant) {
     let kept = previews.filter { preview in
       guard !present.contains(preview.id), let state = previewState[preview.id] else {
         return false
       }
-      let age = state.at.duration(to: now)
-      if state.listed { return age < .seconds(10) }
+      guard state.at.duration(to: now) < .seconds(10) else { return false }
+      if state.listed { return true }
       let caughtUp =
         installedVersion != nil
         && peers.first(where: { $0.id == preview.peer })?.version == installedVersion
-      return !caughtUp && age < .seconds(3)
+      return !caughtUp
     }
     if kept != previews {
       previews = kept

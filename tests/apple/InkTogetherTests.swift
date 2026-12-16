@@ -155,6 +155,9 @@ final class InkTogetherTests: XCTestCase {
     try send()
     XCTAssertEqual(commits, 1)
     XCTAssertEqual(reader.previews.map(\.id), [fixture[0].id])
+    // A slow fetch keeps the ink. Only the safety limit retires it unseen.
+    reader.expire(now: .now + .seconds(5))
+    XCTAssertEqual(reader.previews.map(\.id), [fixture[0].id])
     reader.reconcile(current: first, installed: first, version: v2)
     XCTAssertTrue(reader.previews.isEmpty)
 
