@@ -122,6 +122,28 @@ enum InkMode: String, CaseIterable {
       }
       private var previous = PKDrawing()
       private var installed: UUID?
+      private var repaint: DispatchWorkItem?
+
+      /// PencilKit occasionally leaves a tile stale when another participant's
+      /// stroke replaces the drawing, showing only part of that stroke until
+      /// the canvas reopens. Clearing and reinstalling dirties every stroke's
+      /// bounds, so the next render covers those tiles.
+      private func scheduleRepaint(_ revision: UUID) {
+        repaint?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+          guard let self, self.installed == revision, self.canvas.drawing == self.previous
+          else { return }
+          switch self.canvas.drawingGestureRecognizer.state {
+          case .began, .changed: return
+          default: break
+          }
+          let drawing = self.previous
+          self.install(PKDrawing())
+          self.install(drawing)
+        }
+        repaint = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+      }
       private var pageID: String?
       private var workspace = CGRect.zero
       private var moving: String?
@@ -236,9 +258,11 @@ enum InkMode: String, CaseIterable {
                 translated.transform[5] -= page.editorBounds.minY
                 return try translated.pencilStroke()
               })
+            let replacing = installed != nil && pageID == page.id
             installed = value.revision
             install(next)
             setNeedsLayout()
+            if replacing && value.session.together != nil { scheduleRepaint(value.revision) }
           } catch {
             DispatchQueue.main.async {
               value.session.issue = "Cannot load the strokes on this page."

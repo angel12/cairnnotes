@@ -1,5 +1,109 @@
 import CryptoKit
+import PencilKit
 import SwiftUI
+
+/// A finished stroke that has not reached the durable drawing yet. Peers draw
+/// it until the commit containing its ID lands, so ink never blinks out
+/// between the live trail and the shared file. Points are absolute page
+/// coordinates in 1/8 pt: one Int32 pair, then Int16 deltas, big-endian.
+struct InkStrokePreview: Codable, Equatable {
+  static let maxPoints = 192
+  private static let unit = 8.0
+
+  let id: String
+  let page: String
+  let marker: Bool
+  let rgba: [UInt8]
+  let width: Double
+  let points: Data
+
+  init(id: String, page: String, marker: Bool, rgba: [UInt8], width: Double, points: Data) {
+    self.id = id
+    self.page = page
+    self.marker = marker
+    self.rgba = rgba
+    self.width = width
+    self.points = points
+  }
+
+  init?(_ stroke: InkDocument.Stroke, page: String) {
+    guard stroke.rgba.count == 4, let pencil = try? stroke.pencilStroke() else { return nil }
+    let t = pencil.transform
+    let control = pencil.path.map(\.location)
+    let length = zip(control, control.dropFirst()).reduce(0.0) {
+      $0 + hypot($1.1.x - $1.0.x, $1.1.y - $1.0.y)
+    }
+    var samples = Array(
+      pencil.path.interpolatedPoints(by: .distance(max(1, length / Double(Self.maxPoints - 2)))))
+    if samples.isEmpty { samples = Array(pencil.path) }
+    if samples.count > Self.maxPoints {
+      let step = Double(samples.count - 1) / Double(Self.maxPoints - 1)
+      samples = (0..<Self.maxPoints).map { samples[Int((Double($0) * step).rounded())] }
+    }
+    let widths = samples.map(\.size.width).sorted()
+    guard let median = widths.isEmpty ? nil : widths[widths.count / 2] else { return nil }
+    let scale = sqrt(abs(t.a * t.d - t.b * t.c))
+    self.init(
+      id: stroke.id, page: page, marker: stroke.tool == .marker,
+      rgba: stroke.rgba.map { UInt8((min(1, max(0, $0)) * 255).rounded()) },
+      width: min(128, max(0.25, ((median * scale) * 4).rounded() / 4)),
+      points: Self.encode(samples.map { $0.location.applying(t) }))
+  }
+
+  static func encode(_ points: [CGPoint]) -> Data {
+    var data = Data()
+    var last: (Int, Int)?
+    for point in points {
+      guard point.x.isFinite, point.y.isFinite, abs(point.x) < 1e7, abs(point.y) < 1e7 else {
+        continue
+      }
+      let q = (Int((point.x * unit).rounded()), Int((point.y * unit).rounded()))
+      if let l = last {
+        guard q != l, let dx = Int16(exactly: q.0 - l.0), let dy = Int16(exactly: q.1 - l.1)
+        else { continue }
+        withUnsafeBytes(of: dx.bigEndian) { data.append(contentsOf: $0) }
+        withUnsafeBytes(of: dy.bigEndian) { data.append(contentsOf: $0) }
+      } else {
+        withUnsafeBytes(of: Int32(q.0).bigEndian) { data.append(contentsOf: $0) }
+        withUnsafeBytes(of: Int32(q.1).bigEndian) { data.append(contentsOf: $0) }
+      }
+      last = q
+    }
+    return data
+  }
+
+  func decoded() -> [CGPoint]? {
+    let b = [UInt8](points)
+    guard b.count >= 8, (b.count - 8) % 4 == 0, b.count <= 8 + 4 * (Self.maxPoints - 1) else {
+      return nil
+    }
+    func int32(_ i: Int) -> Int {
+      Int(Int32(bitPattern: UInt32(b[i]) << 24 | UInt32(b[i + 1]) << 16 | UInt32(b[i + 2]) << 8
+        | UInt32(b[i + 3])))
+    }
+    func int16(_ i: Int) -> Int { Int(Int16(bitPattern: UInt16(b[i]) << 8 | UInt16(b[i + 1]))) }
+    var x = int32(0)
+    var y = int32(4)
+    var result = [CGPoint(x: Double(x) / Self.unit, y: Double(y) / Self.unit)]
+    for i in stride(from: 8, to: b.count, by: 4) {
+      x += int16(i)
+      y += int16(i + 2)
+      result.append(CGPoint(x: Double(x) / Self.unit, y: Double(y) / Self.unit))
+    }
+    return result
+  }
+}
+
+/// A peer's pending stroke as drawn here, clamped to this device's page.
+struct InkPeerStroke: Identifiable, Equatable {
+  let id: String
+  let peer: UUID
+  let page: String
+  let marker: Bool
+  let color: Color
+  let width: CGFloat
+  let points: [CGPoint]
+}
 
 /// Each packet replaces the entire trail. A missed update needs no replay.
 struct InkPeer: Codable, Identifiable, Equatable {
@@ -10,6 +114,10 @@ struct InkPeer: Codable, Identifiable, Equatable {
   var marker = false
   var drawing = false
   var points: [CGPoint] = []
+  /// The sender's installed drawing commit. A change prompts peers to fetch it.
+  var version: UUID? = nil
+  /// Finished strokes not yet in `version`, oldest first.
+  var strokes: [InkStrokePreview]? = nil
   var color: Color {
     let colors: [Color] = [.indigo, .pink, .teal, .orange, .purple, .blue]
     return colors[Int(id.uuid.0) % colors.count]
@@ -30,7 +138,14 @@ struct InkPeer: Codable, Identifiable, Equatable {
 
 @MainActor final class InkPresence: ObservableObject {
   @Published private(set) var peers: [InkPeer] = []
+  @Published private(set) var previews: [InkPeerStroke] = []
   private(set) var local: InkPeer
+  /// Called when a peer reports a drawing commit this device has not installed.
+  var onRemoteCommit: (@MainActor () -> Void)?
+  private var installedVersion: UUID?
+  private var present = Set<String>()
+  private var previewState: [String: (listed: Bool, at: ContinuousClock.Instant)] = [:]
+  private static let maxLocalStrokes = 16
   private var seen: [UUID: ContinuousClock.Instant] = [:]
   private var changed = true
   private var heartbeat = ContinuousClock.now
@@ -88,6 +203,100 @@ struct InkPeer: Codable, Identifiable, Equatable {
     changed = true
   }
 
+  /// Publish strokes this editor just recorded until they are committed.
+  func share(_ strokes: [InkDocument.Stroke], page: String) {
+    let added = strokes.compactMap { InkStrokePreview($0, page: page) }
+    guard !added.isEmpty else { return }
+    var list = (local.strokes ?? []) + added
+    if list.count > Self.maxLocalStrokes { list.removeFirst(list.count - Self.maxLocalStrokes) }
+    local.strokes = list
+    changed = true
+  }
+
+  /// Call whenever the editor's document or installed commit changes. Drops
+  /// local previews that were committed or undone and peers' previews that
+  /// this device now draws itself.
+  func reconcile(current: InkDocument, installed: InkDocument, version: UUID) {
+    present = Set(current.pages.lazy.flatMap { $0.strokes.lazy.map(\.id) })
+    let committed = Set(installed.pages.lazy.flatMap { $0.strokes.lazy.map(\.id) })
+    let pending = (local.strokes ?? []).filter {
+      present.contains($0.id) && !committed.contains($0.id)
+    }
+    let strokes = pending.isEmpty ? nil : pending
+    if local.version != version || local.strokes != strokes {
+      local.version = version
+      local.strokes = strokes
+      changed = true
+    }
+    installedVersion = version
+    settle(now: .now)
+  }
+
+  /// A preview the peer still lists stays until it is drawn here. One the
+  /// peer dropped stays until this device has caught up with that peer's
+  /// commit, so committed ink never disappears before the real stroke lands.
+  private func settle(now: ContinuousClock.Instant) {
+    let kept = previews.filter { preview in
+      guard !present.contains(preview.id), let state = previewState[preview.id] else {
+        return false
+      }
+      let age = state.at.duration(to: now)
+      if state.listed { return age < .seconds(10) }
+      let caughtUp =
+        installedVersion != nil
+        && peers.first(where: { $0.id == preview.peer })?.version == installedVersion
+      return !caughtUp && age < .seconds(3)
+    }
+    if kept != previews {
+      previews = kept
+      let ids = Set(kept.map(\.id))
+      previewState = previewState.filter { ids.contains($0.key) }
+    }
+  }
+
+  private func accept(_ peer: InkPeer, pages: [InkDocument.Page], now: ContinuousClock.Instant) {
+    let listed = Set((peer.strokes ?? []).map(\.id))
+    for (id, state) in previewState where state.listed && !listed.contains(id)
+      && previews.contains(where: { $0.id == id && $0.peer == peer.id })
+    {
+      previewState[id] = (false, now)
+    }
+    for stroke in peer.strokes ?? [] {
+      if previewState[stroke.id] != nil {
+        if previews.contains(where: { $0.id == stroke.id && $0.peer == peer.id }) {
+          previewState[stroke.id] = (true, now)
+        }
+        continue
+      }
+      guard !present.contains(stroke.id), previews.count < 256, !stroke.id.isEmpty,
+        stroke.id.utf8.count <= 64, stroke.rgba.count == 4, stroke.width.isFinite,
+        (0.25...128).contains(stroke.width),
+        let page = pages.first(where: { $0.id == stroke.page }),
+        let points = stroke.decoded()
+      else { continue }
+      let c = stroke.rgba.map { Double($0) / 255 }
+      previews.append(
+        InkPeerStroke(
+          id: stroke.id, peer: peer.id, page: page.id, marker: stroke.marker,
+          color: Color(.sRGB, red: c[0], green: c[1], blue: c[2], opacity: c[3]),
+          width: stroke.width, points: points.map { page.clamped($0) }))
+      previewState[stroke.id] = (true, now)
+    }
+  }
+
+  /// Newest previews win when a packet would exceed the relay's limit.
+  func sealFitting(_ peer: InkPeer) throws -> String {
+    var packet = peer
+    while true {
+      do {
+        return try seal(packet)
+      } catch SyncFault.tooLarge where packet.strokes != nil {
+        packet.strokes?.removeFirst()
+        if packet.strokes?.isEmpty == true { packet.strokes = nil }
+      }
+    }
+  }
+
   func seal(_ peer: InkPeer) throws -> String {
     let bytes = try JSONEncoder().encode(peer)
     guard let data = try AES.GCM.seal(bytes, using: key, authenticating: context).combined,
@@ -98,6 +307,7 @@ struct InkPeer: Codable, Identifiable, Equatable {
 
   func receive(_ values: [String], pages: [InkDocument.Page], now: ContinuousClock.Instant = .now) {
     var next = peers
+    var remoteCommit = false
     for value in values.prefix(64) {
       guard value.utf8.count <= 8192, let data = Data(base64Encoded: value),
         let bytes = try? AES.GCM.open(
@@ -108,20 +318,30 @@ struct InkPeer: Codable, Identifiable, Equatable {
         peer.points.count <= (peer.drawing ? 96 : 1),
         peer.points.allSatisfy({
           page.clamped($0) == $0
-        })
+        }), (peer.strokes?.count ?? 0) <= Self.maxLocalStrokes
       else { continue }
+      var stored = peer
+      stored.strokes = nil
+      let prior: UUID?
       if let i = next.firstIndex(where: { $0.id == peer.id }) {
         guard peer.sequence > next[i].sequence else { continue }
-        next[i] = peer
+        prior = next[i].version
+        next[i] = stored
       } else if next.count < 64 {
-        next.append(peer)
+        prior = nil
+        next.append(stored)
       } else {
         continue
       }
+      if let version = peer.version, version != prior, version != installedVersion {
+        remoteCommit = true
+      }
+      accept(peer, pages: pages, now: now)
       seen[peer.id] = now
     }
     if next != peers { peers = next }
     expire(now: now)
+    if remoteCommit { onRemoteCommit?() }
   }
 
   func expire(now: ContinuousClock.Instant = .now) {
@@ -134,6 +354,7 @@ struct InkPeer: Codable, Identifiable, Equatable {
         peers[i].drawing = false
       }
     }
+    settle(now: now)
   }
 
   private func request(_ url: URL) -> URLRequest {
@@ -186,7 +407,7 @@ struct InkPeer: Codable, Identifiable, Equatable {
       local.sequence += 1
       changed = false
       heartbeat = .now.advanced(by: .seconds(local.drawing ? 1 : 2))
-      _ = try await exchange(seal(local))
+      _ = try await exchange(sealFitting(local))
     }
     try Task.checkCancellation()
     if (wire.connected && wire.dirty) || .now >= refresh {
@@ -206,6 +427,8 @@ struct InkPeer: Codable, Identifiable, Equatable {
         activeRun = nil
         lift(cancelled: true)
         peers = []
+        previews = []
+        previewState.removeAll()
         seen.removeAll()
         refresh = .now
         wire = LiveWire()
@@ -267,6 +490,20 @@ struct InkPeerOverlay: View {
 
   var body: some View {
     GeometryReader { geo in
+      // Approximates PencilKit's ink until the committed stroke replaces it.
+      ForEach(presence.previews.filter { $0.page == page }) { stroke in
+        Path { path in
+          let points = stroke.points.map(project)
+          path.move(to: points[0])
+          path.addLines(points.count == 1 ? [points[0], points[0]] : points)
+        }
+        .stroke(
+          stroke.color,
+          style: StrokeStyle(
+            lineWidth: max(0.5, stroke.width * scale), lineCap: .round, lineJoin: .round)
+        )
+        .opacity(stroke.marker ? 0.5 : 1)
+      }
       ForEach(presence.peers) { peer in
         if peer.page == page, let last = peer.points.last {
           let tip = project(last)
