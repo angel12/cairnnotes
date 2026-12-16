@@ -60,6 +60,47 @@ struct SyncPlan: Codable, Sendable {
     }
   }
 
+  /// Whether this journal is provably without effect, so the next sync can plan
+  /// from the installed baseline as if the interrupted apply never ran.
+  /// `committed` means the target snapshot is in the history just refreshed.
+  /// - The baseline already names the target: only the journal removal was lost.
+  /// - An upload whose snapshot was never committed: installation always follows
+  ///   a successful publish, so no local byte changed. A reply lost after commit
+  ///   is not this case: the refreshed history then contains the target. A request
+  ///   still in flight can only commit against the old head, so it either fails
+  ///   or becomes an ordinary remote revision for the next three-way merge.
+  /// - A pull-only plan that never started installing (see `needsReplay`).
+  func isRetired(applied: UUID?, committed: Bool, current: [String: Data]) -> Bool {
+    if applied == target { return true }
+    if uploads { return !committed }
+    return !needsReplay(current)
+  }
+
+  /// Automatic sync removes at most this many files from the device in one pass.
+  static let automaticRemovalLimit = 10
+
+  /// Whether an automatic sync that would remove `removals` of the `total` files
+  /// in scope must wait for review instead: more than ten files, or more than one
+  /// in ten of the scope (always allowing one). A device publishing deletions
+  /// while part of its folder was unavailable, or an empty snapshot, then cannot
+  /// empty every other device into Trash unattended.
+  static func exceedsAutomaticRemovalLimit(_ removals: Int, of total: Int) -> Bool {
+    removals > min(automaticRemovalLimit, max(1, total / 10))
+  }
+
+  /// Files this plan moves from the device to Trash. A move keeps its bytes at
+  /// the new path and is not counted.
+  func removals(moving moves: [String: String]) -> Int {
+    let kept = output
+    return local.keys.filter { kept[$0] == nil && moves[$0] == nil }.count
+  }
+
+  /// Whether this plan only completes `pending`: its recovery with nothing left to
+  /// write locally and nothing to review. Applying it just records the baseline.
+  func finishes(_ pending: SyncPlan) -> Bool {
+    parent == pending.target && target == pending.target && local == output && warnings.isEmpty
+  }
+
   func recovery(_ current: [String: Data]) -> SyncPlan {
     let expected = output
     var files = result
@@ -120,6 +161,7 @@ struct SyncPlan: Codable, Sendable {
     }
     func recover(_ path: String, _ data: Data) { recovered.append((path, data)) }
 
+    var droppedHistory = false
     for old in base {
       let other = latest[old.fileID]
       var path = old.path
@@ -156,9 +198,25 @@ struct SyncPlan: Codable, Sendable {
         recover(path, bytes)
         continue
       }
-      if let file = try history?.combine(old: old, remote: other, path: name, local: bytes) {
-        add(file)
-        continue
+      // A co-editing state that does not match its file affects this note only:
+      // drop it and merge the text as if coediting were off, then ask for review.
+      var inconsistent = false
+      if let history {
+        do {
+          if let file = try history.combine(old: old, remote: other, path: name, local: bytes) {
+            add(file)
+            continue
+          }
+        } catch {
+          inconsistent = true
+          droppedHistory = true
+          warnings.append("Co-editing history does not match the file · merged as text · " + name)
+        }
+        // This note's co-editing history ends here. Live edits that only this
+        // device's checkpoint holds would be lost with it, so keep them.
+        if let unsaved = history.stranded(old: old, remote: other, local: bytes) {
+          recover(path, unsaved)
+        }
       }
       let merged: Data
       if bytes == other.bytes || other.bytes == old.bytes {
@@ -182,7 +240,7 @@ struct SyncPlan: Codable, Sendable {
         recover(path, bytes)
       }
       add(SyncRevision(fileID: old.fileID, path: name, bytes: merged,
-        document: merged == other.bytes ? other.document : nil))
+        document: merged == other.bytes && !inconsistent ? other.document : nil))
     }
     for file in remote where previous[file.fileID] == nil {
       if remaining[file.path] != nil { localIDs[file.path] = file.fileID }
@@ -215,9 +273,11 @@ struct SyncPlan: Codable, Sendable {
         changes.append((output[path] == nil ? "Move to local Trash · " : "Write locally · ") + path)
       }
     }
-    // Publish a new snapshot unless the server already matches its parent.
+    // Publish a new snapshot unless the server already matches its parent. Dropping
+    // a co-editing state must be published even when the bytes agree, or the same
+    // mismatch would send every later sync to review.
     let target: UUID
-    if let parent, server == output {
+    if let parent, server == output, !droppedHistory {
       target = parent
     } else {
       target = UUID()

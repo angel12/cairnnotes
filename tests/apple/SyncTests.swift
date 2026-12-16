@@ -431,9 +431,11 @@ final class SyncTests: XCTestCase {
     try JSONEncoder().encode(transition).write(to: state.appending(path: "upload-transition.json"))
     try SyncFileAction.record(in: state, from: "Note.md", to: nil)
     let base = [SyncRevision(fileID: UUID(), path: "Note.md", bytes: Data())]
-    let afterUpload = try SyncFileAction.read(in: state, baseline: transition.to, base: base, local: [:])
+    let afterUpload = try SyncFileAction.read(
+      in: state, baseline: transition.to, base: base, local: [:], inTrash: { _ in true })
     XCTAssertEqual(afterUpload.0, ["Note.md"])
-    let later = try SyncFileAction.read(in: state, baseline: UUID(), base: base, local: [:])
+    let later = try SyncFileAction.read(
+      in: state, baseline: UUID(), base: base, local: [:], inTrash: { _ in true })
     XCTAssertTrue(later.0.isEmpty)
   }
 

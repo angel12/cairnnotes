@@ -64,8 +64,42 @@ struct SyncFileAction: Codable, Sendable {
     try JSONEncoder().encode(item).write(to: state.appending(path: "action-" + item.from), options: .atomic)
   }
 
-  static func read(in state: URL, baseline: UUID, base: [SyncRevision], local: [String: Data])
-    throws -> (Set<String>, [String: String]) {
+  /// Consent covers the disappearance that followed it, nothing later. Drop a
+  /// record once its file is seen again at the old path (restored from Trash or
+  /// recreated), once the baseline it was tied to is no longer installed (the
+  /// sync that consumed it has advanced the baseline), or if it cannot be read.
+  /// A missing record only ever means review, so pruning errs towards asking.
+  /// A record written after `scanned`, when `local` was read, is newer than what
+  /// that scan can say about its file, so it is kept for the next sync.
+  static func prune(
+    in state: URL, baseline: UUID?, local: [String: Data], scanned: Date = .distantFuture
+  ) {
+    let fm = FileManager.default
+    guard let names = try? fm.contentsOfDirectory(atPath: state.path) else { return }
+    let records = names.filter { $0.hasPrefix("action-") }
+    guard !records.isEmpty else { return }
+    let present = Set(local.keys.map(digest))
+    for name in records {
+      let url = state.appending(path: name)
+      let written = (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+      if let written, written >= scanned { continue }
+      if let action = try? JSONDecoder().decode(Self.self, from: Data(contentsOf: url)),
+        "action-" + action.from == name, !present.contains(action.from), let baseline,
+        action.baseline == baseline || action.nextBaseline == baseline
+      {
+        continue
+      }
+      try? fm.removeItem(at: url)
+    }
+  }
+
+  /// `inTrash` reports whether Cairn's Trash still holds a file whose scope-relative
+  /// path has this digest. A trash record is honoured only while it does, so a note
+  /// restored from Trash that later disappears for another reason needs review.
+  static func read(
+    in state: URL, baseline: UUID, base: [SyncRevision], local: [String: Data],
+    inTrash: (String) -> Bool
+  ) throws -> (Set<String>, [String: String]) {
     var trashed = Set<String>()
     var moved: [String: String] = [:]
     let missing = base.filter { local[$0.path] == nil }
@@ -79,7 +113,10 @@ struct SyncFileAction: Codable, Sendable {
         guard FileManager.default.fileExists(atPath: url.path) else { break }
         let action = try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
         guard action.from == path, action.baseline == baseline || action.nextBaseline == baseline else { break }
-        guard let next = action.to else { trashed.insert(file.path); break }
+        guard let next = action.to else {
+          if inTrash(path) { trashed.insert(file.path) }
+          break
+        }
         if let destination = destinations[next] {
           moved[file.path] = destination
           break
@@ -187,7 +224,16 @@ struct SyncFolder: Sendable {
     }
   }
 
-  func scan() throws -> [String: Data] {
+  /// Visible files by relative path. `skipped` names files that cannot sync because
+  /// their name has a reserved character; they are left alone, never treated as missing.
+  struct Inventory {
+    var files: [String: Data] = [:]
+    var skipped: [String] = []
+  }
+
+  func scan() throws -> [String: Data] { try inventory().files }
+
+  func inventory() throws -> Inventory {
     try validate()
     let fm = FileManager.default
     let keys: Set<URLResourceKey> = [
@@ -205,7 +251,7 @@ struct SyncFolder: Sendable {
           return false
         })
     else { throw NoteError.unavailable }
-    var files: [String: Data] = [:]
+    var result = Inventory()
     var names = Set<String>()
     for case let url as URL in items {
       if url.lastPathComponent.hasPrefix(".") {
@@ -226,14 +272,19 @@ struct SyncFolder: Sendable {
       guard components.starts(with: canonical.pathComponents) else { throw NoteError.unsafePath }
       let path = url.pathComponents.suffix(components.count - canonical.pathComponents.count)
         .joined(separator: "/")
+      guard VaultDisk.acceptsPath(path) else {
+        result.skipped.append(path)
+        continue
+      }
       guard names.insert(linkKey(path: path)).inserted else {
         throw VaultIssue("Rename duplicate paths before syncing · " + path)
       }
-      files[path] = try disk.file(path).read()
+      result.files[path] = try disk.file(path).read()
     }
     if let failure { throw failure }
     try validate()
-    return files
+    result.skipped.sort()
+    return result
   }
 
   func checkDestinations(_ files: [SyncRevision]) throws {
@@ -243,6 +294,9 @@ struct SyncFolder: Sendable {
       throw VaultIssue("Resolve duplicate filenames before syncing.")
     }
     for file in files {
+      guard VaultDisk.acceptsPath(file.path) else {
+        throw VaultIssue("Cannot write a reserved character or hidden folder · " + file.path)
+      }
       let destination = try disk.file(file.path).url
       if FileManager.default.fileExists(atPath: destination.path) {
         let flags = try destination.resourceValues(forKeys: [.isDirectoryKey, .isHiddenKey])
@@ -323,7 +377,16 @@ struct SyncPreview: Sendable {
   let needsBaseline: Bool
   let liveSafe: Bool
   var moves: [String: String] = [:]
+  /// Files left out of this sync, see `SyncFolder.Inventory.skipped`.
+  var skipped: [String] = []
   var canApply: Bool { access != .viewer || !plan.uploads }
+
+  /// Names the files left out, without blocking the files that can sync.
+  var skippedNotice: String? {
+    guard let first = skipped.first else { return nil }
+    let more = skipped.count > 1 ? " and \(skipped.count - 1) more" : ""
+    return "Not synced · rename without \\ : < > | ? * · " + first + more
+  }
 }
 
 actor VaultSync {
@@ -466,15 +529,30 @@ actor VaultSync {
     let lock = try acquire()
     defer { Darwin.close(lock) }
     try await archive.transport.checkOwnership()
-    let local = try folder.scan()
-    try await refresh()
-    let access = await archive.transport.access
-    UserDefaults.standard.set(access?.rawValue ?? "legacy", forKey: roleKey)
+    let scanned = Date()
+    let inventory = try folder.inventory()
+    let local = inventory.files
+    // The lock keeps the baseline fixed for the rest of the preview.
     let applied =
       FileManager.default.fileExists(atPath: baseline.path)
       ? try JSONDecoder().decode(UUID.self, from: Data(contentsOf: baseline)) : nil
+    // Before the network, so a note restored while offline loses its consent.
+    SyncFileAction.prune(in: state, baseline: applied, local: local, scanned: scanned)
+    try await refresh()
+    let access = await archive.transport.access
+    UserDefaults.standard.set(access?.rawValue ?? "legacy", forKey: roleKey)
     let latest = archive.history.last?.id
-    let pending = try loadPlan()
+    var pending = try loadPlan()
+    if let stale = pending,
+      stale.isRetired(
+        applied: applied, committed: archive.history.contains { $0.id == stale.target },
+        current: local)
+    {
+      // Nothing was committed or installed. Leaving the journal would pin every
+      // later automatic sync, and coediting, behind a manual review.
+      try FileManager.default.removeItem(at: journal)
+      pending = nil
+    }
     var notices: [String] = []
     let plan: SyncPlan
     var safe = false
@@ -490,9 +568,17 @@ actor VaultSync {
         )
       }
       plan = pending.recovery(local)
+      // A committed upload whose files already match it needs only the baseline.
+      safe = applied != nil && plan.finishes(pending)
     } else {
       var base = try await archive.files(applied)
       let remote = applied == latest ? base : try await archive.files(latest)
+      // A skipped file must never look deleted. Only a file that was never synced
+      // can be skipped; otherwise stop and name it.
+      let unsyncable = Set(inventory.skipped.map { linkKey(path: $0) })
+      if let synced = (base + remote).first(where: { unsyncable.contains(linkKey(path: $0.path)) }) {
+        throw VaultIssue("Rename to sync · reserved character in a synced file · " + synced.path)
+      }
       var deferred = false
       if FileManager.default.fileExists(atPath: deferredBase.path) {
         let box = try AES.GCM.SealedBox(combined: Data(contentsOf: deferredBase))
@@ -511,11 +597,26 @@ actor VaultSync {
       }
       var actions: (Set<String>, [String: String]) = ([], [:])
       if automatic, access == .editor, let applied {
-        actions = try SyncFileAction.read(in: state, baseline: applied, base: base, local: local)
+        let prefix = folder.folder.isEmpty ? "" : folder.folder + "/"
+        var trash: Set<String>?
+        actions = try SyncFileAction.read(in: state, baseline: applied, base: base, local: local) {
+          // Cairn trashes into the vault's Trash; a folder can also hold its own.
+          // An unreadable Trash grants no consent.
+          if trash == nil {
+            let vaultWide = ((try? folder.vault.trashed()) ?? []).filter { $0.path.hasPrefix(prefix) }
+              .map { String($0.path.dropFirst(prefix.count)) }
+            let scoped = prefix.isEmpty ? [] : ((try? folder.disk.trashed()) ?? []).map(\.path)
+            trash = Set((vaultWide + scoped).map(SyncFileAction.digest))
+          }
+          return trash?.contains($0) == true
+        }
       }
       plan = try SyncPlan.make(
         base: base, remote: remote, local: local, parent: latest,
-        deleteMissing: deleteMissing && access != .viewer, history: history, trashed: actions.0, moved: actions.1)
+        // A file renamed to a name that cannot sync looks deleted at its old path.
+        // Never publish that as a deletion; ask for review instead.
+        deleteMissing: deleteMissing && access != .viewer && inventory.skipped.isEmpty,
+        history: history, trashed: actions.0, moved: actions.1)
       let names = Dictionary(uniqueKeysWithValues: plan.result.map { ($0.fileID, $0.path) })
       for old in base {
         if let next = names[old.fileID], old.path != next { moves[old.path] = next }
@@ -526,6 +627,13 @@ actor VaultSync {
         && (!plan.uploads || access == .editor)
         && (automatic || (base.allSatisfy { local[$0.path] != nil && output[$0.path] != nil }
           && remote.allSatisfy { output[$0.path] != nil }))
+      if automatic, safe {
+        let removals = plan.removals(moving: moves)
+        if SyncPlan.exceedsAutomaticRemovalLimit(removals, of: plan.local.count) {
+          safe = false
+          notices.append("\(removals) files would move to Trash · more than automatic sync removes at once")
+        }
+      }
     }
     try folder.checkDestinations(plan.result)
     for file in plan.result {
@@ -558,7 +666,7 @@ actor VaultSync {
     return SyncPreview(
       plan: plan, history: archive.history, queued: await archive.transport.pending,
       notices: notices, access: access, needsBaseline: applied != latest,
-      liveSafe: safe && notices.isEmpty, moves: moves)
+      liveSafe: safe && notices.isEmpty, moves: moves, skipped: inventory.skipped)
   }
 
   enum ApplyResult { case installed, noLocalWrites, deferred }
@@ -570,9 +678,6 @@ actor VaultSync {
     let lock = try acquire()
     defer { Darwin.close(lock) }
     try await archive.transport.checkOwnership()
-    if canInstallAutomatically != nil, hasPendingWork {
-      throw VaultIssue("Review the interrupted sync in Private sync.")
-    }
     let writesFiles = plan.local != plan.output
     let transitionURL = state.appending(path: "upload-transition.json")
     let trackActions = canInstallAutomatically != nil && plan.uploads && !writesFiles
@@ -585,6 +690,16 @@ actor VaultSync {
     guard try folder.scan() == plan.local else { throw NoteError.changed }
     try await refresh()
     guard archive.history.last?.id == plan.parent else { throw SyncFault.historyChanged }
+    // Recheck the journal against the refreshed history before replacing it.
+    if canInstallAutomatically != nil, let pending = try loadPlan() {
+      let applied =
+        FileManager.default.fileExists(atPath: baseline.path)
+        ? try JSONDecoder().decode(UUID.self, from: Data(contentsOf: baseline)) : nil
+      let committed = archive.history.contains { $0.id == pending.target }
+      guard pending.isRetired(applied: applied, committed: committed, current: plan.local)
+        || (applied != nil && plan.finishes(pending))
+      else { throw VaultIssue("Review the interrupted sync in Private sync.") }
+    }
     // Refresh rechecks the role, including when the server has no new revisions.
     if plan.uploads, await archive.transport.access == .viewer { throw SyncFault.http(403) }
     try folder.validate()
