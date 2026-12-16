@@ -112,7 +112,7 @@ pub fn routes(path: PathBuf) -> Result<Router, Box<dyn std::error::Error>> {
                 format!("CAIRN_METRICS_TOKEN needs at least {MIN_TOKEN} characters").into(),
             );
         }
-        Ok(t) => Some(format!("{:x}", Sha256::digest(t.as_bytes()))),
+        Ok(t) => Some(crate::backup::hex(&Sha256::digest(t.as_bytes()))),
         Err(_) => None,
     };
     let ops = Arc::new(Ops {
@@ -175,7 +175,7 @@ fn actor(headers: &HeaderMap) -> Option<String> {
         .to_str()
         .ok()?
         .strip_prefix("Bearer ")?;
-    Some(format!("{:x}", Sha256::digest(token.as_bytes()))[..16].to_owned())
+    Some(crate::backup::hex(&Sha256::digest(token.as_bytes()))[..16].to_owned())
 }
 
 /// Data for the browser console's operations panel.
@@ -232,7 +232,7 @@ impl Ops {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .ok_or(StatusCode::UNAUTHORIZED)?;
-        let digest = format!("{:x}", Sha256::digest(presented.as_bytes()));
+        let digest = crate::backup::hex(&Sha256::digest(presented.as_bytes()));
         if bool::from(digest.as_bytes().ct_eq(expected.as_bytes())) {
             Ok(())
         } else {

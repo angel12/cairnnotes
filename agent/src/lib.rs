@@ -30,6 +30,15 @@ const READ: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC);
 const DIRECTORY: OFlags = READ.union(OFlags::DIRECTORY);
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    hex
+}
+
 /// A pinned directory. Tool arguments can never select another root.
 pub struct Vault(File);
 
@@ -333,7 +342,7 @@ impl Vault {
         }
         Ok(Note {
             path: path.to_owned(),
-            revision: format!("{:x}", Sha256::digest(body.as_bytes())),
+            revision: sha256_hex(body.as_bytes()),
             body,
         })
     }

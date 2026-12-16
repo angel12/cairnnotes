@@ -129,7 +129,7 @@ impl Console {
     pub(super) fn enroll(&self, v: &Value, actor: &str) -> Reply {
         // SPKI encoding of a WebCrypto 3072-bit RSA key with exponent 65537.
         let public = blob(&v["public"], 422)?;
-        let id = format!("{:x}", Sha256::digest(public.as_bytes()));
+        let id = crate::backup::hex(&Sha256::digest(public.as_bytes()));
         let n = self
             .db
             .execute(
@@ -157,7 +157,7 @@ impl Console {
     pub(super) fn protect(&mut self, v: &Value) -> Reply {
         let share = required(v, "share")?;
         let original = root(&self.grants, share)?;
-        let hash = format!("{:x}", Sha256::digest(required(v, "token")?.as_bytes()));
+        let hash = crate::backup::hex(&Sha256::digest(required(v, "token")?.as_bytes()));
         let tx = self.db.transaction().map_err(internal)?;
         if effective(&tx, share, &original).map_err(internal)? != hash {
             return Err(Status::FORBIDDEN);

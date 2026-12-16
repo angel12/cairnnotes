@@ -178,7 +178,7 @@ fn credential(headers: &HeaderMap) -> Result<String, Status> {
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or(Status::UNAUTHORIZED)?;
-    Ok(format!("{:x}", Sha256::digest(token.as_bytes())))
+    Ok(crate::backup::hex(&Sha256::digest(token.as_bytes())))
 }
 
 impl Server {

@@ -72,7 +72,7 @@ pub(super) fn audit(
 }
 
 fn digest(token: &str) -> String {
-    format!("{:x}", Sha256::digest(token.as_bytes()))
+    crate::backup::hex(&Sha256::digest(token.as_bytes()))
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {

@@ -16,7 +16,7 @@ const MEMBER: &str = "33333333333333333333333333333333";
 const SECOND: &str = "44444444444444444444444444444444";
 
 fn hash(token: &str) -> String {
-    format!("{:x}", Sha256::digest(token.as_bytes()))
+    crate::backup::hex(&Sha256::digest(token.as_bytes()))
 }
 
 struct Fixture {

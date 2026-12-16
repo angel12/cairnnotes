@@ -1,6 +1,5 @@
 //! Only the explicit installer accesses the network. Inference accepts pinned local assets.
 use model2vec_rs::model::StaticModel;
-use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{self, Read},
@@ -37,9 +36,7 @@ impl Asset {
     fn verified(&self, input: impl Read) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
         input.take(self.bytes + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 != self.bytes
-            || format!("{:x}", Sha256::digest(&bytes)) != self.sha256
-        {
+        if bytes.len() as u64 != self.bytes || crate::sha256_hex(&bytes) != self.sha256 {
             return Err(io::Error::other(format!(
                 "model checksum failed for {}",
                 self.name

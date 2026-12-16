@@ -810,7 +810,7 @@ impl Console {
         }
         let proof = v.get("token").is_some();
         let hash = if proof {
-            format!("{:x}", Sha256::digest(required(v, "token")?.as_bytes()))
+            crate::backup::hex(&Sha256::digest(required(v, "token")?.as_bytes()))
         } else if admin {
             required(v, "hash")?.to_owned()
         } else {

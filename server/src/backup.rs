@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, BufRead, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
@@ -580,9 +580,23 @@ fn pin_path(file: &Path) -> PathBuf {
 }
 
 fn digest_file(path: &Path) -> Result<FileDigest> {
-    let mut file = File::open(path).with_context(|| format!("reading {}", path.display()))?;
+    let file = File::open(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut reader = io::BufReader::new(file);
     let mut hasher = Sha256::new();
-    let bytes = io::copy(&mut file, &mut hasher)?;
+    let mut bytes = 0;
+    loop {
+        let chunk = match reader.fill_buf() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if chunk.is_empty() {
+            break;
+        }
+        hasher.update(chunk);
+        let count = chunk.len();
+        bytes += count as u64;
+        reader.consume(count);
+    }
     Ok(FileDigest {
         file: path
             .file_name()
@@ -622,6 +636,19 @@ fn write_new(path: &Path, bytes: &[u8], created: &mut Vec<PathBuf>) -> Result<()
 mod tests {
     use super::*;
     use crate::admin::Mode;
+
+    #[test]
+    fn digest_counts_and_hashes_a_partial_final_buffer() {
+        let dir = Scratch::new("digest");
+        let path = dir.0.join("sample");
+        fs::write(&path, vec![b'a'; 65_537]).unwrap();
+        let digest = digest_file(&path).unwrap();
+        assert_eq!(digest.bytes, 65_537);
+        assert_eq!(
+            digest.sha256,
+            "008ffc88d3c96a9f307524eb361e47c5222a887fc45fa0c1fb8d429c5c23b430"
+        );
+    }
 
     struct Scratch(PathBuf);
 
