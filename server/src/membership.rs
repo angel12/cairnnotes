@@ -61,9 +61,10 @@ pub fn access(
     Ok(role)
 }
 
+/// Logs a storage error; a busy or locked database is 503 so clients retry.
 fn internal(err: rusqlite::Error) -> Status {
     eprintln!("Storage error: {err}");
-    Status::INTERNAL_SERVER_ERROR
+    operations::sqlite_status(err)
 }
 
 /// A uniqueness violation is a genuine conflict; any other storage failure is
@@ -169,14 +170,19 @@ fn handle(
                 .device
                 .filter(|d| valid_hash(d))
                 .ok_or(Status::BAD_REQUEST)?;
-            // Only the first claimant can bind a device to this invitation.
+            // Only the first claimant can bind a device to this invitation. A device
+            // already bound elsewhere gets the same 403 as a used or expired ticket, so
+            // a ticket holder cannot probe which device hashes are members anywhere.
             let changed = tx
                 .execute(
                     "UPDATE members_v1 SET device=?1,ticket=NULL
                 WHERE share=?2 AND id=?3 AND ticket=?4 AND expires>unixepoch() AND device IS NULL",
                     params![device, share, c.id, digest],
                 )
-                .map_err(conflict)?;
+                .map_err(|err| match conflict(err) {
+                    Status::CONFLICT => Status::FORBIDDEN,
+                    status => status,
+                })?;
             if changed == 0 {
                 return Err(Status::FORBIDDEN);
             }

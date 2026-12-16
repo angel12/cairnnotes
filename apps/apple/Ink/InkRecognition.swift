@@ -17,8 +17,8 @@ extension InkDocument.Page {
 
   var recognitionTiles: [RecognitionTile] {
     var tiles: [RecognitionTile] = []
-    for y in stride(from: 0.0, to: height, by: 1024) {
-      for x in stride(from: 0.0, to: width, by: 1024) {
+    for y in stride(from: bounds.minY, to: bounds.maxY, by: 1024) {
+      for x in stride(from: bounds.minX, to: bounds.maxX, by: 1024) {
         let core = CGRect(x: x, y: y, width: 1024, height: 1024).intersection(bounds)
         tiles.append(
           RecognitionTile(core: core, crop: core.insetBy(dx: -128, dy: -128).intersection(bounds)))

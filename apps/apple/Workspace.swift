@@ -12,7 +12,6 @@ enum VaultAction: String, Identifiable {
   case quick = "Quick switcher"
   case capture = "Daily notes and templates"
   case note = "New note"
-  case ink = "New handwritten note"
   case folder = "New folder"
   case move = "Rename or move"
   case trash = "Trash"
@@ -49,12 +48,25 @@ enum VaultAction: String, Identifiable {
         window.open(base, select: window === self ? path : window.selection, liveSync: window !== self)
       }
     }
+
+    /// Before the app exits, save every window's latest edit, or keep it as a draft.
+    static func autosaveAllWindows() {
+      for window in windows.allObjects { window.autosave() }
+    }
+
+    func windowAppeared() { Self.windows.add(self) }
   #endif
   @Published var capture = CaptureSettings() {
     didSet { templates = capture.templates(in: index.paths) }
   }
   private(set) var templates: [String] = []
-  @Published var index = VaultIndex()
+  @Published var index = VaultIndex() {
+    didSet {
+      indexRevision &+= 1
+      if !search.isEmpty { scheduleSearch() }
+    }
+  }
+  private var indexRevision = 0
   private(set) var currentPath: String?
   @Published var root: URL? {
     didSet { if root != oldValue { currentPath = root.map(RecentVault.path) } }
@@ -64,6 +76,7 @@ enum VaultAction: String, Identifiable {
   @Published private(set) var selection: String? {
     didSet {
       if oldValue != selection {
+        newDrawing = nil
         inkJump = nil
         incomingNote = nil
         renamedNote = nil
@@ -71,7 +84,36 @@ enum VaultAction: String, Identifiable {
       trackTab(selection)
     }
   }
-  @Published var search = ""
+  @Published var search = "" {
+    didSet { if search != oldValue { scheduleSearch() } }
+  }
+  // Sidebar results for `searchedQuery`, computed off the main actor after a
+  // short pause and again whenever the index changes (#124).
+  @Published private(set) var searchResults: [String] = []
+  @Published private(set) var searchedQuery = ""
+  private var searchTask: Task<Void, Never>?
+  private static let searchDelay = Duration.milliseconds(150)
+
+  private func scheduleSearch() {
+    searchTask?.cancel()
+    guard !search.isEmpty else {
+      searchTask = nil
+      searchResults = []
+      searchedQuery = ""
+      return
+    }
+    searchTask = Task { [weak self] in
+      do { try await Task.sleep(for: Self.searchDelay) } catch { return }
+      guard let self else { return }
+      let query = self.search
+      let revision = self.indexRevision
+      let snapshot = self.index
+      let results = await Task.detached(priority: .userInitiated) { snapshot.search(query) }.value
+      guard !Task.isCancelled, self.search == query, self.indexRevision == revision else { return }
+      self.searchResults = results
+      self.searchedQuery = query
+    }
+  }
   @Published var dirty = false {
     didSet { if !dirty { activeDraft = nil; rebaseRetry?.cancel(); rebaseRetry = nil } }
   }
@@ -90,6 +132,8 @@ enum VaultAction: String, Identifiable {
   var renamedNote: (from: String, to: String)?
   private var rebaseRetry: Task<Void, Never>?
   private var activeDraft: PendingEdit?
+  /// The window's editor, so leaving a note commits an open input-method composition first.
+  weak var composer: EditorSession?
   private(set) var resumeLiveSyncAt = ContinuousClock.now
 
   var draftText: String? {
@@ -107,15 +151,19 @@ enum VaultAction: String, Identifiable {
     activeDraft = PendingEdit(
       pipeline: pipeline, disk: disk, path: path, original: original, text: text,
       canRebase: canRebase, completion: completion)
-    dirty = true
+    // Publishing an unchanged value still re-renders every observer on each keystroke.
+    if !dirty { dirty = true }
     pipeline.schedule(disk: disk, path: path, original: original, text: text) { [weak self] in
-      self?.autosave()
+      self?.autosave(commit: false)
     }
   }
 
   // Navigation and scene changes must finish the latest edit before replacing the editor.
+  // They also commit text an input method is still composing, which is not staged until then.
+  // A typing pause (`commit: false`) leaves the composition alone and saves the text before it.
   @discardableResult
-  func autosave() -> Bool {
+  func autosave(commit: Bool = true) -> Bool {
+    if commit { composer?.commitComposition() }
     guard let edit = activeDraft else { return true }
     var data = Data(edit.text.utf8)
     var text = edit.text
@@ -149,7 +197,7 @@ enum VaultAction: String, Identifiable {
               }
               guard !Task.isCancelled else { return }
               self?.rebaseRetry = nil
-              self?.autosave()
+              self?.autosave(commit: false)
             }
           }
           return false
@@ -165,7 +213,8 @@ enum VaultAction: String, Identifiable {
       let links = noteLinks(source: edit.text)
       do {
         try edit.pipeline.flush()
-        let draft = VaultDisk.draft(edit.text, path: edit.path, original: edit.original)
+        let draft = VaultDisk.draft(
+          edit.text, path: edit.path, original: edit.original, session: edit.pipeline.session)
         if case NoteError.changed = error, !index.drafts.contains(where: { $0.path == draft.path })
         {
           self.error =
@@ -206,6 +255,21 @@ enum VaultAction: String, Identifiable {
     dirty = false
     selection = path
     return true
+  }
+
+  /// The window is closing. Save or keep the latest edit, then drop it: its
+  /// completion refers back to this library and the editor, and would keep both
+  /// alive (and agent reviews blocked) after the window has gone.
+  func windowClosed() {
+    if autosave() {
+      activeDraft = nil
+      rebaseRetry?.cancel()
+      rebaseRetry = nil
+    }
+    composer = nil
+    #if os(macOS)
+      Self.windows.remove(self)
+    #endif
   }
 
   @Published var loading = false
@@ -259,7 +323,7 @@ enum VaultAction: String, Identifiable {
 
   func open(
     _ url: URL, select preferred: String? = nil, report: Bool = false, liveSync: Bool = false,
-    onFailure: ((Error) -> Void)? = nil, onOpened: (() async -> Void)? = nil
+    editNewDrawing: Bool = false, onFailure: ((Error) -> Void)? = nil, onOpened: (() async -> Void)? = nil
   ) {
     guard !locked, autosave() else { return }
     loading = true
@@ -322,7 +386,19 @@ enum VaultAction: String, Identifiable {
           revision = UUID()
           return
         }
-        editorRevision = UUID()
+        let chosen = [preferred, result.restored.first, "Welcome.md", result.documents.first]
+          .compactMap { $0 }.first(where: result.documents.contains)
+        // Keep the open editor, with its undo history and scroll position, when
+        // the reload leaves its note untouched (#125).
+        let keepEditor =
+          root == url && !dirty && chosen != nil && chosen == selection
+          && chosen.map { path in
+            guard !VaultIndex.isInk(path), let before = index.text[path], let after = result.text[path]
+            else { return false }
+            return before.utf8.elementsEqual(after.utf8)
+              && !index.drafts.contains { $0.path == path } && !result.drafts.contains { $0.path == path }
+          } == true
+        if !keepEditor { editorRevision = UUID() }
         dirty = false
         root = url
         indexedInstall = install
@@ -331,9 +407,8 @@ enum VaultAction: String, Identifiable {
         search = ""
         anchor = nil
         inkJump = nil
-        let choices = [preferred, result.restored.first, "Welcome.md", index.documents.first]
-          .compactMap { $0 }
-        selection = choices.first(where: index.documents.contains)
+        selection = chosen
+        newDrawing = editNewDrawing && selection == preferred ? preferred : nil
         revision = UUID()
         await onOpened?()
         if report { action = .report }
@@ -378,6 +453,58 @@ enum VaultAction: String, Identifiable {
     syncIndexRevision = UUID()
   }
 
+  /// What a create action added, so the index can be updated without a rebuild (#125).
+  enum Created: Sendable {
+    case note(String, body: String)
+    case folder(String)
+    /// The stored name differs from the request; only a rebuild sees it.
+    case rescan(select: String?)
+  }
+
+  func create(_ work: @escaping @Sendable (VaultDisk) throws -> Created) {
+    guard let root, !locked, autosave() else { return }
+    busy = true
+    let snapshot = index
+    let before = indexRevision
+    Task {
+      do {
+        // Relinking a large vault takes a moment, so update a copy off the main actor.
+        let (created, updated) = try await Task.detached(priority: .userInitiated) {
+          let created = try work(VaultDisk(root: root))
+          var updated = snapshot
+          switch created {
+          case .note(let path, let body): updated.addNote(path, body: body)
+          case .folder(let path): updated.addFolder(path)
+          case .rescan: break
+          }
+          return (created, updated)
+        }.value
+        busy = false
+        action = nil
+        syncGeneration = UUID()
+        guard self.root == root else { return }
+        switch created {
+        case .note(let path, _) where indexRevision == before:
+          index = updated
+          templates = capture.templates(in: index.paths)
+          revision = UUID()
+          navigate(path)
+        case .folder where indexRevision == before:
+          index = updated
+          revision = UUID()
+        case .note(let path, _), .rescan(let path?):
+          // The index changed meanwhile, or the volume stored another spelling.
+          open(root, select: path)
+        case .folder, .rescan:
+          open(root, select: selection)
+        }
+      } catch {
+        busy = false
+        self.error = error.localizedDescription
+      }
+    }
+  }
+
   func saved(path: String, body: String) {
     syncGeneration = UUID()
     if let folder = automaticSyncFolder(for: path) {
@@ -402,6 +529,14 @@ enum VaultAction: String, Identifiable {
     }
   }
 
+  nonisolated static func createdNote(_ path: String, disk: VaultDisk) throws -> Created {
+    guard VaultIndex.storedExactly(path, root: disk.root) else { return .rescan(select: path) }
+    guard let body = String(data: try disk.file(path).read(), encoding: .utf8) else {
+      throw NoteError.invalidText
+    }
+    return .note(path, body: body)
+  }
+
   func navigate(_ path: String, fragment: String? = nil) {
     let source = selection
     guard select(path) else { return }
@@ -414,9 +549,12 @@ enum VaultAction: String, Identifiable {
     }
   }
 
+  /// With `editNewDrawing`, the created drawing opens in edit mode, and only if `work` succeeds.
   func perform(
-    moving plan: MovePlan? = nil, _ work: @escaping @Sendable (VaultDisk) throws -> String?
+    moving plan: MovePlan? = nil, editNewDrawing: Bool = false,
+    _ work: @escaping @Sendable (VaultDisk) throws -> String?
   ) {
+    newDrawing = nil
     guard let root, !locked, autosave() else { return }
     busy = true
     Task {
@@ -432,7 +570,7 @@ enum VaultAction: String, Identifiable {
           WorkspaceSettings.moved(plan, root: root)
         }
         syncGeneration = UUID()
-        open(root, select: next)
+        open(root, select: next, editNewDrawing: editNewDrawing)
       } catch {
         busy = false
         self.error = error.localizedDescription
@@ -486,11 +624,6 @@ struct Workspace: View {
                   Image(systemName: "folder").foregroundStyle(.tint)
                 }
                 .contextMenu {
-                  Button("New handwritten note here") {
-                    library.search = ""
-                    prefix = node.id + "/"
-                    library.action = .ink
-                  }
                   Button("New note here") {
                     library.search = ""
                     prefix = node.id + "/"
@@ -505,8 +638,12 @@ struct Workspace: View {
             vaultHeader
           }
         } else {
-          let results = library.index.search(library.search)
-          Section(results.isEmpty ? "No matches" : "\(results.count) matches") {
+          let results = library.searchResults
+          let pending = library.searchedQuery != library.search
+          Section(
+            pending && results.isEmpty
+              ? "Searching…" : results.isEmpty ? "No matches" : "\(results.count) matches"
+          ) {
             ForEach(results, id: \.self) { path in
               NavigationLink(value: path) { pathLabel(path, systemImage: VaultIndex.icon(path)) }
             }
@@ -590,6 +727,10 @@ struct Workspace: View {
       }
     }
     .task { library.restoreVault(from: history) }
+    .onDisappear { library.windowClosed() }
+    #if os(macOS)
+      .onAppear { library.windowAppeared() }
+    #endif
     .sheet(item: $library.action, onDismiss: { prefix = "" }) { action in
       if action == .manageVaults {
         ManageVaults(history: history, current: library.currentPath) { entry in
@@ -693,9 +834,9 @@ struct Workspace: View {
       #endif
       Button("Private sync…", systemImage: "arrow.triangle.2.circlepath") { library.action = .sync }
         .disabled(library.dirty)
-      if let progress = library.syncProgress { ProgressView(value: progress) }
+      // No ProgressView here: menus draw it as a blank row. The sync poll puts the
+      // percentage in syncMessage instead (Library.progressMessage).
       if let message = library.syncMessage { Text(message) }
-      Button("New handwritten note", systemImage: "pencil.and.scribble") { library.action = .ink }
       Button("New folder", systemImage: "folder.badge.plus") { library.action = .folder }
       Button("Refresh", systemImage: "arrow.clockwise") {
         library.open(root, select: library.selection)
@@ -837,7 +978,10 @@ struct VaultSheet: View {
   @ObservedObject var library: Library
   let action: VaultAction
   @State var name: String
+  @State private var handwritten = false
   @State private var template = ""
+  @State private var paper = InkDocument.Paper.blank
+  @State private var infiniteCanvas = false
   @State private var plan: MovePlan?
   @State private var previews: [String: [String]] = [:]
   @State private var reviewing = false
@@ -903,14 +1047,35 @@ struct VaultSheet: View {
             }
           }
         default:
+          if action == .note {
+            Picker("Note type", selection: $handwritten) {
+              Text("Markdown").tag(false)
+              Text("Handwritten").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .onChange(of: handwritten) { _, _ in library.error = nil }
+          }
           TextField("Folder/Name", text: $name).onSubmit { submit() }
           Text("Use / for nested folders. Missing folders will be created.").foregroundStyle(
             .secondary)
           if action == .note {
-            Picker("Template", selection: $template) {
-              Text("Blank note").tag("")
-              ForEach(library.templates, id: \.self) {
-                Text($0).tag($0)
+            if handwritten {
+              Picker("Canvas size", selection: $infiniteCanvas) {
+                Text("Pages").tag(false)
+                Text("Infinite canvas").tag(true)
+              }.pickerStyle(.menu)
+              Picker("Paper template", selection: $paper) {
+                ForEach(InkDocument.Paper.allCases, id: \.self) { option in
+                  Text(option.title).tag(option)
+                }
+              }
+            } else {
+              Picker("Template", selection: $template) {
+                Text("Blank note").tag("")
+                ForEach(library.templates, id: \.self) {
+                  Text($0).tag($0)
+                }
               }
             }
           }
@@ -992,14 +1157,13 @@ struct VaultSheet: View {
       }
       return
     }
-    if action == .ink {
+    if action == .note && handwritten {
       do {
         let path = try VaultDisk.inkPath(name)
         guard let root = library.root else { return }
         try SavedPair.requireInkAccess(root, path: path)
-        library.newDrawing = path
-        library.perform { disk in
-          try disk.createInk(path)
+        library.perform(editNewDrawing: true) { [paper, infiniteCanvas] disk in
+          try disk.createInk(path, paper: paper, infiniteCanvas: infiniteCanvas)
           return path
         }
       } catch { library.error = error.localizedDescription }
@@ -1017,20 +1181,23 @@ struct VaultSheet: View {
         return
       }
     }
-    let record = plan.map { library.syncAction(from: $0.from, to: $0.to) }
-    library.perform(moving: plan) { [plan, action, name, template] disk in
-      if let plan {
+    if let plan {
+      let record = library.syncAction(from: plan.from, to: plan.to)
+      library.perform(moving: plan) { disk in
         try disk.move(plan)
-        record?()
+        record()
         return plan.to
       }
+      return
+    }
+    library.create { [action, name, template] disk in
       if action == .folder {
         try disk.folder(name)
-        return selected
+        return VaultIndex.storedExactly(name, root: disk.root) ? .folder(name) : .rescan(select: selected)
       }
       let path = try VaultDisk.notePath(name)
       try disk.createNote(path, template: template, stamp: NoteStamp())
-      return path
+      return try Library.createdNote(path, disk: disk)
     }
   }
 }

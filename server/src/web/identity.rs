@@ -57,7 +57,8 @@ pub(super) fn revoked_link(db: &Connection, share: &str, hash: &str) -> rusqlite
 }
 
 /// Records a 7.3 audit event. Never pass tokens, hashes of bearer secrets,
-/// passwords or email addresses. A missing table only loses the event.
+/// passwords, email addresses or client-chosen names. Refusals go to the separate
+/// denial log so they cannot evict other events. A missing table only loses the event.
 pub(super) fn audit(
     db: &Connection,
     action: &str,
@@ -65,10 +66,7 @@ pub(super) fn audit(
     share: Option<&str>,
     status: u16,
 ) {
-    if let Err(e) = db.execute(
-        "INSERT INTO audit_v1(at,action,actor,share,status) VALUES(?,?,?,?,?)",
-        params![admin::now(), action, actor, share, status],
-    ) {
+    if let Err(e) = crate::operations::audit(db, action, actor, share, status) {
         eprintln!("Audit event {action} not recorded: {e}");
     }
 }
@@ -223,17 +221,24 @@ impl Console {
             .ok_or(Status::UNAUTHORIZED)
     }
 
-    pub(super) fn native(&mut self, headers: &HeaderMap, v: &Value) -> Reply {
+    pub(super) fn native(&mut self, headers: &HeaderMap, v: &Value, client: &str) -> Reply {
         let action = required(v, "action")?;
         match action {
-            "signin" => return self.sign_in(v),
+            "signin" => return self.sign_in(v, client),
             "refresh" => return self.refresh(v),
             _ => {}
         }
         let caller = match self.caller(headers) {
             Ok(c) => c,
             Err(status) => {
-                audit(&self.db, action, None, None, status.as_u16());
+                // The action is client-chosen and unauthenticated: record a fixed label.
+                audit(
+                    &self.db,
+                    "account.unauthenticated",
+                    None,
+                    None,
+                    status.as_u16(),
+                );
                 return Err(status);
             }
         };
@@ -241,13 +246,13 @@ impl Console {
         let share = v["share"].as_str().filter(|s| valid_id(s));
         if action != "shares" && action != "sessions" && action != "me" {
             let status = result.as_ref().map_or_else(|s| s.as_u16(), |_| 200);
-            audit(
-                &self.db,
-                &format!("account.{action}"),
-                Some(&caller.user),
-                share,
-                status,
-            );
+            let action = match action {
+                "revoke" => "account.revoke",
+                "signout" => "account.signout",
+                "link" => "account.link",
+                _ => "account.unknown",
+            };
+            audit(&self.db, action, Some(&caller.user), share, status);
         }
         result
     }
@@ -298,48 +303,22 @@ impl Console {
         }
     }
 
-    fn sign_in(&mut self, v: &Value) -> Reply {
+    fn sign_in(&mut self, v: &Value, client: &str) -> Reply {
         let now = admin::now();
-        self.failures.retain(|t| *t > now - 60);
-        if self.failures.len() >= 20 {
+        let account = v["email"].as_str().map(super::limits::account_key);
+        if !self.limits.allows(now, client, account.as_deref()) {
             audit(&self.db, "account.signin", None, None, 429);
             return Err(Status::TOO_MANY_REQUESTS);
         }
-        self.failures.push(now);
         let label = text(v, "label", "Cairn device")?.to_owned();
         let platform = text(v, "platform", "unknown")?.to_owned();
-        let email = required(v, "email")?.trim();
-        let row = self
-            .db
-            .query_row(
-                "SELECT id,password,revision,blocked FROM console_users WHERE email=?",
-                [email],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, i64>(2)?,
-                        r.get::<_, bool>(3)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(internal)?;
-        let Some((user, hash, revision, blocked)) = row else {
-            let _ = password(v);
-            audit(&self.db, "account.signin", None, None, 401);
-            return Err(Status::UNAUTHORIZED);
+        let (user, revision) = match self.authenticate(v, client)? {
+            Ok(found) => found,
+            Err(user) => {
+                audit(&self.db, "account.signin", user.as_deref(), None, 401);
+                return Err(Status::UNAUTHORIZED);
+            }
         };
-        let hash = PasswordHash::new(&hash).map_err(internal)?;
-        if Argon2::default()
-            .verify_password(required(v, "password")?.as_bytes(), &hash)
-            .is_err()
-            || blocked
-        {
-            audit(&self.db, "account.signin", Some(&user), None, 401);
-            return Err(Status::UNAUTHORIZED);
-        }
-        self.failures.pop();
         let live: i64 = self
             .db
             .query_row(

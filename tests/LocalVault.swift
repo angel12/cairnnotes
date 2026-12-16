@@ -44,15 +44,15 @@ import Foundation
     try fm.removeItem(at: swapped)
 
     // An unreadable move journal (as when the device is locked) is retried, not archived.
-    let journal = disk.state.appending(path: "move.json")
-    try fm.createDirectory(at: disk.state, withIntermediateDirectories: true)
+    let journal = disk.recovery.appending(path: "move.json")
+    try fm.createDirectory(at: disk.recovery, withIntermediateDirectories: true)
     try Data("{}".utf8).write(to: journal)
     try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: journal.path)
     var pending: [String] = []
     disk.finishMove(warnings: &pending)
     precondition(fm.fileExists(atPath: journal.path))
     precondition(pending.count == 1 && pending[0].hasPrefix("Move pending"))
-    let archives = try fm.contentsOfDirectory(atPath: disk.state.path)
+    let archives = try fm.contentsOfDirectory(atPath: disk.recovery.path)
     precondition(!archives.contains { $0.hasSuffix(".unresolved") })
     try fm.removeItem(at: journal)
     disk.protectExistingState()
