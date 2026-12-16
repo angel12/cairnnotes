@@ -55,9 +55,11 @@ struct InkCipher: Sendable {
     var raw = Data(count: length + 1)
     let actual = raw.withUnsafeMutableBytes { dest in
       payload.withUnsafeBytes { src in
-        compression_decode_buffer(
-          dest.bindMemory(to: UInt8.self).baseAddress!, length + 1,
-          src.bindMemory(to: UInt8.self).baseAddress! + 4, payload.count - 4, nil, COMPRESSION_ZLIB)
+        guard let output = dest.bindMemory(to: UInt8.self).baseAddress,
+          let input = src.bindMemory(to: UInt8.self).baseAddress
+        else { return 0 }
+        return compression_decode_buffer(
+          output, length + 1, input + 4, payload.count - 4, nil, COMPRESSION_ZLIB)
       }
     }
     guard actual == length else { throw SyncFault.invalidResponse }
