@@ -412,6 +412,7 @@ struct SyncPreview: Sendable {
 }
 
 actor VaultSync {
+  private let privateVault: Bool
   private let roleKey: String
   private let folder: SyncFolder
   private let state: URL
@@ -455,6 +456,7 @@ actor VaultSync {
       throw VaultIssue("Select a dedicated folder for this invitation.")
     }
     guard (pair.folderOnly == true) == !keys.isEmpty else { throw SyncFault.invalidConfiguration }
+    privateVault = pair.folderOnly != true && pair.invitation != true
     roleKey = pair.roleKey
     folder = try SyncFolder(root: root, folder: scope, expectedIdentity: expectedIdentity)
     let directory = try SyncFileAction.directory(root: root, scope: scope, pair: pair, storage: storage)
@@ -490,6 +492,169 @@ actor VaultSync {
       let file = try await archive.files(installed, matching: path).first
     else { return nil }
     return (installed, file, state)
+  }
+
+  struct Drawing: Sendable {
+    let path: String
+    let file: UUID
+    let version: UUID
+    let bytes: Data
+    let document: InkDocument
+  }
+
+  struct DrawingWriteFailure: LocalizedError {
+    let cause: Error
+    var errorDescription: String? { cause.localizedDescription }
+  }
+
+  // A remote commit is immutable. If installation fails, finish that exact
+  // revision before considering any later edits or issuing another publish.
+  private var pendingDrawing: (parent: UUID, drawing: Drawing)?
+  typealias DrawingInstaller = @Sendable (Drawing, NoteFile, Data) throws -> Void
+
+  private func drawingBase(path: String) throws -> (UUID, Data) {
+    guard privateVault, path.lowercased().hasSuffix(".cairnink"), !hasPendingWork,
+      !FileManager.default.fileExists(atPath: deferredBase.path),
+      FileManager.default.fileExists(atPath: baseline.path)
+    else { throw VaultIssue("Complete a private vault sync before drawing together.") }
+    try folder.validate()
+    let bytes = try folder.disk.file(path).read(limit: InkDocument.byteLimit)
+    let installed = try JSONDecoder().decode(UUID.self, from: Data(contentsOf: baseline))
+    // A pending local move or trash belongs to its current baseline. Do not
+    // advance past it while synchronizing just the open drawing.
+    for url in try FileManager.default.contentsOfDirectory(at: state, includingPropertiesForKeys: nil)
+      where url.lastPathComponent.hasPrefix("action-") {
+      let action = try JSONDecoder().decode(SyncFileAction.self, from: Data(contentsOf: url))
+      if action.baseline == installed || action.nextBaseline == installed {
+        throw SyncFault.historyChanged
+      }
+    }
+    return (installed, bytes)
+  }
+
+  func joinDrawing(path: String, bytes: Data) async throws -> Drawing {
+    let lock = try acquire()
+    defer { Darwin.close(lock) }
+    let (installed, current) = try drawingBase(path: path)
+    guard current == bytes else { throw NoteError.changed }
+    try await archive.transport.checkOwnership()
+    try await refresh()
+    guard await archive.transport.access == .editor else { throw SyncFault.http(403) }
+    guard let file = try await archive.files(installed, matching: path).first,
+      file.bytes == bytes, file.document == nil
+    else { throw VaultIssue("Sync this drawing before joining.") }
+    _ = try await archive.inkHead(from: installed, file: file.fileID)
+    return Drawing(path: path, file: file.fileID, version: installed, bytes: bytes,
+      document: try InkDocument.read(bytes))
+  }
+
+  /// Commit just this file against the latest compatible encrypted manifest.
+  /// Nothing is installed until the server has accepted the conditional write.
+  func exchangeDrawing(
+    _ prior: Drawing, changes: InkContributions?,
+    install: DrawingInstaller? = nil
+  ) async throws -> Drawing {
+    let lock = try acquire()
+    defer { Darwin.close(lock) }
+    try await archive.transport.checkOwnership()
+    try await refresh()
+    guard await archive.transport.access == .editor else { throw SyncFault.http(403) }
+    guard !hasPendingWork else { throw SyncFault.historyChanged }
+    if let pending = pendingDrawing {
+      let next = pending.drawing
+      guard pending.parent == prior.version, next.path == prior.path, next.file == prior.file,
+        archive.history.contains(where: { $0.id == next.version })
+      else { throw SyncFault.historyChanged }
+      _ = try await archive.inkHead(from: prior.version, file: prior.file)
+      let version: UUID
+      let current: Data
+      do {
+        (version, current) = try drawingBase(path: prior.path)
+      } catch where error is CocoaError || error is POSIXError {
+        throw DrawingWriteFailure(cause: error)
+      }
+      guard current == prior.bytes || current == next.bytes else { throw NoteError.changed }
+      guard version == prior.version || (version == next.version && current == next.bytes)
+      else { throw SyncFault.historyChanged }
+      return try installDrawing(next, parent: prior.version, replacing: current, install: install)
+    }
+    if changes == nil, archive.history.last?.id == prior.version { return prior }
+    let (installed, current) = try drawingBase(path: prior.path)
+    guard current == prior.bytes else { throw NoteError.changed }
+    guard installed == prior.version else { throw SyncFault.historyChanged }
+    let head = try await archive.inkHead(from: prior.version, file: prior.file)
+    var bytes = prior.bytes
+    var document = prior.document
+    if head != prior.version {
+      guard let remote = try await archive.files(head, matching: prior.path).first,
+        remote.fileID == prior.file, remote.document == nil else { throw SyncFault.historyChanged }
+      bytes = remote.bytes
+      _ = try inspectInk(data: bytes)
+      document = try InkDocument.read(bytes)
+      var shape = document
+      var previous = prior.document
+      for i in shape.pages.indices { shape.pages[i].strokes = [] }
+      for i in previous.pages.indices { previous.pages[i].strokes = [] }
+      guard shape.pages.count == previous.pages.count else { throw SyncFault.historyChanged }
+      for i in previous.pages.indices {
+        previous.pages[i].includeCanvas(shape.pages[i].bounds)
+      }
+      guard shape == previous else { throw SyncFault.historyChanged }
+    }
+    var version = head
+    if let changes {
+      let next = try changes.applying(to: document)
+      if next != document {
+        bytes = try writeInk(original: bytes, edited: next.encoded())
+        document = next
+        try Task.checkCancellation()
+        do {
+          // A scene change must not interrupt the refresh after a successful
+          // conditional publication. Only shield the commit and local handoff.
+          let publication = Task { [archive, bytes] in
+            var updated = archive
+            let id = try await updated.publishInk(bytes, file: prior.file, parent: head)
+            return (id, updated)
+          }
+          (version, archive) = try await publication.value
+        } catch SyncFault.historyChanged {
+          // Another client committed while we were uploading parts. Refresh
+          // from the same installed base and replay our stroke IDs next time.
+          throw SyncFault.busy
+        } catch SyncFault.http(412) {
+          throw SyncFault.busy
+        }
+      }
+    }
+    // Once published, finish the local install even if the editor went inactive.
+    if version == head { try Task.checkCancellation() }
+    let next = Drawing(
+      path: prior.path, file: prior.file, version: version, bytes: bytes, document: document)
+    return try installDrawing(next, parent: prior.version, replacing: prior.bytes, install: install)
+  }
+
+  private func installDrawing(
+    _ next: Drawing, parent: UUID, replacing bytes: Data, install: DrawingInstaller?
+  ) throws -> Drawing {
+    do {
+      try folder.validate()
+      if next.bytes != bytes {
+        let file = try folder.disk.file(next.path)
+        if let install {
+          try install(next, file, bytes)
+        } else {
+          try file.replace(next.bytes, expecting: bytes)
+        }
+      }
+      if next.version != parent {
+        try JSONEncoder().encode(next.version).write(to: baseline, options: VaultDisk.privateWrite)
+      }
+      pendingDrawing = nil
+      return next
+    } catch where error is CocoaError || error is POSIXError {
+      pendingDrawing = (parent, next)
+      throw DrawingWriteFailure(cause: error)
+    }
   }
 
   // Populated by the authenticated pull in liveBase, including on an empty response.

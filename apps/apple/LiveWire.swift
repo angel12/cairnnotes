@@ -82,7 +82,7 @@ import Foundation
       receive(task)
     }
     guard let task = socket else { return nil }
-    if command.action == "pull" { dirty = false }
+    if command.action == "pull" || command.action == "ink" { dirty = false }
     return try await withTaskCancellationHandler {
       try await withCheckedThrowingContinuation { continuation in
         response = continuation

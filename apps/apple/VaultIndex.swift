@@ -63,29 +63,27 @@ struct VaultIndex {
     if recoverDrafts { disk.finishMove(warnings: &warnings) }
     var unreadable = Set<String>()
     for draft in disk.drafts(warnings: &warnings, unreadable: { unreadable.insert($0) }) {
-      if !recoverDrafts {
-        // A checkpoint can outlive the save it protected. Only outstanding
-        // bytes require review. Leave the recovery files to their owner.
-        if (try? disk.file(draft.path).read()) != Data(draft.body.utf8),
-          !drafts.contains(where: { $0.path == draft.path })
-        {
-          drafts.append(draft)
-        }
-        continue
-      }
       do {
-        // Several windows can keep drafts for one note. Reopen the newest in
-        // place and recover the others as separate copies.
+        // Keep one visible draft per path in read-only indexes. During recovery,
+        // reopen the newest session in place and save the rest as separate copies.
         let separate = drafts.contains { $0.path == draft.path }
-        let path = try disk.recover(draft, separate: separate)
-        restored.append(path)
-        if path == draft.path {
-          let current = try? disk.file(path).read(limit: Self.isInk(path) ? 16 * 1024 * 1024 : nil)
-          if current != Data(draft.body.utf8) {
-            drafts.append(draft)
-          } else if Self.isInk(path) {
-            try disk.clear(path, session: draft.session)
-          }
+        if !recoverDrafts && separate { continue }
+        let path = recoverDrafts ? try disk.recover(draft, separate: separate) : draft.path
+        if recoverDrafts { restored.append(path) }
+        guard path == draft.path else { continue }
+        let ink = Self.isInk(path)
+        let current = try? disk.file(path).read(limit: ink ? InkDocument.byteLimit : nil)
+        if current == Data(draft.body.utf8) {
+          // A read-only index must leave checkpoint cleanup to its owner.
+          if recoverDrafts && ink { try disk.clear(path, session: draft.session) }
+        } else if ink, let prior = draft.priorInkBase, let current,
+          VaultDisk.digest(current) == prior
+        {
+          // Resolve against the actual file on every rebuild. Keep both digests
+          // on disk so a subsequent file replacement is still recognizable.
+          drafts.append(Draft(path: path, base: prior, body: draft.body, session: draft.session))
+        } else {
+          drafts.append(draft)
         }
       } catch {
         if Self.isInk(draft.path) {

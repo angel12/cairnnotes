@@ -27,6 +27,7 @@ struct InkEditor: View {
   @State private var coordinate: String?
   @State private var lookingUp = false
   @State private var discard = false
+  @State private var pendingClose = false
   @State private var penColor: InkColor = .black
   @State private var markerColor: InkColor = .systemYellow
   private var page: InkDocument.Page { session.current.page }
@@ -43,13 +44,19 @@ struct InkEditor: View {
         .padding(8).background(Color.secondary.opacity(0.1))
         Divider()
         HStack {
-          Text(session.status).font(.caption).foregroundStyle(.secondary)
+          VStack(alignment: .leading) {
+            Text(session.status).font(.caption).foregroundStyle(.secondary)
+            if !session.previewStatus.isEmpty {
+              Text(session.previewStatus).font(.caption).foregroundStyle(.teal)
+            }
+          }
           Spacer()
           Button("Undo", systemImage: "arrow.uturn.backward") { session.undo() }
             .disabled(!session.canUndo).keyboardShortcut("z", modifiers: .command)
           Button("Redo", systemImage: "arrow.uturn.forward") { session.redo() }
             .disabled(!session.canRedo).keyboardShortcut("z", modifiers: [.shift, .command])
-          if page.isInfinite && session.current.document.pages.count == 1 {
+          if session.together == nil && page.isInfinite && session.current.document.pages.count == 1
+          {
             Menu("Paper template", systemImage: "square.grid.3x3") { paperPicker }
           } else {
             pageMenu
@@ -64,14 +71,47 @@ struct InkEditor: View {
         .navigationBarTitleDisplayMode(.inline)
       #endif
       .toolbar {
-        ToolbarItem(placement: .cancellationAction) {
-          Button(session.dirty ? (session.recovered ? "Close" : "Discard") : "Done") {
-            if session.dirty { discard = true } else { finish(session.path) }
+        if session.together != nil {
+          ToolbarItem(placement: .confirmationAction) {
+            Button("Done") {
+              Task {
+                do {
+                  try await session.finishTogether()
+                  finish(session.path)
+                } catch let error as VaultIssue {
+                  session.issue = error.localizedDescription
+                } catch { pendingClose = true }
+              }
+            }.keyboardShortcut("s")
+          }
+        } else {
+          ToolbarItem(placement: .cancellationAction) {
+            Button(session.dirty ? (session.recovered ? "Close" : "Discard") : "Done") {
+              if session.dirty { discard = true } else { finish(session.path) }
+            }
+          }
+          ToolbarItem(placement: .confirmationAction) {
+            Button("Save") { save() }.disabled(!session.dirty).keyboardShortcut("s")
           }
         }
-        ToolbarItem(placement: .confirmationAction) {
-          Button("Save") { save() }.disabled(!session.dirty).keyboardShortcut("s")
+      }
+      .confirmationDialog(
+        "Some changes may still be pending.", isPresented: $pendingClose,
+        titleVisibility: .visible
+      ) {
+        Button("Keep local draft and close") {
+          Task {
+            do {
+              try await session.finishTogether(keepingDraft: true)
+              finish(session.path)
+            } catch { session.issue = error.localizedDescription }
+          }
         }
+        Button("Continue drawing", role: .cancel) {}
+      } message: {
+        Text(
+          "Published strokes stay in the vault. Resume the draft later to save any remaining changes."
+        )
       }
       .confirmationDialog(
         session.recovered ? "Close recovered drawing?" : "Discard unsaved edits?",
@@ -143,16 +183,24 @@ struct InkEditor: View {
         Text(session.issue ?? "")
       }
     }
+    .task(id: scene) {
+      if scene == .active { await session.runTogether() }
+    }
+    .task(id: scene) {
+      if scene == .active { await session.together?.presence.run(session) }
+    }
+    .onDisappear { session.stopPreview() }
     .interactiveDismissDisabled()
-    .disabled(session.saving || lookingUp)
+    .disabled(session.saving || session.closingTogether || lookingUp)
     .overlay {
-      if session.saving || lookingUp {
+      if session.saving || session.closingTogether || lookingUp {
         ProgressView(lookingUp ? "Checking location…" : "Saving…").padding().background(
           .regularMaterial, in: RoundedRectangle(cornerRadius: 12))
       }
     }
     .onChange(of: scene) { previous, phase in
       if previous == .active && phase != .active {
+        session.stopPreview()
         #if os(iOS)
           let lease = DraftBackgroundTime()
           Task {
@@ -183,29 +231,33 @@ struct InkEditor: View {
 
   private var pageMenu: some View {
     Menu {
-      Menu("Paper template", systemImage: "square.grid.3x3") { paperPicker }
-      Divider()
+      if session.together == nil {
+        Menu("Paper template", systemImage: "square.grid.3x3") { paperPicker }
+        Divider()
+      }
       ForEach(session.current.document.pages.indices, id: \.self) { i in
         Button("Page \(i+1)") { session.select(i) }
       }
-      Divider()
-      if !page.isInfinite {
-        Button("Extend paper", systemImage: "arrow.down.to.line") {
-          session.edit(resetCanvas: true) {
-            $0.page.height = min(InkDocument.Page.limit, $0.page.height + 1024)
-          }
-        }.disabled(page.height >= InkDocument.Page.limit)
-      }
-      Button("Move page earlier") { session.movePage(-1) }.disabled(session.current.index == 0)
-      Button("Move page later") { session.movePage(1) }
-        .disabled(session.current.index + 1 == session.current.document.pages.count)
-      if !page.isInfinite {
-        Button("Add page", systemImage: "plus") {
-          session.edit(resetCanvas: true) {
-            $0.document.pages.append(.blank(paper: page.paperTemplate))
-            $0.index = $0.document.pages.count - 1
-          }
-        }.disabled(session.current.document.pages.count >= 256)
+      if session.together == nil {
+        Divider()
+        if !page.isInfinite {
+          Button("Extend paper", systemImage: "arrow.down.to.line") {
+            session.edit(resetCanvas: true) {
+              $0.page.height = min(InkDocument.Page.limit, $0.page.height + 1024)
+            }
+          }.disabled(page.height >= InkDocument.Page.limit)
+        }
+        Button("Move page earlier") { session.movePage(-1) }.disabled(session.current.index == 0)
+        Button("Move page later") { session.movePage(1) }
+          .disabled(session.current.index + 1 == session.current.document.pages.count)
+        if !page.isInfinite {
+          Button("Add page", systemImage: "plus") {
+            session.edit(resetCanvas: true) {
+              $0.document.pages.append(.blank(paper: page.paperTemplate))
+              $0.index = $0.document.pages.count - 1
+            }
+          }.disabled(session.current.document.pages.count >= 256)
+        }
       }
     } label: {
       Text("\(session.current.index+1) / \(session.current.document.pages.count)")
@@ -217,7 +269,10 @@ struct InkEditor: View {
   private var tools: some View {
     ScrollView(.horizontal, showsIndicators: false) {
       HStack(spacing: 4) {
-        ForEach(InkMode.allCases, id: \.self) { tool in
+        if let presence = session.together?.presence {
+          InkParticipants(presence: presence, pages: session.current.document.pages)
+        }
+        ForEach(session.together == nil ? InkMode.allCases : [.pen, .marker], id: \.self) { tool in
           Button {
             mode = tool
           } label: {

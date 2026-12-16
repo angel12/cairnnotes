@@ -289,6 +289,7 @@ enum VaultAction: String, Identifiable {
   var syncGeneration = UUID()
   weak var liveSession: LiveSync?
   @Published var liveRevision = UUID()
+  @Published var inkSyncRequest = UUID()
   static var pollingVaults = Set<String>()
   private struct InstalledSnapshot {
     let id = UUID()
@@ -445,7 +446,7 @@ enum VaultAction: String, Identifiable {
     if let before {
       let path = follow(before)
       selection = documents.contains(path) ? path : result.documents.first
-      if selection.map(VaultIndex.isInk) == true { editorRevision = UUID() }
+      // InkReader reloads on syncIndexRevision while retaining its viewport.
     } else {
       selection = result.documents.first
     }
@@ -721,12 +722,17 @@ struct Workspace: View {
         library.error = error.localizedDescription
       }
     }
-    .task(id: polling ? library.root?.absoluteString.appending("/" + String(syncInterval)) : nil) {
+    .task(id: polling ? library.root?.absoluteString.appending("/" + String(syncInterval) + library.inkSyncRequest.uuidString) : nil) {
       if polling, let vault = library.root {
         await library.watchShares(vault, interval: .seconds(max(5, syncInterval)))
       }
     }
-    .task { library.restoreVault(from: history) }
+    .task {
+      // App-hosted tests use disposable vaults. Restoring the user's last
+      // workspace can block the main actor on a Keychain prompt.
+      guard ProcessInfo.processInfo.environment["CAIRN_TEST_PAIR"] == nil else { return }
+      library.restoreVault(from: history)
+    }
     .onDisappear { library.windowClosed() }
     #if os(macOS)
       .onAppear { library.windowAppeared() }

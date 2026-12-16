@@ -65,19 +65,129 @@ struct InkReader: View {
   private var incompatible: String? { library.index.incompatibleDrawings[path] }
   private var protected: Bool { pending != nil || incompatible != nil }
 
+  @Environment(\.scenePhase) private var scene
+  @State private var confirmTogether = false
+  @State private var joining = false
+  @State private var canJoin = false
+  @State private var preview: InkDocument?
+  @State private var previewLabel = ""
+  @State private var previewDeadline: ContinuousClock.Instant?
+  @State private var displayRevision = UUID()
+  @State private var loadedRevision: UUID?
   @State private var location = InkLocation()
+
+  private var previewID: String {
+    guard !reference, !protected, !showingDraft, !joining, original != nil, session == nil,
+      loadedRevision == library.syncIndexRevision, scene == .active, library.action == nil,
+      library.selection == path, library.root == root
+    else { return "" }
+    return library.liveRevision.uuidString + library.syncIndexRevision.uuidString + path
+  }
+
+  private func clearPreview() {
+    if preview != nil { displayRevision = UUID() }
+    preview = nil
+    previewDeadline = nil
+    previewLabel = ""
+  }
+
+  @MainActor private func viewPreview() async {
+    clearPreview()
+    let token = previewID
+    guard !token.isEmpty, let original else { return }
+    canJoin =
+      (try? SavedPair.inkConnection(root, path, forCoediting: true)) != nil
+      && (try? SavedPair.requireInkAccess(root, path: path)) != nil
+    guard let entry = try? SavedPair.inkConnection(root, path) else { return }
+    let generation = SavedPair.generation
+    defer {
+      if !Task.isCancelled && generation != SavedPair.generation { clearPreview() }
+    }
+    let base = VaultDisk.digest(original)
+    func active() -> Bool {
+      !Task.isCancelled && token == previewID && generation == SavedPair.generation
+    }
+    while active() {
+      do {
+        let relay = try await InkRelay.connect(entry, root: root, path: path, base: base)
+        var receiver = InkReception()
+        while active() {
+          if let page = try await relay.pull(peer: receiver.peer, after: receiver.after) {
+            guard active() else { return }
+            if page.presence.count != 1 {
+              receiver = InkReception()
+              clearPreview()
+              if page.presence.count > 1 { previewLabel = "Preview paused · Multiple writers" }
+            } else if !page.ops.isEmpty {
+              let prior = receiver
+              let cipher = relay.cipher
+              receiver = try await Task.detached(priority: .userInitiated) {
+                var next = prior
+                try next.accept(page, cipher: cipher, bytes: original)
+                return next
+              }.value
+              guard active() else { return }
+              preview = receiver.projection?.document
+              displayRevision = UUID()
+              previewDeadline = .now.advanced(by: .seconds(10))
+              previewLabel =
+                receiver.saved != nil ? "Waiting for saved drawing" : "Live preview · Unsaved"
+            } else if receiver.saved == nil && preview != nil {
+              previewDeadline = .now.advanced(by: .seconds(10))
+            }
+          }
+          try await Task.sleep(for: .milliseconds(65))
+        }
+      } catch {
+        guard active() else { return }
+        clearPreview()
+        previewLabel = "Preview unavailable"
+        do { try await Task.sleep(for: .seconds(4)) } catch { return }
+      }
+    }
+    if !Task.isCancelled { clearPreview() }
+  }
   @State private var viewID = UUID()
-  private func startEditing() {
+  @MainActor private func joinDrawing() async {
+    defer { joining = false }
+    guard let original, !protected, !reference, session == nil,
+      let entry = try? SavedPair.inkConnection(root, path, forCoediting: true)
+    else { return }
+    let generation = SavedPair.generation
+    do {
+      try entry.checkFolder(root)
+      let engine = try VaultSync(
+        root: root, scope: entry.folder, pair: entry.pair,
+        expectedIdentity: entry.folderIdentity)
+      let relative = entry.folder.isEmpty ? path : String(path.dropFirst(entry.folder.count + 1))
+      let installed = try await engine.joinDrawing(path: relative, bytes: original)
+      guard !Task.isCancelled, library.selection == path, library.root == root,
+        generation == SavedPair.generation, self.original == original, scene == .active,
+        session == nil, !protected, !library.locked
+      else { return }
+      startEditing(
+        together: try InkTogether(
+          engine: engine, installed: installed, generation: generation, pair: entry.pair))
+    } catch is CancellationError { return } catch SyncFault.http(403) {
+      library.error = "Drawing together requires editor access."
+    } catch {
+      library.error = "Unable to join. Complete a private sync of this drawing and try again."
+    }
+  }
+
+  private func startEditing(together: InkTogether? = nil) {
     guard !protected || draft != nil, let document, let original, !reference,
       library.selection == path
     else { return }
     do {
       try SavedPair.requireInkAccess(root, path: path)
+      clearPreview()
       library.noteSheetOpen = true
       library.dirty = true
       session = InkSession(
         disk: VaultDisk(root: root), path: path, bytes: original, document: document,
-        index: location.page, draft: draft)
+        index: location.page, draft: draft, together: together)
+      if together == nil { session?.sharePreview() }
     } catch { library.error = error.localizedDescription }
   }
   private func closed() {
@@ -90,7 +200,12 @@ struct InkReader: View {
     // Done on an unchanged drawing wrote nothing, so the index is current (#125).
     guard !untouched || (nextPath ?? path) != path else { return }
     library.syncGeneration = UUID()
-    library.open(root, select: nextPath ?? path)
+    let syncAfterSave = nextPath != nil
+    library.open(
+      root, select: nextPath ?? path,
+      onOpened: {
+        if syncAfterSave { library.inkSyncRequest = UUID() }
+      })
   }
 
   private func editor(_ editing: InkSession) -> some View {
@@ -134,6 +249,9 @@ struct InkReader: View {
           }
           .disabled(backlinks.isEmpty)
           Menu {
+            if canJoin && !protected {
+              Button("Draw together…", systemImage: "person.2") { confirmTogether = true }
+            }
             Button("Export PDF…", systemImage: "square.and.arrow.up") {
               guard let document else { return }
               preparing = true
@@ -227,8 +345,13 @@ struct InkReader: View {
           )
           .font(.callout).padding(8)
         }
+        if !previewLabel.isEmpty {
+          Text(previewLabel).font(.caption).foregroundStyle(.teal)
+        }
         InkPageView(
-          library: library, path: path, page: document.pages[location.page], point: location.point
+          library: library, path: path, page: (preview ?? document).pages[location.page],
+          point: location.point,
+          revision: displayRevision, live: preview != nil
         ) {
           if document.pages.count > 1 {
             Menu {
@@ -251,7 +374,19 @@ struct InkReader: View {
         ProgressView("Opening drawing…").frame(maxWidth: .infinity, maxHeight: .infinity)
       }
     }
+    .disabled(joining)
+    .confirmationDialog(
+      "Draw together and save automatically?", isPresented: $confirmTogether,
+      titleVisibility: .visible
+    ) {
+      Button("Draw together") { joining = true }
+    } message: {
+      Text(
+        "Pen and marker strokes are saved to your private vault and its encrypted history as you draw. Other participants see your cursor name, page and live pen movements. The server sees timing and sizes. Undo affects only strokes you add in this session. Closing does not discard shared ink."
+      )
+    }
     .overlay {
+      if joining { ProgressView("Joining drawing…").padding().background(.regularMaterial) }
       if preparing { ProgressView("Preparing PDF…").padding().background(.regularMaterial) }
     }
     .fileExporter(
@@ -274,7 +409,18 @@ struct InkReader: View {
         editor(editing).frame(minWidth: 680, idealWidth: 920, minHeight: 540, idealHeight: 760)
       }
     #endif
-    .task(id: showingDraft) {
+    .task(id: previewDeadline) {
+      guard let previewDeadline else { return }
+      do { try await Task.sleep(until: previewDeadline, clock: .continuous) } catch { return }
+      clearPreview()
+    }
+    .task(id: joining) { if joining { await joinDrawing() } }
+    .task(id: previewID) { await viewPreview() }
+    .task(id: library.syncIndexRevision.uuidString + String(showingDraft)) {
+      clearPreview()
+      let prior =
+        loadedRevision != library.syncIndexRevision ? document?.pages[location.page].id : nil
+      loadedRevision = nil
       do {
         let loaded = try await Task.detached(priority: .userInitiated) { [root, path, draft] in
           let bytes: Data
@@ -289,16 +435,25 @@ struct InkReader: View {
           return (bytes, try InkDocument.read(bytes))
         }.value
         try Task.checkCancellation()
-        viewID = UUID()
+        if let prior, let index = loaded.1.pages.firstIndex(where: { $0.id == prior }) {
+          location.page = index
+        } else {
+          viewID = UUID()
+          location = loaded.1.location(jump?.fragment)
+        }
         original = loaded.0
         document = loaded.1
-        location = loaded.1.location(jump?.fragment)
+        issue = nil
+        displayRevision = UUID()
+        loadedRevision = library.syncIndexRevision
         if !reference, library.newDrawing == path {
           library.newDrawing = nil
           startEditing()
         }
       } catch is CancellationError {} catch {
         guard !Task.isCancelled else { return }
+        document = nil
+        original = nil
         issue =
           (error as? LocalizedError)?.errorDescription
           ?? "Unable to read this drawing. Check its format and file availability."
@@ -317,6 +472,9 @@ private struct InkPageView<Pages: View>: View {
   let path: String
   let page: InkDocument.Page
   let point: CGPoint?
+  let revision: UUID
+  let live: Bool
+  @State private var rendered: UUID?
   @ViewBuilder var pages: () -> Pages
   @Environment(\.displayScale) private var displayScale
   @State private var image: CGImage?
@@ -349,7 +507,7 @@ private struct InkPageView<Pages: View>: View {
           Color.secondary.opacity(0.09)
           if failed {
             ContentUnavailableView("Cannot render page", systemImage: "exclamationmark.triangle")
-          } else if let image {
+          } else if let image, rendered == revision || live {
             sheet(image, scale: scale)
               .position(
                 x: size.width / 2 + (page.bounds.midX - x) * scale,
@@ -359,8 +517,13 @@ private struct InkPageView<Pages: View>: View {
           }
         }
         .contentShape(Rectangle()).clipped()
-        .task(id: InkViewport(rect: visible, scale: scale * displayScale, ready: image != nil)) {
-          guard let drawing, scale * displayScale > page.previewScale, !visible.isEmpty
+        .task(
+          id: InkViewport(
+            rect: visible, scale: scale * displayScale, ready: rendered == revision,
+            revision: revision)
+        ) {
+          guard rendered == revision, let drawing, scale * displayScale > page.previewScale,
+            !visible.isEmpty
           else {
             detail = nil
             return
@@ -414,7 +577,9 @@ private struct InkPageView<Pages: View>: View {
         }.buttonStyle(.borderless).labelStyle(.iconOnly).padding(.horizontal, 12).frame(height: 45)
       }
     }
-    .task {
+    .task(id: revision) {
+      failed = false
+      detail = nil
       do {
         let preview = try await Task.detached(priority: .userInitiated) { [page] in
           try page.preview()
@@ -422,6 +587,7 @@ private struct InkPageView<Pages: View>: View {
         try Task.checkCancellation()
         drawing = preview.drawing
         image = preview.image
+        rendered = revision
         if point != nil {
           try await Task.sleep(for: .seconds(2))
           withAnimation { highlight = false }
@@ -437,7 +603,7 @@ private struct InkPageView<Pages: View>: View {
         origin: CGPoint(x: page.bounds.minX * scale, y: page.bounds.minY * scale)
       ).shadow(radius: 3, y: 1)
       Image(decorative: bitmap, scale: 1).resizable()
-      if let detail {
+      if let detail, rendered == revision {
         Image(decorative: detail.image, scale: 1).resizable()
           .background(
             InkPaper(
@@ -482,6 +648,7 @@ private struct InkViewport: Equatable {
   let rect: CGRect
   let scale: CGFloat
   let ready: Bool
+  let revision: UUID
 }
 
 extension InkDocument.Page {

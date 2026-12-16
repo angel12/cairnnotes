@@ -18,16 +18,16 @@ final class RecentVaultTests: XCTestCase {
     }
     let history = RecentVaults(defaults: defaults)
     XCTAssertNil(history.launchVault)
-    let earlier = ContinuousClock.now
-    try await history.remember(second)
-    try await history.remember(first, requested: earlier)
+    // Consecutive reads of the simulator clock can return the same instant.
+    let selected = ContinuousClock.now
+    try await history.remember(second, requested: selected)
+    try await history.remember(first, requested: selected - .milliseconds(1))
     XCTAssertEqual(RecentVaults(defaults: defaults).launchVault?.id, RecentVault.path(second))
-    let beforeSample = ContinuousClock.now
-    history.useSampleOnLaunch()
-    try await history.remember(first, requested: beforeSample)
+    history.useSampleOnLaunch(requested: selected + .milliseconds(2))
+    try await history.remember(first, requested: selected + .milliseconds(1))
     XCTAssertNil(RecentVaults(defaults: defaults).launchVault)
     XCTAssertEqual(history.entries.count, 2)
-    try await history.remember(first)
+    try await history.remember(first, requested: selected + .milliseconds(3))
     let restored = RecentVaults(defaults: defaults)
     XCTAssertEqual(restored.launchVault?.id, RecentVault.path(first))
     XCTAssertEqual(restored.entries.map(\.id), [RecentVault.path(first), RecentVault.path(second)])

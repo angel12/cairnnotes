@@ -16,6 +16,8 @@ token_hash() { printf '%s' "$1" | shasum -a 256 | cut -d' ' -f1; }
 share=$(openssl rand -hex 16)
 token=$(openssl rand -hex 32)
 key=$(openssl rand -hex 32)
+ink_share=$(openssl rand -hex 16)
+ink_token=$(openssl rand -hex 32)
 mac_share=$(openssl rand -hex 16)
 mobile_share=$(openssl rand -hex 16)
 mac_token=$(openssl rand -hex 32)
@@ -24,8 +26,8 @@ mac_group=$(openssl rand -hex 16)
 mobile_group=$(openssl rand -hex 16)
 mac_owner=$(openssl rand -hex 32)
 mobile_owner=$(openssl rand -hex 32)
-printf '[{"share":"%s","token_hash":"%s","write":true},{"share":"%s","token_hash":"%s","write":true},{"share":"%s","token_hash":"%s","write":true},{"share":"%s","token_hash":"%s","write":true,"folder_only":true,"owner":true},{"share":"%s","token_hash":"%s","write":true,"folder_only":true,"owner":true}]' \
-  "$share" "$(token_hash "$token")" "$mac_share" "$(token_hash "$mac_token")" "$mobile_share" "$(token_hash "$mobile_token")" "$mac_group" "$(token_hash "$mac_owner")" "$mobile_group" "$(token_hash "$mobile_owner")" > "$work/grants.json"
+printf '[{"share":"%s","token_hash":"%s","write":true},{"share":"%s","token_hash":"%s","write":true},{"share":"%s","token_hash":"%s","write":true},{"share":"%s","token_hash":"%s","write":true},{"share":"%s","token_hash":"%s","write":true,"folder_only":true,"owner":true},{"share":"%s","token_hash":"%s","write":true,"folder_only":true,"owner":true}]' \
+  "$ink_share" "$(token_hash "$ink_token")" "$share" "$(token_hash "$token")" "$mac_share" "$(token_hash "$mac_token")" "$mobile_share" "$(token_hash "$mobile_token")" "$mac_group" "$(token_hash "$mac_owner")" "$mobile_group" "$(token_hash "$mobile_owner")" > "$work/grants.json"
 chmod 600 "$work/grants.json"
 CAIRN_PORT=0 target/debug/cairn-server "$work/test.sqlite" "$work/grants.json" > "$work/private-url" &
 private=$!
@@ -38,6 +40,7 @@ export CAIRN_RELAY_URL=$(cat "$work/url")
 [[ "$CAIRN_RELAY_URL" == http://127.0.0.1:* ]]
 private_url=$(cat "$work/private-url")
 [[ "$private_url" == http://127.0.0.1:* ]]
+export CAIRN_INK_CONFIG="$ink_share:$ink_token"
 export CAIRN_PAIR_CONFIG="${private_url##*:}:$share:$token:$key"
 CAIRN_PAIR_CONFIG="$CAIRN_PAIR_CONFIG:$mac_share:$mac_token:$mac_group:$mac_owner" scripts/native.sh > "$work/mac.log" 2>&1 &
 mac=$!
@@ -48,6 +51,9 @@ wait "$mac" || failed=1
 wait "$mobile" || failed=1
 [[ "$failed" == 0 ]]
 for log in "$work/mac.log" "$work/mobile.log"; do
+  grep -qF '** TEST SUCCEEDED **' "$log"
+  grep "testDrawTogether.*passed" "$log"
+  grep "testCrossPlatformInkPreview.*passed" "$log"
   grep "testCollaborativeNote.*passed" "$log"
   grep "testPrivateVaultCoediting.*passed" "$log"
   grep "testLinkedNote.*passed" "$log"

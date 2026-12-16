@@ -48,6 +48,31 @@ Cairn keeps the original drawing bytes unless a Markdown box needs a link update
 
 ### Sync and recovery
 
+#### Live drawing previews
+
+Update both apps and the private sync server, then finish a normal sync of the drawing. In **Private sync**, turn on **Automatic sync** and **Live drawing previews** on each device. Open the same drawing in the reader on one device and choose **Edit** on the other. Look for **Sharing unsaved ink** on the writer and **Live preview · Unsaved** on the reader. Choose the same page on both devices. Pan and zoom stay independent.
+
+Anyone authorized for the private connection could see marks you later undo or discard. The relay holds encrypted previews in memory and sees activity timing and sizes. The setting defaults off. Managed shared folders and recovered drafts are excluded.
+
+Pen, marker, selection moves, erasing, undo and redo can appear before Save. Changes to text, pins, paper templates or page structure stop the preview. This includes growing the bounds of an infinite canvas. Two writers pause viewing. If the preview pauses, **Save** and allow ordinary sync to finish. Leaving the foreground stops sharing for that editing session. **Discard** clears the preview. A lost connection may leave the last marks visible briefly. Export, search and editing on the receiving device use the saved drawing.
+
+See [live ink](live-ink.md) for protocol limits and verification.
+
+#### Draw together
+
+1. On each device, use an editor credential for the same private vault. Enable **Automatic sync** and sync the drawing at least once. Resolve any drafts or pending sync issues first. This mode works independently of **Live drawing previews**.
+2. Open the drawing on each device. Choose **Drawing options → Draw together…** and confirm that strokes will be saved automatically. Everyone can write with Pen or Marker on existing pages. Choose the page you want to view on each device.
+3. **Undo** and **Redo** apply to your own additions in this session. To erase or move other strokes, change the paper, or edit text and pins, finish the session and use ordinary **Edit**.
+4. Choose **Done** when finished. Shared changes are saved in the drawing and encrypted vault history. Closing cannot discard them. An undo changes the current drawing and leaves earlier versions in history.
+
+The people menu shows who is drawing and which page each person has open. On the same page, a colored cursor shows where someone is pointing and a temporary line follows their pen or marker. Mac pointers and compatible Apple Pencils also share hover positions. Choose **Your cursor name** in sync settings before joining or use the automatic device label. Names are self-reported.
+
+Cursor positions and temporary lines stay out of saved drawings, exports and history. A line can disappear briefly after pen lift while the completed stroke syncs. If someone disconnects, their cursor disappears within a few seconds and their name drops from the list after about ten seconds. The server sees timing and message sizes.
+
+If the network drops, the editor keeps a local draft and retries. If sharing pauses or Done cannot finish, choose **Keep local draft and close** when offered. Check the saved drawing and draft before resuming. A restore, another kind of vault update or an external file change can require a regular sync before rejoining. Wait for **Saved and synced** before switching devices. Frequent updates to large drawings can use substantial bandwidth and server storage.
+
+#### Saved drawings
+
 When two devices edit a drawing offline, [sync](../src/ink.rs) compares stable page, stroke, box and pin IDs with their common base. Independent edits can combine, including moving one pin while editing a different text box or extending the paper while adding a pin. Equivalent numeric spellings such as `1.0` and `1e0` compare equally. Concurrent additions keep each writer’s layer order with a deterministic order between groups.
 
 Conflicting edits to one element, deletion versus movement, ambiguous replacements, reordering and incompatible metadata can require separate copies. When both devices delete the same stroke and either adds strokes that may be split fragments, Cairn keeps separate copies to avoid restoring erased ink. In that case the remote version stays at the original path and the local edit becomes a drawing such as `Creek recovered 1.cairnink`. An edit can also survive a remote deletion as a recovered copy. Links to the original path do not follow a recovered copy automatically. Compare the drawings before deleting either one.

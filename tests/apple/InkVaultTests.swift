@@ -21,6 +21,38 @@ final class InkVaultTests: XCTestCase {
     return disk
   }
 
+  func testInterruptedDrawingInstallRecognizesOnlyTheTwoExpectedBases() throws {
+    let disk = try vault()
+    let file = try disk.file(drawing)
+    let original = try file.read()
+    var document = try InkDocument.read(original)
+    document.pages.append(.blank())
+    let next = try document.encoded()
+    document.pages.append(.blank())
+    let pending = try document.encoded()
+    try disk.checkpoint(
+      Draft(
+        path: drawing, base: VaultDisk.digest(next), body: String(decoding: pending, as: UTF8.self),
+        priorInkBase: VaultDisk.digest(original)))
+    let before = try XCTUnwrap(VaultIndex(disk).drafts.first)
+    XCTAssertEqual(before.base, VaultDisk.digest(original))
+    let checkpoint = try disk.draftDigest(drawing)
+    let rebuilt = try XCTUnwrap(VaultIndex(disk, recoverDrafts: false).drafts.first)
+    XCTAssertEqual(rebuilt.base, before.base)
+    XCTAssertEqual(try disk.draftDigest(drawing), checkpoint)
+    try file.replace(next, expecting: original)
+    let after = try XCTUnwrap(VaultIndex(disk).drafts.first)
+    XCTAssertEqual(after.base, VaultDisk.digest(next))
+    XCTAssertEqual(try VaultIndex(disk, recoverDrafts: false).drafts.first?.base, after.base)
+    XCTAssertEqual(Data(after.body.utf8), pending)
+    document.pages.append(.blank())
+    let external = try document.encoded()
+    try file.replace(external, expecting: next)
+    let conflict = try XCTUnwrap(VaultIndex(disk).drafts.first)
+    XCTAssertNotEqual(try disk.saveInk(path: drawing, base: conflict.base, bytes: pending), drawing)
+    XCTAssertEqual(try file.read(), external)
+  }
+
   func testMoveDrawingThenSource() throws {
     let disk = try vault()
     let original = try disk.file(drawing).read()

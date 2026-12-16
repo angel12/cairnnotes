@@ -22,6 +22,8 @@ struct Draft: Codable, Equatable {
   /// file, so one window's save cannot remove another window's kept draft.
   /// Nil for drawings and for drafts written before sessions existed.
   var session: String? = nil
+  // During a collaborative file swap the checkpoint can outlive either side.
+  var priorInkBase: String? = nil
 }
 
 struct MovePlan: Codable, Identifiable {

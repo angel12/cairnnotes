@@ -14,7 +14,7 @@ fi
 mkdir -p build
 log=build/native-tests.log
 xcodebuild -project Cairn.xcodeproj -configuration Debug "${platform[@]}" "CAIRN_RELAY_URL=${CAIRN_RELAY_URL:-}" \
-  "CAIRN_PAIR_CONFIG=${CAIRN_PAIR_CONFIG:-}" test 2>&1 | tee "$log"
+  "CAIRN_PAIR_CONFIG=${CAIRN_PAIR_CONFIG:-}" "CAIRN_INK_CONFIG=${CAIRN_INK_CONFIG:-}" test 2>&1 | tee "$log"
 # A green run can hide skipped tests: the sync tests skip unless
 # ./scripts/roundtrip.sh supplies a relay and CAIRN_PAIR_CONFIG.
 skipped=$(/usr/bin/grep -E "^Test Case '.*' skipped" "$log" | /usr/bin/sed -E "s/^Test Case '-?\[?([^]']*)\]?' skipped.*/\1/" | sort -u || true)

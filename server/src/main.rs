@@ -2,6 +2,7 @@
 mod access;
 mod admin;
 mod backup;
+mod ink;
 mod limits;
 mod live;
 mod membership;
@@ -119,6 +120,7 @@ struct Server {
     db: Mutex<Connection>,
     /// Set when the grants file was re-read, so pairings of removed grants are pruned.
     prune_pairings: std::sync::atomic::AtomicBool,
+    ink: ink::Store,
     presence: live::Presence,
     events: socket::Events,
     /// Requests admitted at once across all share routes, HTTP and socket commands alike.
@@ -186,6 +188,7 @@ impl Server {
             grants: Mutex::new(None),
             db: Mutex::new(db),
             prune_pairings: std::sync::atomic::AtomicBool::new(true),
+            ink: ink::Store::default(),
             presence: live::Presence::default(),
             events: socket::Events::new(),
             slots: Arc::new(tokio::sync::Semaphore::new(IN_FLIGHT)),
@@ -885,6 +888,10 @@ fn router(server: Arc<Server>) -> Router {
             "/v1/shares/{share}/live/{room}/socket",
             get(socket::upgrade),
         )
+        .route(
+            "/v1/shares/{share}/live/{room}/ink",
+            get(ink::read).put(ink::write),
+        )
         .route("/v1/shares/{share}/next/{cursor}", get(next))
         .route(
             "/v1/shares/{share}/live/{room}",
@@ -986,7 +993,16 @@ async fn serve(
     initialize(&db)?;
     let monitoring = operations::routes(db_path.clone())?;
     let console = web::routes(db_path, config.clone())?;
-    let app = router(Arc::new(Server::new(config, db)))
+    let server = Arc::new(Server::new(config, db));
+    let sweep = Arc::downgrade(&server);
+    tokio::spawn(async move {
+        while let Some(server) = sweep.upgrade() {
+            server.ink.expire();
+            drop(server);
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    });
+    let app = router(server)
         .merge(console)
         .merge(monitoring)
         .layer(axum::middleware::from_fn(operations::observe));

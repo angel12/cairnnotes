@@ -133,6 +133,14 @@
               width: page.editorSize.width * scale, height: page.editorSize.height * scale,
               alignment: .topLeading
             )
+            .overlay {
+              if let presence = session.together?.presence {
+                InkPeerOverlay(
+                  presence: presence, page: page.id, scale: scale,
+                  offset: CGPoint(
+                    x: page.editorBounds.minX * scale, y: page.editorBounds.minY * scale))
+              }
+            }
             .frame(minWidth: geo.size.width, minHeight: geo.size.height)
         }
         .defaultScrollAnchor(initialAnchor(viewport: geo.size, scale: scale))
@@ -148,7 +156,12 @@
       .onAppear {
         session.prepareCanvas = { [weak pointer = pointer] in try pointer?.requireFinished() }
       }
-      .onChange(of: dragging) { _, active in if !active { pointer.clear() } }
+      .onChange(of: dragging) { _, active in
+        if !active {
+          pointer.clear()
+          session.together?.presence.lift()
+        }
+      }
       .onChange(of: page.id) { _, _ in
         pointer.clear()
         patches.removeAll()
@@ -226,12 +239,25 @@
       }.frame(width: page.editorSize.width, height: page.editorSize.height).clipped().contentShape(
         Rectangle()
       )
+      .onContinuousHover { phase in
+        guard !dragging, let presence = session.together?.presence else { return }
+        switch phase {
+        case .active(let point):
+          presence.move(clamp(point), on: page, marker: mode == .marker, contact: false)
+        case .ended: presence.lift(cancelled: true)
+        }
+      }
       .gesture(
         DragGesture(minimumDistance: 0).updating($dragging) { _, active, _ in active = true }
           .onChanged { event in
             pointer.append(clamp(event.location))
+            session.together?.presence.move(
+              clamp(event.location), on: page, marker: mode == .marker)
           }.onEnded { event in
-            defer { pointer.clear() }
+            defer {
+              pointer.clear()
+              session.together?.presence.lift()
+            }
             finish(clamp(event.startLocation), clamp(event.location))
           })
     }

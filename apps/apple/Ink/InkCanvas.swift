@@ -108,6 +108,10 @@ enum InkMode: String, CaseIterable {
       private let overlay = UIView()
       private let paper = UIView()
       private let guides = CAShapeLayer()
+      private var cursors: (UIView & UIContentView)?
+      private var cursorPage: String?
+      private var cursorScale: CGFloat = 0
+      private var cursorOffset = CGPoint.zero
       private var configuration: InkCanvas?
       private var installing = false
       private func install(_ drawing: PKDrawing) {
@@ -144,6 +148,11 @@ enum InkMode: String, CaseIterable {
         canvas.bouncesZoom = false
         canvas.contentInsetAdjustmentBehavior = .never
         canvas.delegate = self
+        canvas.drawingGestureRecognizer.addTarget(self, action: #selector(previewGesture))
+        let hover = UIHoverGestureRecognizer(target: self, action: #selector(hovered))
+        hover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+        hover.cancelsTouchesInView = false
+        canvas.addGestureRecognizer(hover)
         addSubview(canvas)
         overlay.isUserInteractionEnabled = false
         overlay.clipsToBounds = true
@@ -206,7 +215,7 @@ enum InkMode: String, CaseIterable {
       func update(_ value: InkCanvas) {
         let prior = configuration
         configuration = value
-        isUserInteractionEnabled = !value.session.saving
+        isUserInteractionEnabled = !value.session.saving && !value.session.closingTogether
         value.session.prepareCanvas = { [weak self] in
           guard let self else { return }
           switch self.canvas.drawingGestureRecognizer.state {
@@ -254,7 +263,9 @@ enum InkMode: String, CaseIterable {
           }
           touch.isEnabled = !value.mode.draws
           move.isEnabled = !value.mode.draws
-          hold.isEnabled = !value.finger && (value.mode == .pen || value.mode == .marker)
+          hold.isEnabled =
+            value.session.together == nil && !value.finger
+            && (value.mode == .pen || value.mode == .marker)
         }
         for view in overlay.subviews { view.removeFromSuperview() }
         for box in page.boxes {
@@ -291,6 +302,26 @@ enum InkMode: String, CaseIterable {
         guides.path = page.paperTemplate?.guides(
           in: CGRect(origin: offset, size: paper.bounds.size), scale: z)
         CATransaction.commit()
+        if let presence = configuration?.session.together?.presence {
+          if cursorPage != page.id || cursorScale != z || cursorOffset != offset {
+            cursorPage = page.id
+            cursorScale = z
+            cursorOffset = offset
+            let id = page.id
+            let content = UIHostingConfiguration {
+              InkPeerOverlay(presence: presence, page: id, scale: z, offset: offset)
+            }.margins(.all, 0)
+            if let cursors {
+              cursors.configuration = content
+            } else {
+              let view = content.makeContentView()
+              view.isUserInteractionEnabled = false
+              addSubview(view)
+              cursors = view
+            }
+          }
+          cursors?.frame = overlay.frame
+        }
         for (i, view) in overlay.subviews.enumerated() {
           if let label = view as? UILabel, page.boxes.indices.contains(i) {
             let box = page.boxes[i]
@@ -311,7 +342,50 @@ enum InkMode: String, CaseIterable {
       func scrollViewDidZoom(_ scrollView: UIScrollView) { positionLabels() }
       func scrollViewDidScroll(_ scrollView: UIScrollView) { positionLabels() }
 
+      @objc private func hovered(_ gesture: UIHoverGestureRecognizer) {
+        guard let config = configuration, let presence = config.session.together?.presence,
+          !presence.local.drawing
+        else { return }
+        if gesture.state == .began || gesture.state == .changed, let p = point(gesture) {
+          presence.move(
+            p, on: config.session.current.page, marker: config.mode == .marker, contact: false)
+        } else {
+          presence.lift(cancelled: true)
+        }
+      }
+
+      @objc private func previewGesture(_ gesture: UIGestureRecognizer) {
+        guard let session = configuration?.session else { return }
+        switch gesture.state {
+        case .began, .changed:
+          session.beginPreviewGesture()
+          if let presence = session.together?.presence, let p = point(gesture) {
+            presence.move(p, on: session.current.page, marker: configuration?.mode == .marker)
+          }
+        case .ended:
+          session.together?.presence.lift()
+          if session.together != nil { captureOrRestore() }
+          session.settlePreviewGesture()
+        case .cancelled, .failed:
+          session.together?.presence.lift(cancelled: true)
+          if session.together != nil && canvas.drawing != previous { install(previous) }
+          session.finishPreviewGesture(cancelled: true)
+        default: break
+        }
+      }
+
       func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
+        let state = canvasView.drawingGestureRecognizer.state
+        if state == .began || state == .changed {
+          configuration?.session.beginPreviewGesture()
+          // A collaborative addition is immutable once recorded. Wait for the
+          // whole path rather than treating intermediate samples as edits.
+          if configuration?.session.together != nil { return }
+        }
+        captureOrRestore()
+      }
+
+      private func captureOrRestore() {
         guard !installing, configuration?.session.saving == false else { return }
         do { try capture() } catch {
           install(previous)

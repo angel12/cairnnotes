@@ -1200,3 +1200,92 @@ async fn upload_bounds_and_epoch_apply_to_every_frame() {
     .concat();
     assert_eq!(send(&app, folder(large)).await.body, b"1");
 }
+
+#[tokio::test]
+async fn temporary_ink_is_private_ordered_and_never_appended() {
+    let fixture = Fixture::new(&standard());
+    let db = Connection::open_in_memory().unwrap();
+    initialize(&db).unwrap();
+    let server = Arc::new(Server::new(fixture.grants(), db));
+    let app = router(server.clone());
+    let room = hash("ink");
+    let path = format!("/v1/shares/{SHARE}/live/{room}/ink");
+    let write = |token: &str, peer: &str, kind: &str, seq: u32, part: u32, parts: u32| {
+        Request::put(format!(
+            "{path}?kind={kind}&peer={peer}&seq={seq}&part={part}&parts={parts}"
+        ))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::from("YWJj"))
+        .unwrap()
+    };
+    let read = |after: u32| {
+        Request::get(format!("{path}?peer={OP}&after={after}"))
+            .header(AUTHORIZATION, "Bearer reader")
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        send(&app, write("reader", OP, "full", 1, 0, 1))
+            .await
+            .status,
+        Status::FORBIDDEN
+    );
+    assert_eq!(
+        send(&app, write("writer", OP, "full", 1, 0, 2))
+            .await
+            .status,
+        Status::ACCEPTED
+    );
+    assert_eq!(send(&app, read(0)).await.json()["ops"], json!([]));
+    assert_eq!(
+        send(&app, write("writer", OP, "full", 1, 1, 2))
+            .await
+            .status,
+        Status::NO_CONTENT
+    );
+    assert_eq!(
+        send(&app, write("writer", OP, "delta", 3, 0, 1))
+            .await
+            .status,
+        Status::CONFLICT
+    );
+    assert_eq!(
+        send(&app, write("writer", OP, "delta", 2, 0, 1))
+            .await
+            .status,
+        Status::NO_CONTENT
+    );
+    assert_eq!(
+        send(&app, read(0)).await.json()["ops"],
+        json!(["YWJjYWJj", "YWJj"])
+    );
+    assert_eq!(send(&app, read(1)).await.json()["ops"], json!(["YWJj"]));
+    assert_eq!(
+        send(&app, write("writer", OTHER_OP, "full", 1, 0, 1))
+            .await
+            .status,
+        Status::NO_CONTENT
+    );
+    assert_eq!(send(&app, read(0)).await.json()["ops"], json!([]));
+    assert_eq!(
+        send(&app, write("writer", OTHER_OP, "end", 0, 0, 1))
+            .await
+            .status,
+        Status::NO_CONTENT
+    );
+    assert_eq!(send(&app, read(0)).await.json()["head"], 2);
+    fixture.write(&json!([{"share":SHARE,"token_hash":hash("reader"),"write":false}]));
+    assert_eq!(
+        send(&app, write("writer", OP, "ping", 0, 0, 1))
+            .await
+            .status,
+        Status::FORBIDDEN
+    );
+    let count: i64 = server
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT count(*) FROM live_ops_v1", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+}
