@@ -24,17 +24,23 @@ The optional [server web console](docs/server-admin.md#web-console) manages acco
 
 ## Build on Apple Silicon
 
-Install Xcode with an iOS simulator runtime, XcodeGen, Git, Python 3 and stable Rust via rustup. Then run the following commands from the repository root.
+Install Xcode with an iOS simulator runtime, XcodeGen, Git, Python 3 and rustup. `rust-toolchain.toml` pins the Rust version, components and iOS targets; rustup installs them on first use. Then run the following commands from the repository root.
 
 ```sh
-rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-rustup component add clippy rustfmt
 ./scripts/prepare.sh
 ./scripts/build.sh
 open build/mac/Build/Products/Debug/Cairn.app
 ```
 
 Preparation generates the Swift bindings, Rust libraries and Xcode project. Repeat it after changing Rust or adding source files. Open the generated Cairn.xcodeproj and run CairnMobile on an arm64 simulator for iPhone or iPad.
+
+Each Xcode configuration links the Rust library built with the matching Cargo profile. Preparation builds only the debug libraries by default, which keeps the everyday loop fast. Before a Release build, build the optimized libraries too:
+
+```sh
+./scripts/prepare.sh --release
+./scripts/build.sh Release
+open build/mac/Build/Products/Release/Cairn.app
+```
 
 ### Keep Mac Keychain access across local builds
 
@@ -96,4 +102,4 @@ App-hosted tests use `@testable import`, so they run in the Debug configuration;
 
 Run `./scripts/native.sh` for Mac tests or `./scripts/roundtrip.sh <simulator-UDID>` for paired Mac and mobile app-hosted tests. The latter starts the sample relay and a separate SQLite server, tests encrypted note and image exchange, and prints the output directory. Run `python3 scripts/obsidian.py build/roundtrip.<id>/Vault` to check the merged note. Add `--daily` to include seven generated daily notes from the same run.
 
-See the [roadmap](docs/roadmap.md), [architecture proposal](docs/architecture.md) and [Phase 0 experiments](docs/phase-zero.md).
+See the [roadmap](docs/roadmap.md), [architecture](docs/architecture.md) and [Phase 0 experiments](docs/phase-zero.md).

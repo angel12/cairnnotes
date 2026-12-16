@@ -13,12 +13,12 @@ done
 for sample in 'a != b' '!flag' 'x as? T' 'print("hi!")'; do
   if /usr/bin/grep -qE "$unwrap" <<<"$sample"; then echo "unwrap lint flags: $sample" >&2; exit 1; fi
 done
-if /usr/bin/grep -nE "$unwrap" apps/apple/*.swift; then
+if /usr/bin/grep -rnE --include='*.swift' "$unwrap" apps/apple; then
   echo "Replace force unwraps, try! and as! in apps/apple with guarded errors." >&2
   exit 1
 fi
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace --all-features
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo test --workspace --all-features --locked
 cargo doc --workspace --no-deps
 scripts/agent-review.sh
 scripts/private-sync.sh
