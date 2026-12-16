@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
@@ -8,17 +9,48 @@ extension VaultDisk {
     guard !data.isEmpty, data.count <= InkDocument.byteLimit else {
       throw VaultIssue("Attachments must contain data and fit within 16 MiB.")
     }
-    // Retrying a failed note write must not create another copy of the clip.
-    let name =
-      audio ? "Recording-" + Self.digest(data) + ".m4a" : "Photo-" + UUID().uuidString + ".jpg"
+    let name = (audio ? "Recording-" : "Photo-") + UUID().uuidString + (audio ? ".m4a" : ".jpg")
     let relative = ((path as NSString).deletingLastPathComponent as NSString)
       .appendingPathComponent(name)
-    if audio, let existing = try? file(relative).read(limit: InkDocument.byteLimit),
-      existing == data
-    {
-      return relative
-    }
     try installNew(relative, data: data)
+    return relative
+  }
+}
+
+struct RecordingClip {
+  let data: Data
+  let id: String
+
+  init(draft: URL) throws {
+    data = try Data(contentsOf: draft, options: .mappedIfSafe)
+    guard !data.isEmpty, data.count <= InkDocument.byteLimit else {
+      throw VaultIssue("Recordings must contain data and fit within 16 MiB.")
+    }
+    guard try AVAudioFile(forReading: draft).length > 0 else {
+      throw VaultIssue("Recording is empty.")
+    }
+    // Older drafts used a content-based filename in the vault.
+    id =
+      UUID(uuidString: draft.deletingPathExtension().pathExtension)?.uuidString
+      ?? VaultDisk.digest(data)
+  }
+
+  // Stage the bytes under a hidden name until the note or drawing draft accepts the embed.
+  // Never remove a published file: other notes can already reference it.
+  func install(in disk: VaultDisk, beside path: String, persist: (String) throws -> Void) throws
+    -> String
+  {
+    let name = "Recording-" + id + ".m4a"
+    let relative = ((path as NSString).deletingLastPathComponent as NSString)
+      .appendingPathComponent(name)
+    let embed = "![[" + name + "]]"
+    let target = try disk.file(relative)
+    if FileManager.default.fileExists(atPath: target.url.path) {
+      guard try target.read(limit: InkDocument.byteLimit) == data else { throw NoteError.changed }
+      try persist(embed)
+    } else {
+      try disk.installNew(relative, data: data) { try persist(embed) }
+    }
     return relative
   }
 }
@@ -110,6 +142,13 @@ struct InkPhoto: View {
   func play(_ next: AVAudioPlayer) -> Bool {
     guard !recording else { return false }
     player?.stop()
+    #if os(iOS)
+      let session = AVAudioSession.sharedInstance()
+      do {
+        if session.category == .record { try session.setCategory(.soloAmbient) }
+        try session.setActive(true)
+      } catch { return false }
+    #endif
     player = next
     return next.play()
   }
@@ -155,11 +194,13 @@ struct InkPhoto: View {
   private var recorder: AVAudioRecorder?
   private var draft: URL?
   private var request: Task<Void, Never>?
+  private var handoff: AnyCancellable?
+  private static let released = Notification.Name("CairnRecordingReleased")
   private static let owners = NSMapTable<NSURL, NoteRecorder>.strongToWeakObjects()
 
   static func stopForTermination() {
     for case let owner as NoteRecorder in owners.objectEnumerator()?.allObjects ?? [] {
-      owner.leave()
+      owner.leave(notify: false)
     }
   }
 
@@ -168,6 +209,22 @@ struct InkPhoto: View {
     Self.owners.setObject(self, forKey: url as NSURL)
     draft = url
     return true
+  }
+
+  func observe(_ disk: VaultDisk, path: String) {
+    handoff = NotificationCenter.default.publisher(for: Self.released).sink { [weak self] event in
+      guard let self, event.object as? NoteRecorder !== self,
+        let url = event.userInfo?["draft"] as? URL,
+        url == (try? disk.recordingDraft(path))
+      else { return }
+      self.recover(disk, path: path)
+    }
+    recover(disk, path: path)
+  }
+
+  func close() {
+    handoff = nil
+    leave()
   }
 
   func recover(_ disk: VaultDisk, path: String) {
@@ -192,7 +249,8 @@ struct InkPhoto: View {
         let url = try disk.recordingDraft(path, create: true)
         guard !FileManager.default.fileExists(atPath: url.path), claim(url) else {
           throw VaultIssue(
-            "A recording for this note is already open. Reopen the note to recover it.")
+            "This recording is open in another window. Finish it there or close that window to recover it here."
+          )
         }
         try NoteAudio.shared.begin()
         do {
@@ -203,6 +261,10 @@ struct InkPhoto: View {
               AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 64000,
             ])
           input.delegate = self
+          guard input.prepareToRecord() else {
+            throw VaultIssue("Couldn’t prepare the microphone.")
+          }
+          try VaultDisk.protectRecording(url)
           guard input.record(forDuration: 1800) else {
             throw VaultIssue("Couldn’t start recording. Check your microphone.")
           }
@@ -224,20 +286,19 @@ struct InkPhoto: View {
   ) {
     Task { @MainActor in
       guard input === recorder else { return }
-      if flag { completed = true } else { interrupted() }
+      if flag { completed = true } else { encodingFailed() }
     }
   }
 
   nonisolated func audioRecorderEncodeErrorDidOccur(_ input: AVAudioRecorder, error: Error?) {
     Task { @MainActor in
-      if input === recorder { interrupted() }
+      if input === recorder { encodingFailed() }
     }
   }
 
-  func interrupted() {
-    guard recorder != nil else { return }
+  private func encodingFailed() {
     stopInput()
-    issue = "Recording interrupted. Retry insertion to keep the audio captured so far."
+    issue = "Recording stopped unexpectedly. Retry insertion to keep the audio captured so far."
   }
 
   private func stopInput() {
@@ -251,12 +312,18 @@ struct InkPhoto: View {
   }
 
   // Closing a window releases ownership. The next editor for this note can recover the file.
-  func leave() {
+  func leave(notify: Bool = true) {
     request?.cancel()
     stopInput()
-    if let draft { Self.owners.removeObject(forKey: draft as NSURL) }
+    let released = draft
+    if let released { Self.owners.removeObject(forKey: released as NSURL) }
     draft = nil
     active = false
+    completed = false
+    if notify, let released, FileManager.default.fileExists(atPath: released.path) {
+      NotificationCenter.default.post(
+        name: Self.released, object: self, userInfo: ["draft": released])
+    }
   }
 
   func cancel() {
@@ -270,19 +337,16 @@ struct InkPhoto: View {
     leave()
   }
 
-  func finish(_ insert: (Data) throws -> Void) {
+  func finish(_ insert: (RecordingClip) throws -> Void) {
     guard let draft else { return }
     #if os(iOS)
       let lease = DraftBackgroundTime()
       defer { lease.end() }
     #endif
     stopInput()
+    completed = false
     do {
-      let data = try Data(contentsOf: draft, options: .mappedIfSafe)
-      guard try AVAudioFile(forReading: draft).length > 0 else {
-        throw VaultIssue("Recording is empty.")
-      }
-      try insert(data)
+      try insert(RecordingClip(draft: draft))
       try FileManager.default.removeItem(at: draft)
       leave()
     } catch { issue = error.localizedDescription }
@@ -291,7 +355,7 @@ struct InkPhoto: View {
 
 struct RecordingBar: View {
   @ObservedObject var recorder: NoteRecorder
-  let insert: (Data) throws -> Void
+  let insert: (RecordingClip) throws -> Void
   @Environment(\.scenePhase) private var phase
 
   var body: some View {
@@ -302,7 +366,7 @@ struct RecordingBar: View {
         Button("Stop and insert") { recorder.finish(insert) }
       } else if recorder.canRetry {
         Button("Retry insert") { recorder.finish(insert) }
-        Button("Keep for later") { recorder.leave() }.help(
+        Button("Keep for later") { recorder.leave(notify: false) }.help(
           "Recover this recording when you reopen the editor")
       } else {
         Text("Waiting for microphone…")
@@ -311,11 +375,11 @@ struct RecordingBar: View {
       Button("Cancel", role: .cancel) { recorder.cancel() }
     }.padding(8)
       .onChange(of: recorder.completed) { _, completed in
-        if completed { recorder.finish(insert) }
+        if completed && recorder.completed { recorder.finish(insert) }
       }
       .onChange(of: phase) { _, phase in
         if phase == .background {
-          if recorder.started != nil {
+          if recorder.started != nil || recorder.completed {
             recorder.finish(insert)
           } else if !recorder.canRetry {
             recorder.leave()
@@ -329,7 +393,8 @@ struct RecordingBar: View {
           if (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt)
             == AVAudioSession.InterruptionType.began.rawValue
           {
-            recorder.interrupted()
+            // Do not auto-retry a different take that the user has left pending.
+            if recorder.started != nil { recorder.finish(insert) }
           }
         }
       #endif
@@ -351,7 +416,10 @@ struct RecordingPlayer: View {
         failed ? "Retry audio" : playing ? "Pause" : "Play recording",
         systemImage: playing ? "pause.circle.fill" : "play.circle.fill")
     }.help(path).disabled(audio.recording)
-      .onChange(of: audio.recording) { _, recording in if recording { playing = false } }
+      .onChange(of: audio.recording) { _, recording in
+        if recording { playing = false }
+        failed = false
+      }
       .task(id: playing) {
         guard playing else {
           player?.pause()
@@ -363,6 +431,10 @@ struct RecordingPlayer: View {
           }.value
           guard !Task.isCancelled else { return }
           player = data.flatMap { try? AVAudioPlayer(data: $0) }
+        }
+        guard !audio.recording else {
+          playing = false
+          return
         }
         guard let player, audio.play(player) else {
           failed = true

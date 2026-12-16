@@ -44,10 +44,7 @@ struct InkEditor: View {
       VStack(spacing: 0) {
         tools
         if recorder.active {
-          RecordingBar(recorder: recorder) { data in
-            try insertMedia(
-              data, size: CGSize(width: 210, height: 44), at: recordingPoint, audio: true)
-          }
+          RecordingBar(recorder: recorder, insert: insertRecording)
         }
         if pendingPhoto != nil {
           HStack {
@@ -264,10 +261,10 @@ struct InkEditor: View {
       }
     }
     .onAppear {
-      if session.together == nil { recorder.recover(session.disk, path: session.path) }
+      if session.together == nil { recorder.observe(session.disk, path: session.path) }
     }
     .onDisappear {
-      recorder.leave()
+      recorder.close()
       session.stopPreview()
     }
     .interactiveDismissDisabled()
@@ -428,17 +425,27 @@ struct InkEditor: View {
     return origin
   }
 
-  private func insertMedia(_ data: Data, size: CGSize, at point: CGPoint, audio: Bool) throws {
+  private func insertRecording(_ clip: RecordingClip) throws {
     try SavedPair.requireInkAccess(session.disk.root, path: session.path)
-    let asset = try session.disk.addMedia(data, beside: session.path, audio: audio)
-    library.index.addAsset(asset)
-    let embed = "![[" + (asset as NSString).lastPathComponent + "]]"
-    if audio
-      && session.current.document.pages.contains(where: { $0.boxes.contains { $0.text == embed } })
-    {
-      try session.flush()
-      return
+    var addedID: String?
+    let wasDirty = session.dirty
+    do {
+      let asset = try clip.install(in: session.disk, beside: session.path) { embed in
+        if !session.current.document.pages.contains(where: {
+          $0.boxes.contains { $0.text == embed }
+        }) {
+          addedID = try placeMedia(embed, size: CGSize(width: 210, height: 44), at: recordingPoint)
+        }
+        try session.flush()
+      }
+      library.index.addAsset(asset)
+    } catch {
+      if let addedID { session.rollbackAddedBox(addedID, previouslyDirty: wasDirty) }
+      throw error
     }
+  }
+
+  private func placeMedia(_ embed: String, size: CGSize, at point: CGPoint) throws -> String {
     let scale = min(1, page.editorSize.width / size.width, page.editorSize.height / size.height)
     let fitted = CGSize(width: size.width * scale, height: size.height * scale)
     let origin = page.clamped(point, size: fitted)
@@ -448,16 +455,20 @@ struct InkEditor: View {
       x: origin.x, y: origin.y, width: fitted.width, height: fitted.height, fontSize: 18)
     if session.edit({ $0.page.boxes.append(box) }) {
       mode = .text
-      if audio || scene != .active { try session.flush() }
+      return box.id
     } else {
-      throw VaultIssue(session.issue ?? "Attachment saved separately as " + asset)
+      throw VaultIssue(session.issue ?? "Couldn’t place this attachment.")
     }
   }
 
   private func editText(_ p: CGPoint, _ id: String?) {
     if let (data, size) = pendingPhoto {
       do {
-        try insertMedia(data, size: size, at: p, audio: false)
+        try SavedPair.requireInkAccess(session.disk.root, path: session.path)
+        let asset = try session.disk.addMedia(data, beside: session.path, audio: false)
+        library.index.addAsset(asset)
+        _ = try placeMedia("![[" + (asset as NSString).lastPathComponent + "]]", size: size, at: p)
+        if scene != .active { try session.flush() }
         pendingPhoto = nil
       } catch { session.issue = error.localizedDescription }
       return

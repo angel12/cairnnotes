@@ -47,13 +47,16 @@ final class InkVaultTests: XCTestCase {
     let second = NoteRecorder()
     second.recover(disk, path: summary)
     XCTAssertFalse(second.active)
-    var installed: String?
-    first.finish { data in
-      installed = try disk.addMedia(data, beside: summary, audio: true)
-      throw VaultIssue("Note is busy")
+    var attempted: String?
+    first.finish { clip in
+      _ = try clip.install(in: disk, beside: summary) { embed in
+        attempted = embed
+        throw VaultIssue("Note is busy")
+      }
     }
     XCTAssertEqual(first.issue, "Note is busy")
     XCTAssertTrue(first.canRetry)
+    XCTAssertTrue(try VaultIndex(disk).assets.filter(VaultIndex.isAudio).isEmpty)
     NoteRecorder.stopForTermination()
     XCTAssertFalse(first.active)
     XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
@@ -64,15 +67,83 @@ final class InkVaultTests: XCTestCase {
     XCTAssertFalse(second.active)
     second.recover(disk, path: summary)
     XCTAssertTrue(second.active)
-    second.finish { data in
-      let retried = try disk.addMedia(data, beside: summary, audio: true)
-      XCTAssertEqual(retried, installed)
-      XCTAssertEqual(try disk.file(retried).read(), data)
+    second.finish { clip in
+      let retried = try clip.install(in: disk, beside: summary) { embed in
+        XCTAssertEqual(embed, attempted)
+      }
+      XCTAssertEqual(try disk.file(retried).read(), clip.data)
     }
     XCTAssertNil(second.issue)
     XCTAssertFalse(second.active)
     XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
     XCTAssertNoThrow(try disk.move(move))
+  }
+
+  @MainActor func testRecordingHandoffAndCancellationAfterFailedInsert() throws {
+    let disk = try vault()
+    let url = try disk.recordingDraft(summary, create: true)
+    try makeClip(at: url)
+    #if os(iOS) && targetEnvironment(simulator)
+      // Simulator files have no protection class to read back. Check the actual request.
+      final class RecordingManager: FileManager, @unchecked Sendable {
+        var requested: FileProtectionType?
+        override func setAttributes(
+          _ attributes: [FileAttributeKey: Any], ofItemAtPath path: String
+        ) throws {
+          requested = attributes[.protectionKey] as? FileProtectionType
+          try super.setAttributes(attributes, ofItemAtPath: path)
+        }
+      }
+      let manager = RecordingManager()
+      try VaultDisk.protectRecording(url, using: manager)
+      XCTAssertEqual(manager.requested, .completeUnlessOpen)
+    #else
+      try VaultDisk.protectRecording(url)
+      #if os(iOS)
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        XCTAssertEqual(attributes[.protectionKey] as? FileProtectionType, .completeUnlessOpen)
+      #endif
+    #endif
+    XCTAssertEqual(
+      try url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+    let a = NoteRecorder()
+    let b = NoteRecorder()
+    a.observe(disk, path: summary)
+    b.observe(disk, path: summary)
+    XCTAssertTrue(a.active)
+    XCTAssertFalse(b.active)
+    a.close()
+    XCTAssertTrue(b.canRetry)
+    b.finish { clip in
+      _ = try clip.install(in: disk, beside: summary) { _ in throw VaultIssue("No space") }
+    }
+    XCTAssertEqual(b.issue, "No space")
+    b.cancel()
+    XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    let names = try FileManager.default.contentsOfDirectory(
+      atPath: disk.root.appending(path: "Notes").path)
+    XCTAssertEqual(names, ["Summary.md"])
+  }
+
+  @MainActor func testIdenticalTakesRemainSeparateAndRetryPreservesExistingAsset() throws {
+    let disk = try vault()
+    let url = try disk.recordingDraft(drawing, create: true)
+    try makeClip(at: url)
+    let clip = try RecordingClip(draft: url)
+    let asset = try clip.install(in: disk, beside: drawing) { _ in }
+    XCTAssertThrowsError(
+      try clip.install(in: disk, beside: drawing) { _ in
+        throw VaultIssue("Failed insertion")
+      })
+    let recorder = NoteRecorder()
+    recorder.recover(disk, path: drawing)
+    recorder.cancel()
+    XCTAssertEqual(try disk.file(asset).read(), clip.data)
+    let next = try disk.recordingDraft(drawing, create: true)
+    try clip.data.write(to: next)
+    let other = try RecordingClip(draft: next)
+    XCTAssertNotEqual(try other.install(in: disk, beside: drawing) { _ in }, asset)
+    XCTAssertEqual(try VaultIndex(disk).assets.filter(VaultIndex.isAudio).count, 2)
   }
 
   @MainActor func testInvalidClipStaysRecoverableUntilExplicitCancel() throws {

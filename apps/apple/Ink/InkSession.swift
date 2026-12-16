@@ -314,11 +314,15 @@ private final class InkCheckpoint: @unchecked Sendable {
     return edit(coalesce: coalesce) { change(&$0.page.boxes[i]) }
   }
 
-  // All typing in a newly opened box is a single undo group. Drop that
-  // group only when removing the empty box exactly restores the prior state.
   func abandonEmptyBox(_ id: String, previouslyDirty: Bool) {
+    guard current.page.boxes.contains(where: { $0.id == id && $0.text.isEmpty }) else { return }
+    rollbackAddedBox(id, previouslyDirty: previouslyDirty)
+  }
+
+  // Drop only the undo group that added this box, never unrelated drawing edits.
+  func rollbackAddedBox(_ id: String, previouslyDirty: Bool) {
     guard !saving, let old = undoStack.last,
-      let i = current.page.boxes.firstIndex(where: { $0.id == id && $0.text.isEmpty })
+      let i = current.page.boxes.firstIndex(where: { $0.id == id })
     else { return }
     var restored = current
     restored.page.boxes.remove(at: i)

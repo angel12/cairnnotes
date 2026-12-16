@@ -381,7 +381,12 @@ struct InkReader: View {
       "Draw together and save automatically?", isPresented: $confirmTogether,
       titleVisibility: .visible
     ) {
-      Button("Draw together") { joining = true }
+      Button("Draw together") {
+        do {
+          try VaultDisk(root: root).requireNoRecording(path)
+          joining = true
+        } catch { library.error = error.localizedDescription }
+      }
     } message: {
       Text(
         "Pen and marker strokes are saved to your private vault and its encrypted history as you draw. Other participants see your cursor name, page and live pen movements. The server sees timing and sizes. Undo affects only strokes you add in this session. Closing does not discard shared ink."

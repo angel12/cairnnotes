@@ -115,18 +115,7 @@ struct NoteView: View {
         session: editor, mode: mode
       )
       if recorder.active {
-        RecordingBar(recorder: recorder) { data in
-          guard library.root == root, library.selection == path, !busy, !syncPending,
-            original != nil
-          else { throw VaultIssue("Wait for the note to finish loading, then retry.") }
-          let asset = try disk.addMedia(data, beside: path, audio: true)
-          library.index.addAsset(asset)
-          let embed = "![[" + (asset as NSString).lastPathComponent + "]]"
-          if !bodyText.contains(embed) { editor.insert(embed) }
-          guard bodyText.contains(embed), library.autosave() else {
-            throw VaultIssue("Couldn’t save the recording link. Retry insertion or keep it for later.")
-          }
-        }
+        RecordingBar(recorder: recorder, insert: insertRecording)
       }
       if !recordings.isEmpty || (mode == .formatted && !images.isEmpty) { attachments }
       footer
@@ -192,6 +181,7 @@ struct NoteView: View {
     .sheet(isPresented: $showingTables) { TableViewer(tables: tables) }
     .task(id: bodyText) {
       guard dirty else { editingAudioLinks = links.filter(\.embed); return }
+      guard bodyText.utf8.count > 32_000 else { return }
       let updated = await Task.detached(priority: .userInitiated) { [bodyText] in
         VaultIndex.audioLinks(in: bodyText)
       }.value
@@ -200,7 +190,7 @@ struct NoteView: View {
     .task(id: liveTaskID) { await collaborate() }
     .onAppear {
       if original == nil { read() }
-      recorder.recover(disk, path: path)
+      recorder.observe(disk, path: path)
       library.composer = editor
       editor.view.pasteImage = paste
       editor.view.activate = activate
@@ -223,7 +213,7 @@ struct NoteView: View {
     }
     .onChange(of: scenePhase) { _, phase in if phase != .active { flushAutosave() } }
     .onDisappear {
-      recorder.leave()
+      recorder.close()
       library.recording = false
       library.noteSheetOpen = false
       flushAutosave()
@@ -725,6 +715,38 @@ struct NoteView: View {
     library.navigate(target, fragment: link.fragment)
   }
 
+  private func insertRecording(_ clip: RecordingClip) throws {
+    guard library.root == root, library.selection == path, !busy, !syncPending, original != nil
+    else { throw VaultIssue("Wait for the note to finish loading, then retry.") }
+    editor.commitComposition()
+    let selection = editor.liveSelection
+    let previous = bodyText as NSString
+    var added: String?
+    do {
+      let asset = try clip.install(in: disk, beside: path) { embed in
+        if !bodyText.contains(embed) {
+          editor.insert(embed)
+          added = embed
+        }
+        guard bodyText.contains(embed), library.autosave() else {
+          throw VaultIssue("Couldn’t save the recording link. Retry insertion or keep it for later.")
+        }
+      }
+      library.index.addAsset(asset)
+    } catch {
+      // Undo only this insertion, preserving a selection it replaced and any merged edits.
+      if let added, selection.location != NSNotFound, NSMaxRange(selection) <= previous.length {
+        let range = (bodyText as NSString).range(of: added)
+        if range.location != NSNotFound {
+          editor.insert(previous.substring(with: selection), at: range)
+          editor.liveSelection = selection
+          flushAutosave()
+        }
+      }
+      throw error
+    }
+  }
+
   func paste(_ bytes: Data) {
     guard !busy, !syncPending, original != nil else { return }
     status = "Adding image…"
@@ -759,6 +781,7 @@ struct NoteView: View {
     status = "Saving…"
     // Stale offsets must never activate a link while typing.
     links = []
+    if value.utf8.count <= 32_000 { editingAudioLinks = VaultIndex.audioLinks(in: value) }
     library.stageDraft(
       drafts, disk: disk, path: path, original: original, text: value,
       canRebase: { !editor.liveComposing }

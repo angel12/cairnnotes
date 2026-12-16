@@ -143,12 +143,13 @@ struct VaultDisk: Sendable {
   static let temporaryPrefix = ".cairn-"
 
   // Expose a fully written file without clobbering an external creation.
-  func installNew(_ path: String, data: Data) throws {
+  func installNew(_ path: String, data: Data, beforePublish: () throws -> Void = {}) throws {
     let target = try location(path, createParents: true)
     let temporary = target.deletingLastPathComponent().appending(
       path: Self.temporaryPrefix + UUID().uuidString)
     try data.write(to: temporary, options: .withoutOverwriting)
     defer { try? fm.removeItem(at: temporary) }
+    try beforePublish()
     try fm.moveItem(at: temporary, to: target)
   }
 
@@ -305,10 +306,28 @@ struct VaultDisk: Sendable {
   // An unfinished clip stays local to its vault and note until inserted or discarded.
   func recordingDraft(_ path: String, create: Bool = false) throws -> URL {
     if create { try prepareState() }
-    return recovery.appending(path: Self.digest(Data(path.utf8)) + ".m4a")
+    let key = Self.digest(Data(path.utf8))
+    let legacy = recovery.appending(path: key + ".m4a")
+    guard !fm.fileExists(atPath: legacy.path), fm.fileExists(atPath: recovery.path) else { return legacy }
+    // A take keeps its UUID across retries and window handoffs, even for identical audio.
+    let prefix = key + "."
+    let names = try fm.contentsOfDirectory(atPath: recovery.path)
+    if let name = names.first(where: {
+      $0.hasPrefix(prefix) && $0.hasSuffix(".m4a")
+        && UUID(uuidString: String($0.dropFirst(prefix.count).dropLast(4))) != nil
+    }) { return recovery.appending(path: name) }
+    return create ? recovery.appending(path: prefix + UUID().uuidString + ".m4a") : legacy
   }
 
-  private func requireNoRecording(_ path: String) throws {
+  static func protectRecording(_ url: URL, using manager: FileManager = .default) throws {
+    try excludeFromBackup(url)
+    #if os(iOS)
+      try manager.setAttributes(
+        [.protectionKey: FileProtectionType.completeUnlessOpen], ofItemAtPath: url.path)
+    #endif
+  }
+
+  func requireNoRecording(_ path: String) throws {
     if fm.fileExists(atPath: try recordingDraft(path).path) {
       throw VaultIssue("Open " + path + " for editing and insert or cancel its pending recording first.")
     }
