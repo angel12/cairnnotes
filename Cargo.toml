@@ -26,7 +26,7 @@ uniffi = "0.33"
 walkdir = "3"
 thiserror = "2"
 yrs = { version = "0.28", features = ["small-client"] }
-similar = "2"
+similar = "3"
 axum = {version="0.8",optional=true}
 tokio = {version="1",features=["macros","rt-multi-thread","net"],optional=true}
 pulldown-cmark = { version = "0.13", default-features = false }
