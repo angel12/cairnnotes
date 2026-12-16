@@ -140,6 +140,13 @@ extension Library {
     "Synced · " + Date().formatted(date: .omitted, time: .shortened)
   }
 
+  /// Menus can't draw a ProgressView, so the poll writes its percentage into the
+  /// status text itself. Messages from elsewhere then never pick up a stale percentage.
+  private static func progressMessage(_ message: String, _ progress: Double?) -> String {
+    guard let progress else { return message }
+    return message + " — " + progress.formatted(.percent.precision(.fractionLength(0)))
+  }
+
   // A refresh task runs a single pass. Foreground polling also rescans disk
   // so external edits are detected without a change to the editor generation.
   func watchShares(
@@ -162,7 +169,7 @@ extension Library {
         }
         guard Self.pollingVaults.insert(account).inserted else { continue }
         defer { Self.pollingVaults.remove(account) }
-        let entries = try SavedPair.read(vault).filter { $0.live == true && $0.pendingToken == nil }
+        let entries = try SavedPair.polled(vault).filter { $0.live == true && $0.pendingToken == nil }
         engines = engines.filter { entries.contains($0.value.0) }
         let folders = Set(entries.map(\.folder))
         automaticSyncResults = automaticSyncResults.filter { folders.contains($0.key) }
@@ -180,7 +187,7 @@ extension Library {
           let current = revision
           let label = entry.folder.isEmpty ? "Entire vault" : entry.folder
           syncProgress = Double(index) / Double(entries.count)
-          syncMessage = "Checking " + label
+          syncMessage = Self.progressMessage("Checking " + label, syncProgress)
           do {
             try entry.checkFolder(vault)
             let client: VaultSync
@@ -194,7 +201,7 @@ extension Library {
             }
             let preview = try await client.preview(coedit: entry.coedit == true, automatic: true)
             guard allowed(), canSync(vault), current == revision, generation == syncGeneration,
-              try SavedPair.read(vault).contains(entry)
+              try SavedPair.polled(vault).contains(entry)
             else {
               issues.append("Sync paused")
               break
@@ -212,7 +219,8 @@ extension Library {
             }
             try entry.checkFolder(vault)
             syncProgress = (Double(index) + 0.5) / Double(entries.count)
-            syncMessage = "Syncing " + label + " · \(preview.plan.changes.count) changes"
+            syncMessage = Self.progressMessage(
+              "Syncing " + label + " · \(preview.plan.changes.count) changes", syncProgress)
             let selectionAtPreview = selection
             let prefix = entry.folder.isEmpty ? "" : entry.folder + "/"
             let openPath = selectionAtPreview.flatMap {
@@ -319,5 +327,25 @@ extension Library {
     now >= resumeLiveSyncAt && !Task.isCancelled && root == vault && !locked && !dirty
       && !noteSheetOpen && action == nil
       && index.drafts.isEmpty && error == nil
+  }
+}
+
+extension SavedPair {
+  @MainActor private static var polledEntries:
+    [String: (generation: UUID, read: ContinuousClock.Instant, entries: [SavedPair])] = [:]
+
+  /// Polling checks connections twice per share every few seconds. Every change
+  /// made in this app goes through `store`, which replaces `generation`, so reuse
+  /// the last Keychain read until then, and re-read at least once a minute (#121).
+  @MainActor static func polled(_ root: URL) throws -> [SavedPair] {
+    let account = try SyncIdentity.account(root)
+    if let cached = polledEntries[account], cached.generation == generation,
+      cached.read.duration(to: .now) < .seconds(60)
+    {
+      return cached.entries
+    }
+    let entries = try read(root)
+    polledEntries[account] = (generation, .now, entries)
+    return entries
   }
 }

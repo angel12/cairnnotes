@@ -472,17 +472,25 @@ fn devices_block(
             "share has no grant; use `admin purge-share` instead".to_owned(),
         ));
     }
-    let mut paired =
-        db.prepare("SELECT device FROM private_pairings WHERE share=? AND parent=?")?;
+    let mut unused = 0;
     for grant in grants
         .iter()
-        .filter(|g| g.share == share && g.write && !g.folder_only)
+        .filter(|g| g.share == share && crate::pairing::can_pair(g))
     {
-        for device in paired.query_map(params![share, grant.token_hash], |row| {
-            row.get::<_, String>(0)
-        })? {
-            credentials.insert(device?);
+        for child in crate::pairing::children(db, share, &grant.token_hash, at)? {
+            if child.expires.is_some() {
+                unused += 1;
+            } else {
+                credentials.insert(child.device);
+            }
         }
+    }
+    if unused > 0 {
+        return Ok(Some(format!(
+            "{unused} unused pairing codes: the receiving devices' app versions are unknown \
+             (they expire within {} hours, or revoke them)",
+            crate::pairing::PENDING_SECONDS / 3600
+        )));
     }
     let pending: i64 = db.query_row(
         "SELECT COUNT(*) FROM members_v1 WHERE share=?1 AND device IS NULL AND expires>?2",

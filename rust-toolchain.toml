@@ -1,0 +1,8 @@
+# The compiler for local builds and CI. Keep it equal to the Rust version of the
+# digest-pinned build image in deploy/Dockerfile (rust:1-bookworm), and update
+# both together when Dependabot proposes a new image digest.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+targets = ["aarch64-apple-ios", "aarch64-apple-ios-sim"]
+profile = "minimal"

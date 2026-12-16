@@ -7,6 +7,7 @@ private struct LiveCheckpoint: Codable {
   let working: Data
   let diskHash: Data?
   var baseline: UUID? = nil
+  var repair: Bool? = nil
 }
 
 struct LivePage: Codable {
@@ -44,6 +45,12 @@ struct LiveCursor: Equatable {
   private let version: UUID
   private let installed: Data
   private var needsFullUpdate: Bool
+  /// A checkpoint left out content this device holds. Publish it again even
+  /// when the visible text already matches.
+  private var repair = false
+  /// What the server is known to hold while a repair is pending. Nil after a
+  /// restart, when the repair sends the whole document instead.
+  private var served: Replica?
   private let pair: SyncPair
   private let key: SymmetricKey
   private let epoch: Int?
@@ -104,6 +111,7 @@ struct LiveCursor: Equatable {
       confirmed = try merge(state: confirmed.bytes, remote: checkpoint.confirmed)
       working = try merge(state: confirmed.bytes, remote: checkpoint.working)
       received = checkpoint.received
+      repair = checkpoint.repair == true
       if checkpoint.baseline == nil || checkpoint.baseline == version { lastDiskHash = checkpoint.diskHash }
     }
   }
@@ -200,8 +208,13 @@ struct LiveCursor: Equatable {
         guard first > received, first <= page.head, !page.ops.isEmpty else { throw SyncFault.historyChanged }
         // Authenticate the checkpoint at its absolute sequence before moving
         // the cursor. Local, unacknowledged items stay in the working replica.
-        let full = try open(page.ops[0], "op/\(first)")
-        confirmed = try merge(state: confirmed.bytes, remote: full)
+        let adopted = try LiveHistory.adopt(
+          checkpoint: try? open(page.ops[0], "op/\(first)"), confirmed: confirmed)
+        confirmed = adopted.confirmed
+        // A checkpoint that covers everything confirmed here also covers
+        // whatever an earlier one had dropped.
+        repair = adopted.served != nil
+        served = adopted.served
         received = first
       }
       let tail = page.ops.dropFirst(page.first == nil ? 0 : 1)
@@ -210,6 +223,7 @@ struct LiveCursor: Equatable {
       for value in tail {
         let delta = try open(value, "op/\(received + 1)")
         confirmed = try merge(state: confirmed.bytes, remote: delta)
+        if let known = served { served = try merge(state: known.bytes, remote: delta) }
         received += 1
       }
       positions = page.presence
@@ -244,7 +258,8 @@ struct LiveCursor: Equatable {
     }
     let checkpoint = LiveCheckpoint(
       received: received, confirmed: confirmed.bytes,
-      working: result.bytes, diskHash: disk.map { Data(SHA256.hash(data: $0)) }, baseline: version)
+      working: result.bytes, diskHash: disk.map { Data(SHA256.hash(data: $0)) }, baseline: version,
+      repair: repair ? true : nil)
     try seal(JSONEncoder().encode(checkpoint), "cache").write(to: cache, options: .atomic)
     lastCaret = nil
     lastPositions = []
@@ -256,9 +271,16 @@ struct LiveCursor: Equatable {
 
   func publish(caret: Int, length: Int = 0) async throws {
     guard !viewer else { return }
-    if !working.body.utf8.elementsEqual(confirmed.body.utf8) {
+    // `reconcile` has merged the confirmed replica into the working one
+    // whenever `integrated == received`, so a repair then sends all of it.
+    if (repair && integrated == received) || !working.body.utf8.elementsEqual(confirmed.body.utf8) {
       let compact = streaming && (received + 1).isMultiple(of: 128) && working.bytes.count <= 760 * 1024
-      let delta = (compact || needsFullUpdate) ? working.bytes : try liveDelta(state: working.bytes, acknowledged: confirmed.bytes)
+      let delta: Data
+      if compact || needsFullUpdate || (repair && served == nil) {
+        delta = working.bytes
+      } else {
+        delta = try liveDelta(state: working.bytes, acknowledged: (served ?? confirmed).bytes)
+      }
       let payload = try seal(delta, "op/\(received + 1)").base64EncodedString()
       guard payload.count <= 1024 * 1024 else { throw SyncFault.tooLarge }
       let append = LiveAppend(
@@ -271,6 +293,8 @@ struct LiveCursor: Equatable {
       }
       confirmed = working
       needsFullUpdate = false
+      repair = false
+      served = nil
       received += 1
       integrated = received
     }
@@ -296,7 +320,7 @@ struct LiveCursor: Equatable {
   /// Only retire a room when the installed snapshot contains the exact
   /// acknowledged text. A racing append invalidates retirement on the server.
   func retireIfCovered(by plan: SyncPlan, share: String, snapshot: String) async throws {
-    guard pair.share == share, !viewer, received > 0, integrated == received,
+    guard pair.share == share, !viewer, !repair, received > 0, integrated == received,
       plan.target != version, working.body.utf8.elementsEqual(confirmed.body.utf8),
       let file = plan.result.first(where: { $0.fileID == fileID }),
       file.document == nil, file.bytes.elementsEqual(confirmed.body.utf8)
@@ -354,6 +378,21 @@ struct LiveHistory: Sendable {
     let value = try merge(state: liveSeed(body: "").bytes, remote: document.state)
     guard value.body.utf8.elementsEqual(file.bytes) else { throw SyncFault.historyChanged }
     return value
+  }
+
+  /// A checkpoint replaces a room's history, and any editor may write one.
+  /// The device always keeps what it had confirmed. When the checkpoint lacks
+  /// some of that, `served` is what the server now holds, so the device can
+  /// publish the difference again. An unreadable checkpoint counts as empty.
+  static func adopt(checkpoint: Data?, confirmed: Replica) throws
+    -> (confirmed: Replica, served: Replica?)
+  {
+    let empty = liveSeed(body: "")
+    guard let view = checkpoint.flatMap({ try? merge(state: empty.bytes, remote: $0) }) else {
+      return (confirmed, empty)
+    }
+    let kept = try merge(state: confirmed.bytes, remote: view.bytes)
+    return (kept, try liveCovers(offered: view.bytes, state: confirmed.bytes) ? nil : view)
   }
 
   func combine(old: SyncRevision, remote: SyncRevision, path: String, local: Data) throws -> SyncRevision? {

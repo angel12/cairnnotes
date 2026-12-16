@@ -49,29 +49,11 @@ struct InkEditor: View {
             .disabled(!session.canUndo).keyboardShortcut("z", modifiers: .command)
           Button("Redo", systemImage: "arrow.uturn.forward") { session.redo() }
             .disabled(!session.canRedo).keyboardShortcut("z", modifiers: [.shift, .command])
-          Menu {
-            ForEach(session.current.document.pages.indices, id: \.self) { i in
-              Button("Page \(i+1)") { session.select(i) }
-            }
-            Divider()
-            Button("Extend paper", systemImage: "arrow.down.to.line") {
-              session.edit(resetCanvas: true) { $0.page.height = min(16384, $0.page.height + 1024) }
-            }.disabled(page.height >= 16384)
-            Button("Move page earlier") { session.movePage(-1) }.disabled(
-              session.current.index == 0)
-            Button("Move page later") { session.movePage(1) }
-              .disabled(session.current.index + 1 == session.current.document.pages.count)
-            Button("Add page", systemImage: "plus") {
-              session.edit(resetCanvas: true) {
-                $0.document.pages.append(.blank())
-                $0.index = $0.document.pages.count - 1
-              }
-            }.disabled(session.current.document.pages.count >= 256)
-          } label: {
-            Text("\(session.current.index+1) / \(session.current.document.pages.count)")
-              .monospacedDigit()
+          if page.isInfinite && session.current.document.pages.count == 1 {
+            Menu("Paper template", systemImage: "square.grid.3x3") { paperPicker }
+          } else {
+            pageMenu
           }
-          .accessibilityLabel("Pages")
         }.labelStyle(.iconOnly).padding(12)
       }
       .navigationTitle(
@@ -185,6 +167,53 @@ struct InkEditor: View {
     .onDisappear { flush() }
   }
 
+  private var paperPicker: some View {
+    Picker(
+      "Paper template",
+      selection: Binding(
+        get: { page.paperTemplate ?? .blank },
+        set: { value in session.edit { $0.page.paperTemplate = value } }
+      )
+    ) {
+      ForEach(InkDocument.Paper.allCases, id: \.self) { paper in
+        Text(paper.title).tag(paper)
+      }
+    }.pickerStyle(.inline)
+  }
+
+  private var pageMenu: some View {
+    Menu {
+      Menu("Paper template", systemImage: "square.grid.3x3") { paperPicker }
+      Divider()
+      ForEach(session.current.document.pages.indices, id: \.self) { i in
+        Button("Page \(i+1)") { session.select(i) }
+      }
+      Divider()
+      if !page.isInfinite {
+        Button("Extend paper", systemImage: "arrow.down.to.line") {
+          session.edit(resetCanvas: true) {
+            $0.page.height = min(InkDocument.Page.limit, $0.page.height + 1024)
+          }
+        }.disabled(page.height >= InkDocument.Page.limit)
+      }
+      Button("Move page earlier") { session.movePage(-1) }.disabled(session.current.index == 0)
+      Button("Move page later") { session.movePage(1) }
+        .disabled(session.current.index + 1 == session.current.document.pages.count)
+      if !page.isInfinite {
+        Button("Add page", systemImage: "plus") {
+          session.edit(resetCanvas: true) {
+            $0.document.pages.append(.blank(paper: page.paperTemplate))
+            $0.index = $0.document.pages.count - 1
+          }
+        }.disabled(session.current.document.pages.count >= 256)
+      }
+    } label: {
+      Text("\(session.current.index+1) / \(session.current.document.pages.count)")
+        .monospacedDigit()
+    }
+    .accessibilityLabel("Pages")
+  }
+
   private var tools: some View {
     ScrollView(.horizontal, showsIndicators: false) {
       HStack(spacing: 4) {
@@ -232,18 +261,21 @@ struct InkEditor: View {
       textBox = page.boxes.first { $0.id == id }
       return
     }
-    let width = min(260, page.width)
-    let height = min(120, page.height)
+    let width = min(260, page.editorSize.width)
+    let height = min(120, page.editorSize.height)
+    let origin = page.clamped(p, size: CGSize(width: width, height: height))
     let box = InkDocument.Box(
-      id: UUID().uuidString, text: "", x: min(page.width - width, max(0, p.x)),
-      y: min(page.height - height, max(0, p.y)), width: width, height: height, fontSize: 20)
+      id: UUID().uuidString, text: "", x: origin.x,
+      y: origin.y, width: width, height: height,
+      fontSize: 20)
     textBox = box
   }
   private func choosePin(_ p: CGPoint, _ id: String?) {
     let item =
       page.pins.first(where: { $0.id == id })
       ?? .init(
-        id: UUID().uuidString, x: min(page.width, max(0, p.x)), y: min(page.height, max(0, p.y)))
+        id: UUID().uuidString, x: page.clamped(p).x,
+        y: page.clamped(p).y)
     Task {
       await checkCoordinate(item)
       pin = item
@@ -349,13 +381,13 @@ private struct InkTextEditor: View {
               }
               var next = box
               next.text = text
-              let height = session.current.page.height
+              let height = session.current.page.editorSize.height
               let size = (text as NSString).boundingRect(
                 with: CGSize(width: box.width, height: height),
                 options: [.usesLineFragmentOrigin, .usesFontLeading],
                 attributes: [.font: InkFont.systemFont(ofSize: box.fontSize)], context: nil)
               next.height = min(height, max(box.fontSize * 1.5, ceil(size.height) + 4))
-              next.y = min(box.y, height - next.height)
+              next.y = min(box.y, session.current.page.editorBounds.maxY - next.height)
               apply(next)
             })
         ).focused($focus).padding().frame(minWidth: 240, minHeight: 120)

@@ -24,17 +24,23 @@ The optional [server web console](docs/server-admin.md#web-console) manages acco
 
 ## Build on Apple Silicon
 
-Install Xcode with an iOS simulator runtime, XcodeGen, Git, Python 3 and stable Rust via rustup. Then run the following commands from the repository root.
+Install Xcode with an iOS simulator runtime, XcodeGen, Git, Python 3 and rustup. `rust-toolchain.toml` pins the Rust version, components and iOS targets; rustup installs them on first use. Then run the following commands from the repository root.
 
 ```sh
-rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-rustup component add clippy rustfmt
 ./scripts/prepare.sh
 ./scripts/build.sh
 open build/mac/Build/Products/Debug/Cairn.app
 ```
 
 Preparation generates the Swift bindings, Rust libraries and Xcode project. Repeat it after changing Rust or adding source files. Open the generated Cairn.xcodeproj and run CairnMobile on an arm64 simulator for iPhone or iPad.
+
+Each Xcode configuration links the Rust library built with the matching Cargo profile. Preparation builds only the debug libraries by default, which keeps the everyday loop fast. Before a Release build, build the optimized libraries too:
+
+```sh
+./scripts/prepare.sh --release
+./scripts/build.sh Release
+open build/mac/Build/Products/Release/Cairn.app
+```
 
 ### Keep Mac Keychain access across local builds
 
@@ -57,11 +63,11 @@ Run `xcodegen generate` once in each existing checkout after this update. Both D
 - **Open today’s note** (⇧⌘D) opens `Daily/YYYY-MM-DD.md` using the device’s local date. Cairn creates the note with a date heading or your chosen template on first use. Opening it again leaves existing text intact.
 - **Templates** are ordinary notes. Create `Templates/Meeting.md`, write `# {{title}} · {{date}} {{time}}` and save. Choose it in **New note** or use **☰ → Insert template** to replace the current selection. Cairn substitutes the destination filename without its extension, local date (`YYYY-MM-DD`) and 24-hour time (`HH:mm`). Other expressions stay literal.
 - **Vault options → Daily notes and templates** sets the folders and starting template per vault on this device. Enter paths relative to the vault, without a trailing slash. Leave the daily folder empty to use the vault root. Refresh after editing templates outside Cairn.
-- **☰ Note options** switches between editable Source and Formatted modes. Formatted reveals Markdown on the active line. Both modes share the same text buffer. Cairn autosaves the Markdown file after a 350 ms typing pause, when you leave the note, or when the app becomes inactive. **Save** or ⌘S saves immediately. While edits are unsaved, **Discard changes** loads the version on disk. Use Undo to reverse edits that have already autosaved.
+- **☰ Note options** switches between editable Source and Formatted modes. Formatted reveals Markdown on the active line. Both modes share the same text buffer. Cairn autosaves the Markdown file after a 350 ms typing pause, when you leave the note, when the app becomes inactive, or when you quit the Mac app. During a long burst of typing without a pause, Cairn writes a recovery draft at least every 2 seconds. Text an input method is still composing is saved once you confirm it, or when you leave the note. **Save** or ⌘S saves immediately. While edits are unsaved, **Discard changes** loads the version on disk. Use Undo to reverse edits that have already autosaved.
 - **Links** and **Backlinks** navigate between notes. Tap an internal link or task marker in Formatted mode. Switch to Source to edit the syntax. Use **View tables** to inspect Markdown tables in a grid.
 - **Paste image** or ordinary image paste stores a PNG beside the note and inserts an Obsidian embed. Formatted mode displays a thumbnail strip. Tap a thumbnail for a larger view. The attachment is written immediately and stays on disk if you discard the text.
 - **Rename or move** previews which files need link updates. Use a vault-relative destination. Cairn keeps wikilinks that still resolve and uses the shortest unique suffix when rewriting them. Relative Markdown links to attachments move with the note. **Move to Trash** stores a note under a unique folder inside `.trash/Cairn`. Restore preserves its original path and refuses to overwrite a replacement.
-- **Draft recovery** keeps a local copy in Application Support if autosave fails. Look under **Drafts** in the sidebar or reopen the same vault after quitting. Cairn preserves conflicting external edits and recovers your text in a separate copy when you reopen the note. An abrupt exit before the checkpoint can lose recent edits. The vault report identifies unreadable drafts, skipped folders and interrupted moves. Cairn keeps conflicting move records as `.unresolved` files alongside the drafts so you can review missed link updates. These files contain plaintext note bodies. Cairn writes drafts, move records, private sync state and `SyncScopes.json` with file protection (unreadable while an iPhone or iPad is locked unless already open), and excludes the recovery folder from device backups, because the vault itself is the copy to back up. A restored device therefore has no pending drafts. `SyncScopes.json` (connected folder paths and share IDs) stays in backups so a restore still blocks overlapping connections. On macOS, FileVault provides the at-rest protection. Maintain independent backups of your vault. If Cairn quits mid-save it can leave a hidden `.cairn-<id>` file beside the note; these are removed automatically when the vault is next opened, once they are a day old.
+- **Draft recovery** keeps a local copy in Application Support if autosave fails. Look under **Drafts** in the sidebar or reopen the same vault after quitting. Cairn preserves conflicting external edits and recovers your text in a separate copy when you reopen the note. Each editor window keeps its own draft, so a save in one window never removes another window's draft. When several windows kept drafts of one note, the newest reopens in place and the others are recovered as separate copies. Drafts and move records are tied to the vault folder itself rather than its path: they follow a renamed or moved vault and never appear in a different folder opened at the same path. Drafts kept by earlier versions under the old path are adopted when the vault is next opened. If a draft cannot be reopened, the note stays read-only and shows the error. A crash can lose up to about 2 seconds of typing. The vault report identifies unreadable drafts, skipped folders and interrupted moves. Cairn keeps conflicting move records as `.unresolved` files alongside the drafts so you can review missed link updates. These files contain plaintext note bodies. Cairn writes drafts, move records, private sync state and `SyncScopes.json` with file protection (unreadable while an iPhone or iPad is locked unless already open), and excludes the recovery folder from device backups, because the vault itself is the copy to back up. A restored device therefore has no pending drafts. `SyncScopes.json` (connected folder paths and share IDs) stays in backups so a restore still blocks overlapping connections. On macOS, FileVault provides the at-rest protection. Maintain independent backups of your vault. If Cairn quits mid-save it can leave a hidden `.cairn-<id>` file beside the note; these are removed automatically when the vault is next opened, once they are a day old.
 
 ## Editing and navigation
 
@@ -96,4 +102,4 @@ App-hosted tests use `@testable import`, so they run in the Debug configuration;
 
 Run `./scripts/native.sh` for Mac tests or `./scripts/roundtrip.sh <simulator-UDID>` for paired Mac and mobile app-hosted tests. The latter starts the sample relay and a separate SQLite server, tests encrypted note and image exchange, and prints the output directory. Run `python3 scripts/obsidian.py build/roundtrip.<id>/Vault` to check the merged note. Add `--daily` to include seven generated daily notes from the same run.
 
-See the [roadmap](docs/roadmap.md), [architecture proposal](docs/architecture.md) and [Phase 0 experiments](docs/phase-zero.md).
+See the [roadmap](docs/roadmap.md), [architecture](docs/architecture.md) and [Phase 0 experiments](docs/phase-zero.md).

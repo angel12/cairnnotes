@@ -50,7 +50,8 @@ scrape_configs:
   `live`, `presence`, `retire`, `members`, `console`, `health`, `monitor`, `other`); share
   IDs never become labels.
 * `cairn_http_request_duration_seconds` histogram, `cairn_http_in_flight`.
-* `cairn_http_denied_total` (401/403), `cairn_quota_rejections_total` (507).
+* `cairn_http_denied_total` (401/403), `cairn_quota_rejections_total` (507),
+  `cairn_audit_dropped_total` (denials not audited because the audit queue was full).
 * `cairn_storage_payload_bytes`, `cairn_database_file_bytes` (the database file plus its
   `-wal` file when WAL mode is on; a rollback journal is not counted),
   `cairn_shares_with_data`, `cairn_shares_near_quota` (≥90%), `cairn_shares_over_quota`,
@@ -66,6 +67,9 @@ Suggested alerts: `cairn_up == 0` or `/healthz` failing; `rate(cairn_http_reques
 ## Storage quotas
 
 Quotas bound the bytes a share stores in `ops` envelopes plus `live_ops_v1` payloads.
+Metadata is not counted: member key bundles (`members_v1.wrapped`, up to 64 KiB per member),
+access tracking (`access_v1`), live room records (`live_rooms_v1`) and paired private
+devices (at most 128 per issuing grant).
 They are enforced by SQLite `BEFORE INSERT` triggers, so the sync protocol, live rooms and
 every other writer are bound alike. Usage is kept in `share_usage_v1` by triggers (and
 recounted once when the table is first created); retention, compaction and purges free
@@ -78,6 +82,10 @@ Configure with a JSON file named by `CAIRN_QUOTAS`, applied atomically at startu
 ```
 
 * `default` (optional) applies to every share without its own entry; omit for unlimited.
+  There is **no default quota**: without `CAIRN_QUOTAS` (or with no `default`) every share
+  is unlimited, and any editor — including an invited folder editor — can grow the database
+  by up to 1 MiB per request until the disk fills. Set a `default` on any server whose
+  editors you do not fully trust.
 * The file **replaces** all stored quotas. Without `CAIRN_QUOTAS` the stored quotas are
   kept, so restarts and restores do not silently lift them.
 * Lowering a quota below current use keeps existing data; only further growth is refused
@@ -89,14 +97,22 @@ Configure with a JSON file named by `CAIRN_QUOTAS`, applied atomically at startu
 ## Audit log
 
 `audit_v1(at, action, actor, share, status)` keeps the newest ~10,000 rows (older rows are
-pruned in batches of 256). Rows come from:
+pruned in batches of 256). Refusals (status 401, 403, 429 or 507) go to `audit_denials_v1`, a
+separate table with the same columns and its own ~10,000-row cap, so requests anyone can
+send never evict the record of what members and administrators did. `GET /ops/v1/audit`,
+`cairn_audit_rows` and the console show both tables merged, newest first. Rows come from:
 
 * Triggers: `checkpoint.create`, `live.room.prune`, `live.room.retire`, `member.add`,
-  `member.role`, `member.remove`, `quota.set`, `quota.clear` (actor empty).
+  `member.role`, `member.remove`, `pairing.create`, `pairing.claim`, `pairing.remove`,
+  `quota.set`, `quota.clear` (actor empty).
 * The request middleware: every 401, 403 and 507, as `http.<route>.<method>`. `actor` is
   the first 16 hex digits of the bearer token's SHA-256 — match it against the
   `token_hash` prefixes in `grants.json` or `admin access list`. Never a usable secret.
-* Console identity events, written by the console via `operations::audit` with the signed-in user as actor.
+  At most 32 of these writes wait for the database at once; beyond that a denial is
+  counted in `cairn_audit_dropped_total` instead of recorded.
+* Console identity events, written by the console via `operations::audit` with the signed-in
+  user as actor. Unauthenticated account requests are recorded as `account.unauthenticated`,
+  never under the command name the client sent.
 
 Operation payloads, notes and tokens are never written to the audit log.
 

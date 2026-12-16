@@ -8,7 +8,7 @@ After creating an invitation in **Members and invitations**, Cairn shows it as a
 
 To display a private pairing code, paste it into the new connection field and expand **Show pairing QR code**. Use a separate device credential for the recipient.
 
-Anyone who photographs or screenshots the QR code gains the same access as someone who receives the text code. An invitation can still be claimed only once, within 24 hours. Owner and private pairing codes are reusable, so show those only to your own devices.
+Anyone who photographs or screenshots the QR code gains the same access as someone who receives the text code. An invitation can still be claimed only once, within 24 hours. A code from **Pair another device** must be used within 24 hours, but stays valid for anyone who holds it once used. Owner and private pairing codes are reusable, so show those only to your own devices.
 
 ## Import a code
 
@@ -36,7 +36,7 @@ Cairn validates the code before drawing a QR code and after reading one, with th
 - Camera frames stay in the system scanner. Cairn receives only the decoded text.
 - The QR view is marked privacy sensitive, so the system redacts it where it redacts other private content. This does not block screenshots or screen recording.
 
-Delete screenshots of a pairing QR code after use. If one leaks, revoke that member in **Members and invitations**, or revoke the device token with `deploy/pair.py revoke` for a private share.
+Delete screenshots of a pairing QR code after use. If one leaks, revoke that member in **Members and invitations**. For a private share, revoke a device from **Pair another device** with **Revoke** in the web console or `admin access revoke --db`, and an administrator-issued device token with `deploy/pair.py revoke`.
 
 ## For developers
 

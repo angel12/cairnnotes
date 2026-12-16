@@ -1,20 +1,26 @@
 //! Opt-in, same-origin web console. Sessions are process-local. Web passwords
 //! never authorize the sync protocol and owner key material stays in the browser.
 mod identity;
+mod limits;
 mod ownership;
 use crate::{Status, access, admin, backup, retention, stats, valid_hex, valid_id};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, State},
-    http::{HeaderMap, header},
+    extract::{ConnectInfo, DefaultBodyLimit, State},
+    http::{Extensions, HeaderMap, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 pub(crate) use ownership::effective;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+};
 use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 
@@ -35,10 +41,10 @@ pub fn initialize(db: &Connection) -> rusqlite::Result<()> {
 pub fn check_device(db: &Connection, share: &str, hash: &str) -> Result<(), Status> {
     let denied:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM console_devices d
         LEFT JOIN console_users u ON u.id=d.user WHERE d.share=? AND d.hash=? AND coalesce(u.blocked,1)=1)",
-        params![share,hash],|r|r.get(0)).map_err(|_|Status::INTERNAL_SERVER_ERROR)?;
+        params![share,hash],|r|r.get(0)).map_err(crate::operations::sqlite_status)?;
     // A credential linked to a revoked native session stops at once.
     let denied = denied
-        || identity::revoked_link(db, share, hash).map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
+        || identity::revoked_link(db, share, hash).map_err(crate::operations::sqlite_status)?;
     if denied {
         Err(Status::FORBIDDEN)
     } else {
@@ -60,16 +66,21 @@ struct Console {
     keep: Option<usize>,
     setup: Option<String>,
     sessions: HashMap<String, Session>,
-    failures: Vec<i64>,
+    limits: limits::Limiter,
 }
 #[derive(Clone)]
 struct App {
     origin: String,
+    proxies: Arc<limits::Proxies>,
     console: Arc<Mutex<Console>>,
 }
 type Reply = Result<Value, Status>;
 const COOKIE: &str = "cairn_console";
 const TTL: i64 = 8 * 3600;
+/// Web sessions kept per account. Signing in again evicts the oldest.
+const SESSIONS_PER_ACCOUNT: usize = 10;
+/// Web sessions kept in memory. When full, the oldest session is evicted.
+const SESSIONS: usize = 4096;
 
 fn asset(content_type: &'static str, body: &'static str) -> Response {
     const POLICY: &str = "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
@@ -111,6 +122,9 @@ pub fn routes(path: PathBuf, grants: PathBuf) -> Result<Router, Box<dyn std::err
             "First use requires CAIRN_WEB_BOOTSTRAP (64 random lowercase hex characters)".into(),
         );
     }
+    // Pay for the unknown-email hash now, not on the first such sign-in.
+    dummy().map_err(|_| "Could not prepare the sign-in hash")?;
+    let proxies = limits::Proxies::parse(std::env::var("CAIRN_TRUSTED_PROXIES").ok().as_deref())?;
     let backups = std::env::var_os("CAIRN_WEB_BACKUPS")
         .map(PathBuf::from)
         .unwrap_or_else(|| path.with_extension("backups"));
@@ -129,6 +143,7 @@ pub fn routes(path: PathBuf, grants: PathBuf) -> Result<Router, Box<dyn std::err
     };
     let app = App {
         origin,
+        proxies: Arc::new(proxies),
         console: Arc::new(Mutex::new(Console {
             db,
             path,
@@ -137,7 +152,7 @@ pub fn routes(path: PathBuf, grants: PathBuf) -> Result<Router, Box<dyn std::err
             keep,
             setup,
             sessions: HashMap::new(),
-            failures: Vec::new(),
+            limits: limits::Limiter::default(),
         })),
     };
     Ok(Router::new()
@@ -208,6 +223,26 @@ fn password(v: &Value) -> Result<String, Status> {
         .map_err(internal)?
         .to_string())
 }
+/// Unknown emails verify against this hash so they cost the same as known ones.
+fn dummy() -> Result<&'static str, Status> {
+    static DUMMY: OnceLock<String> = OnceLock::new();
+    if let Some(hash) = DUMMY.get() {
+        return Ok(hash);
+    }
+    let hash = password(&json!({"password": random()?}))?;
+    Ok(DUMMY.get_or_init(|| hash))
+}
+fn verify(pass: &str, hash: &str) -> Result<bool, Status> {
+    let hash = PasswordHash::new(hash).map_err(internal)?;
+    Ok(Argon2::default()
+        .verify_password(pass.as_bytes(), &hash)
+        .is_ok())
+}
+fn peer(extensions: &Extensions) -> Option<std::net::IpAddr> {
+    extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip())
+}
 fn identity(v: &Value) -> Result<(&str, String), Status> {
     let email = required(v, "email")?.trim().to_ascii_lowercase();
     if !email
@@ -233,6 +268,7 @@ fn cookie(headers: &HeaderMap) -> String {
 async fn api(
     State(app): State<App>,
     headers: HeaderMap,
+    extensions: Extensions,
     Json(body): Json<Value>,
 ) -> Result<Response, Status> {
     if headers.get(header::ORIGIN).and_then(|h| h.to_str().ok()) != Some(&app.origin)
@@ -246,6 +282,7 @@ async fn api(
         ""
     };
     let mut token = cookie(&headers);
+    let client = app.proxies.client(&headers, peer(&extensions));
     let action = required(&body, "action")?.to_owned();
     let set_cookie = matches!(action.as_str(), "login" | "setup" | "logout");
     let mut console = app
@@ -254,7 +291,7 @@ async fn api(
         .map_err(|_| Status::SERVICE_UNAVAILABLE)?;
     let (data, token) = tokio::task::spawn_blocking(move || {
         let before = console.sessions.get(&token).map(|s| s.user.clone());
-        let result = console.execute(&action, &body, &mut token);
+        let result = console.execute(&action, &body, &mut token, &client);
         // Never record client-controlled command names, credentials or labels.
         if matches!(
             action.as_str(),
@@ -318,6 +355,7 @@ async fn api(
 async fn account(
     State(app): State<App>,
     headers: HeaderMap,
+    extensions: Extensions,
     Json(body): Json<Value>,
 ) -> Result<Response, Status> {
     if headers
@@ -327,8 +365,9 @@ async fn account(
     {
         return Err(Status::FORBIDDEN);
     }
+    let client = app.proxies.client(&headers, peer(&extensions));
     let mut console = app.console.clone().lock_owned().await;
-    let data = tokio::task::spawn_blocking(move || console.native(&headers, &body))
+    let data = tokio::task::spawn_blocking(move || console.native(&headers, &body, &client))
         .await
         .map_err(internal)??;
     let mut response = Json(data).into_response();
@@ -339,7 +378,7 @@ async fn account(
 }
 
 impl Console {
-    fn execute(&mut self, action: &str, v: &Value, token: &mut String) -> Reply {
+    fn execute(&mut self, action: &str, v: &Value, token: &mut String, client: &str) -> Reply {
         let now = admin::now();
         self.sessions.retain(|_, s| s.expires > now);
         if action == "logout" {
@@ -348,11 +387,10 @@ impl Console {
             return Ok(json!({}));
         }
         if matches!(action, "setup" | "login") {
-            self.failures.retain(|t| *t > now - 60);
-            if self.failures.len() >= 20 {
+            let account = v["email"].as_str().map(limits::account_key);
+            if !self.limits.allows(now, client, account.as_deref()) {
                 return Err(Status::TOO_MANY_REQUESTS);
             }
-            self.failures.push(now);
             if action == "setup" {
                 if has_users(&self.db).map_err(internal)?
                     || !self.setup.as_ref().is_some_and(|k| {
@@ -362,55 +400,16 @@ impl Console {
                         )
                     })
                 {
+                    self.limits.fail(now, client, None);
                     return Err(Status::FORBIDDEN);
                 }
                 self.create(v, true, true)?;
                 self.setup = None;
             }
-            let email = required(v, "email")?.trim();
-            let row = self
-                .db
-                .query_row(
-                    "SELECT id,password,revision,blocked FROM console_users WHERE email=?",
-                    [email],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, i64>(2)?,
-                            r.get::<_, bool>(3)?,
-                        ))
-                    },
-                )
-                .optional()
-                .map_err(internal)?;
-            let Some((id, hash, revision, blocked)) = row else {
-                // Keep unknown emails on the same expensive password path.
-                let _ = password(v);
-                return Err(Status::UNAUTHORIZED);
-            };
-            let hash = PasswordHash::new(&hash).map_err(internal)?;
-            if Argon2::default()
-                .verify_password(required(v, "password")?.as_bytes(), &hash)
-                .is_err()
-                || blocked
-            {
-                return Err(Status::UNAUTHORIZED);
-            }
-            self.failures.pop();
-            self.sessions.remove(token);
-            if self.sessions.len() >= 4096 {
-                return Err(Status::TOO_MANY_REQUESTS);
-            }
-            *token = random()?;
-            self.sessions.insert(
-                token.clone(),
-                Session {
-                    user: id,
-                    revision,
-                    expires: now + TTL,
-                },
-            );
+            let (id, revision) = self
+                .authenticate(v, client)?
+                .map_err(|_| Status::UNAUTHORIZED)?;
+            self.start(id, revision, token)?;
         }
         let Some(session) = self.sessions.get(token) else {
             if action == "state" {
@@ -437,10 +436,10 @@ impl Console {
             return Err(Status::UNAUTHORIZED);
         };
         let admin = me["admin"] == true;
+        let email = me["email"].as_str().unwrap_or_default().to_owned();
         match action {
             "state" | "login" | "setup" => self.dashboard(me),
             "protect" => self.protect(v),
-            "recoverOwner" => self.recover_owner(v, &id),
             "link" => self.link(v, &id, admin),
             "sessions" => Ok(json!({"sessions":identity::sessions(
                 &self.db,
@@ -466,8 +465,30 @@ impl Console {
                 identity::audit(&self.db, "console.revokeSession", Some(&id), None, 200);
                 Ok(result)
             }
-            "password" if required(v, "id")? == id => self.modify(action, v, &id),
+            "password" if required(v, "id")? == id => {
+                // A borrowed session must not be enough to take the account.
+                let account = limits::account_key(&email);
+                if !self.limits.allows(now, client, Some(&account)) {
+                    return Err(Status::TOO_MANY_REQUESTS);
+                }
+                let current = required(v, "current")?;
+                let hash: String = self
+                    .db
+                    .query_row(
+                        "SELECT password FROM console_users WHERE id=?",
+                        [&id],
+                        |r| r.get(0),
+                    )
+                    .map_err(internal)?;
+                if !verify(current, &hash)? {
+                    self.limits.fail(now, client, Some(&account));
+                    return Err(Status::FORBIDDEN);
+                }
+                self.modify(action, v, &id)
+            }
             _ if !admin => Err(Status::FORBIDDEN),
+            // Only a current administrator may complete an inherited transfer.
+            "recoverOwner" => self.recover_owner(v, &id),
             "transferPreview" => self.transfer_preview(v, &id),
             "enroll" => self.enroll(v, &id),
             "create" => self.create(v, flag(v, "admin")?, false),
@@ -515,14 +536,9 @@ impl Console {
                 Ok(json!({}))
             }
             "revokePairing" => {
-                let changed = self
-                    .db
-                    .execute(
-                        "DELETE FROM private_pairings WHERE share=? AND device=?",
-                        params![required(v, "share")?, required(v, "hash")?],
-                    )
-                    .map_err(internal)?;
-                if changed == 0 {
+                if !crate::pairing::remove(&self.db, required(v, "share")?, required(v, "hash")?)
+                    .map_err(internal)?
+                {
                     return Err(Status::NOT_FOUND);
                 }
                 Ok(json!({}))
@@ -534,6 +550,7 @@ impl Console {
                 }
                 access::revoke(
                     &self.grants,
+                    Some(&self.db),
                     required(v, "share")?,
                     hash,
                     access::OwnerLockout::Refuse,
@@ -591,6 +608,82 @@ impl Console {
             }
             _ => Err(Status::BAD_REQUEST),
         }
+    }
+    /// Checks an email and password for console login and native sign-in.
+    /// Known and unknown emails take the same path: the request shape is
+    /// validated first, and exactly one Argon2 verification runs either way.
+    /// A refusal carries the account ID, when there is one, for auditing.
+    fn authenticate(
+        &mut self,
+        v: &Value,
+        client: &str,
+    ) -> Result<Result<(String, i64), Option<String>>, Status> {
+        let now = admin::now();
+        let email = required(v, "email")?.trim();
+        let pass = required(v, "password")?;
+        let account = limits::account_key(email);
+        let row = self
+            .db
+            .query_row(
+                "SELECT id,password,revision,blocked FROM console_users WHERE email=?",
+                [email],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, bool>(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(internal)?;
+        let Some((id, hash, revision, blocked)) = row else {
+            verify(pass, dummy()?)?;
+            self.limits.fail(now, client, Some(&account));
+            return Ok(Err(None));
+        };
+        if !verify(pass, &hash)? || blocked {
+            self.limits.fail(now, client, Some(&account));
+            return Ok(Err(Some(id)));
+        }
+        self.limits.succeed(now, client, &account);
+        Ok(Ok((id, revision)))
+    }
+    /// Issues a web session, keeping each account's newest sessions only.
+    fn start(&mut self, user: String, revision: i64, token: &mut String) -> Result<(), Status> {
+        self.sessions.remove(token);
+        let mut mine: Vec<(i64, String)> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.user == user)
+            .map(|(k, s)| (s.expires, k.clone()))
+            .collect();
+        mine.sort_unstable();
+        let excess = (mine.len() + 1).saturating_sub(SESSIONS_PER_ACCOUNT);
+        for (_, old) in mine.into_iter().take(excess) {
+            self.sessions.remove(&old);
+        }
+        if self.sessions.len() >= SESSIONS {
+            let oldest = self
+                .sessions
+                .iter()
+                .min_by_key(|(_, s)| s.expires)
+                .map(|(k, _)| k.clone());
+            if let Some(oldest) = oldest {
+                self.sessions.remove(&oldest);
+            }
+        }
+        *token = random()?;
+        self.sessions.insert(
+            token.clone(),
+            Session {
+                user,
+                revision,
+                expires: admin::now() + TTL,
+            },
+        );
+        Ok(())
     }
     fn create(&self, v: &Value, admin: bool, setup: bool) -> Reply {
         let (name, email) = identity(v)?;
@@ -670,7 +763,22 @@ impl Console {
         {
             return Err(Status::CONFLICT);
         }
+        // An address that knew the old password no longer vouches for itself.
+        let stale = (action == "password")
+            .then(|| {
+                tx.query_row("SELECT email FROM console_users WHERE id=?", [id], |r| {
+                    r.get::<_, String>(0)
+                })
+            })
+            .transpose()
+            .map_err(internal)?;
         tx.commit().map_err(internal)?;
+        if let Some(email) = stale {
+            self.limits.forget(&limits::account_key(&email));
+        }
+        // The revision changed, so the account's web sessions are dead. Drop
+        // them now rather than leaving them in the table until they expire.
+        self.sessions.retain(|_, s| s.user != id);
         Ok(json!({"transferred":moved}))
     }
     fn assign(&self, share: &str, hash: &str, id: &str) -> Reply {
@@ -889,3 +997,6 @@ mod vendored {
         assert!(include_str!("../web/VENDORED.md").contains(QRCODE_SHA256));
     }
 }
+
+#[cfg(test)]
+mod tests;

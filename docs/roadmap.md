@@ -12,7 +12,11 @@ Phase 4 adds [shared folders](shared-folders.md) with one-time invitations, view
 
 Phase 5 adds [graph navigation, Canvas editing, read-only Bases tables, reading view and customizable workspaces](phase-5.md). The comparison record separates tested behaviors from remaining rendering and device checks.
 
+[Phase 6](phase-6.md) adds agent access through the `cairn` CLI and local MCP: read-only vault tools, a Hermes skill, per-agent grants with Mac review and rollback for create and append proposals, [headless encrypted viewer replicas](headless.md) and local semantic retrieval. Each stage is a preview; agent replacement, move, delete, unattended approval and remote review remain outside it.
+
 [Phase 7](phase-7.md) adds automatic whole-vault sync, background refresh, status and schedule settings, conflict choices, checkpoint retention, QR pairing, server administration and live Markdown collaboration. Versions 7.1–7.3 add WebSocket updates, persistent document history, remote selections, [device sessions](identity.md), [monitoring, quotas and recovery drills](operations.md). Physical-device validation remains open.
+
+Later phases were built before the earlier phases' evidence gates closed. The gates in the delivery sequence below still apply: Phase 2 physical-device validation and live cloud-provider checks, the Phase 3 week of real work, the Phase 4 physical-device and independent protocol reviews, and the Phase 7 physical-device checks remain open. Automated coverage of these phases runs in `./scripts/check.sh`, `./scripts/private-sync.sh` and `./scripts/roundtrip.sh`.
 
 ## What counts as a replacement
 

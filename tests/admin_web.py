@@ -31,13 +31,16 @@ def serve(root, key=None, enabled=True):
 
 
 class Client:
-    def __init__(self, url):
+    def __init__(self, url, forwarded=None):
         self.url = url
         self.cookie = ""
+        self.forwarded = forwarded
 
     def api(self, action, expected_status=200, origin=None, **fields):
         headers = {"Content-Type": "application/json", "Origin": origin or self.url,
                    "Cookie": self.cookie, "X-Cairn-Console": "1"}
+        if self.forwarded:
+            headers["X-Forwarded-For"] = self.forwarded
         status, body, result = call(self.url, "/app/api", "", json.dumps(
             dict(fields, action=action)).encode(), method="POST", headers=headers)
         assert status == expected_status, (action, status, expected_status)
@@ -80,9 +83,12 @@ def run(root):
         for action in ["backup", "apply", "revoke", "edit", "create", "delete", "newShare"]:
             b.api(action, 403)
         b.api("password", 403, id=me, password=secrets.token_hex(16))
-        b.api("password", 400, id=uid, password="abcd")
-        member["password"] = "abcde"
-        b.api("password", id=uid, password=member["password"])
+        b.api("password", 400, id=uid, password="abcde")
+        b.api("password", 403, id=uid, password="abcde", current="not it")
+        b.api("password", 400, id=uid, password="abcd", current=member["password"])
+        new_password = "abcde"
+        b.api("password", id=uid, password=new_password, current=member["password"])
+        member["password"] = new_password
         assert b.api("state") == {"setup": False}
         b.api("login", **member)
         b.api("link", 403, share=share, hash=digest(token), user=uid)
@@ -172,6 +178,43 @@ def run(root):
         assert b.api("recoverOwner", share=second)["previous"] == second_hash
         assert b.api("recoverOwner", share=folder)["previous"] == digest(new_owner)
         a.api("recoverOwner", 401, share=folder)
+        # A demoted administrator cannot complete a pending transfer.
+        third = dict(email="third@example.net", password=secrets.token_hex(16))
+        c = Client(url)
+        b.api("create", name="Third", admin=True, **third)
+        c.api("login", **third)
+        c.api("edit", id=b.api("state")["me"]["id"], name="Other", admin=False,
+              email=other["email"])
+        b.api("recoverOwner", 401, share=folder)
+        b.api("login", **other)
+        pending = b.api("state")
+        assert not pending["me"]["admin"]
+        b.api("recoverOwner", 403, share=folder)
+        b.api("recoverOwner", 403, share=folder, expected="0" * 64,
+              hash=digest(secrets.token_hex(32)))
+        # Deleting the parked recipient passes its folders on.
+        assert set(c.api("delete", id=pending["me"]["id"])["transferred"]) == {folder, second}
+        assert c.api("recoverOwner", share=second)["previous"] == second_hash
+    with serve(root) as url:
+        # Known and unknown emails answer alike, password or not.
+        probe = Client(url, "192.0.2.10")
+        for fields, status in [({}, 400), ({"password": "abc"}, 401)]:
+            for email in [third["email"], "nobody@example.org"]:
+                probe.api("login", status, email=email, **fields)
+        # One address guessing is throttled without locking out anyone else.
+        Client(url, "203.0.113.5").api("login", **third)
+        guesser = Client(url, "198.51.100.66")
+        # With the probe's miss above, this spends the account's budget too.
+        for _ in range(9):
+            guesser.api("login", 401, email=third["email"], password="guess")
+        guesser.api("login", 401, email="else@example.org", password="guess")
+        guesser.api("login", 429, **third)
+        guesser.api("login", 429, email="new@example.org", password="guess")
+        # The attacked account waits out its budget, except from an address
+        # that signed in to it before. Other accounts are unaffected.
+        Client(url, "198.51.100.67").api("login", 429, **third)
+        Client(url, "198.51.100.67").api("login", 401, email="new@example.org", password="guess")
+        assert Client(url, "203.0.113.5").api("login", **third)["me"]["email"] == third["email"]
     print("Admin console passed: setup, session isolation, accounts, device access and maintenance")
 
 
