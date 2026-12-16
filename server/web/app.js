@@ -74,7 +74,7 @@ async function request(url, body, headers, method = body ? "POST" : "GET") {
         403: "Access denied. Check your credentials and permissions.",
         409: "This change conflicts with existing data. Refresh and check your changes.",
         412: "Membership changed. Refresh before trying again.",
-        429: "Too many attempts. Wait a minute and try again.",
+        429: "Too many attempts. Wait up to 15 minutes and try again.",
         503: "Server is busy. Try again shortly.",
       }[r.status] ||
         "Operation failed. Check the server logs and file permissions.",
@@ -1063,13 +1063,27 @@ async function act(action, id, f, submit) {
           id === data.me.id ? "Change password" : "Reset password",
           form(
             action,
-            `<p>Sign ${esc(u.name)} out of all web sessions.</p>` + pass(),
+            `<p>Sign ${esc(u.name)} out of all web sessions.</p>` +
+              (id === data.me.id
+                ? field(
+                    "current",
+                    "Current password",
+                    "password",
+                    "",
+                    "autocomplete=current-password",
+                  )
+                : "") +
+              pass(),
             "Save password",
             "primary",
             id,
           ),
         );
-      await api(action, { id, password: f.password });
+      await api(action, {
+        id,
+        password: f.password,
+        ...(id === data.me.id ? { current: f.current } : {}),
+      });
       break;
     case "delete":
       return deleteAccount(id, submit);

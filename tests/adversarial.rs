@@ -468,3 +468,82 @@ fn multibyte_edit_rounds_are_exact() {
     let inner = edit(&origin.bytes, "山🌲é山", "Camp.md").unwrap();
     assert_eq!(merge(&left.bytes, &inner.bytes).unwrap().body, "x山🌲é山");
 }
+
+/// Text weighted toward inline links, images, escapes and entities nested in
+/// each other, for the rename rewriter's destination ranges.
+fn linkish() -> impl Strategy<Value = String> {
+    let piece = prop_oneof![
+        Just("[".to_owned()),
+        Just("]".to_owned()),
+        Just("![".to_owned()),
+        Just("](".to_owned()),
+        Just("(".to_owned()),
+        Just(")".to_owned()),
+        Just("<".to_owned()),
+        Just(">".to_owned()),
+        Just("[[".to_owned()),
+        Just("]]".to_owned()),
+        Just("|".to_owned()),
+        Just("\\".to_owned()),
+        Just("\\|".to_owned()),
+        Just("&amp;".to_owned()),
+        Just("&#40;".to_owned()),
+        Just("\"t\"".to_owned()),
+        Just("`".to_owned()),
+        Just("> ".to_owned()),
+        Just("| ".to_owned()),
+        Just(" ".to_owned()),
+        Just("\n".to_owned()),
+        Just("a.md".to_owned()),
+        Just("img.png".to_owned()),
+        Just("🌲".to_owned()),
+        Just("山".to_owned()),
+        Just("e\u{301}".to_owned()),
+        "[a-z]{1,4}",
+    ];
+    prop::collection::vec(piece, 0..48).prop_map(|parts| parts.concat())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(256),
+        ..ProptestConfig::default()
+    })]
+
+    /// Issue #72: the rename rewriter replaces destination ranges in reverse
+    /// order, so they must be in bounds, on UTF-16 boundaries, inside their
+    /// link and pairwise disjoint.
+    #[test]
+    fn link_destinations_are_disjoint_source_ranges(source in prop_oneof![linkish(), markdownish()]) {
+        let utf16: Vec<u16> = source.encode_utf16().collect();
+        let boundary = |at: u64| {
+            at as usize == utf16.len()
+                || (at as usize) < utf16.len() && !(0xDC00..0xE000).contains(&utf16[at as usize])
+        };
+        let links = note_links(&source);
+        prop_assert_eq!(&links, &index_note(&source).links);
+        for link in &links {
+            let end = link.destination + link.destination_length;
+            prop_assert!(end as usize <= utf16.len(), "out of bounds: {:?}", link);
+            prop_assert!(boundary(link.destination) && boundary(end), "split pair: {:?}", link);
+            prop_assert!(link.destination_length > 0, "empty destination: {:?}", link);
+            prop_assert!(
+                link.start <= link.destination && end <= link.start + link.length,
+                "destination outside its link: {:?}", link
+            );
+            let text = String::from_utf16(&utf16[link.destination as usize..end as usize]).unwrap();
+            if link.wiki || !text.contains(['\\', '&']) {
+                prop_assert_eq!(&text, &link.target);
+            }
+        }
+        prop_assert!(links.is_sorted_by_key(|link| link.start), "not in document order: {:?}", links);
+        let mut ordered: Vec<_> = links.iter().collect();
+        ordered.sort_by_key(|link| link.destination);
+        for pair in ordered.windows(2) {
+            prop_assert!(
+                pair[0].destination + pair[0].destination_length <= pair[1].destination,
+                "overlapping destinations: {:?}", links
+            );
+        }
+    }
+}

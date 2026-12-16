@@ -2,6 +2,7 @@
 mod access;
 mod admin;
 mod backup;
+mod limits;
 mod live;
 mod membership;
 mod operations;
@@ -117,6 +118,12 @@ struct Server {
     db: Mutex<Connection>,
     presence: live::Presence,
     events: socket::Events,
+    /// Requests admitted at once across all share routes, HTTP and socket commands alike.
+    slots: Arc<tokio::sync::Semaphore>,
+    /// Requests admitted at once per credential digest.
+    requests: limits::Keyed,
+    /// How long an admitted request may take to send its body.
+    body_timeout: std::time::Duration,
 }
 
 /// Whether `value` is exactly `len` lowercase hexadecimal digits.
@@ -177,7 +184,48 @@ impl Server {
             db: Mutex::new(db),
             presence: live::Presence::default(),
             events: socket::Events::new(),
+            slots: Arc::new(tokio::sync::Semaphore::new(IN_FLIGHT)),
+            requests: limits::Keyed::default(),
+            body_timeout: BODY_TIMEOUT,
         }
+    }
+
+    /// Whether `digest` could be authorized for `share` at all: a grant, a paired
+    /// device, the folder owner, or a member or pending invitation. Admission uses
+    /// it to refuse strangers before they hold a slot or send a body; `authorize`
+    /// still makes the real decision, so this may only ever err towards `true`.
+    fn known(&self, share: &str, digest: &str) -> Result<bool, Status> {
+        let grants = self.grants()?;
+        let same = |hash: &str| bool::from(hash.as_bytes().ct_eq(digest.as_bytes()));
+        let owner = grants.iter().find(|g| g.share == share && g.owner);
+        if owner.is_none()
+            && grants
+                .iter()
+                .any(|g| g.share == share && same(&g.token_hash))
+        {
+            return Ok(true);
+        }
+        let db = self.db.lock().map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
+        let found = match owner {
+            Some(owner) => {
+                same(&web::effective(&db, share, &owner.token_hash).map_err(operations::sqlite_status)?)
+                    || db
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM members_v1 WHERE share=?1 AND (device=?2 OR ticket=?2))",
+                            params![share, digest],
+                            |row| row.get(0),
+                        )
+                        .map_err(operations::sqlite_status)?
+            }
+            None => db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM private_pairings WHERE share=?1 AND device=?2)",
+                    params![share, digest],
+                    |row| row.get(0),
+                )
+                .map_err(operations::sqlite_status)?,
+        };
+        Ok(found)
     }
 
     /// The current grants, re-read only when the file changes. Runs before the
@@ -234,8 +282,8 @@ impl Server {
             if headers.get("x-cairn-scope").and_then(|v| v.to_str().ok()) != Some("folder") {
                 return Err(Status::FORBIDDEN.into());
             }
-            let owner_hash = web::effective(db, share, &owner.token_hash)
-                .map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
+            let owner_hash =
+                web::effective(db, share, &owner.token_hash).map_err(operations::sqlite_status)?;
             let is_owner = bool::from(owner_hash.as_bytes().ct_eq(digest.as_bytes()));
             if headers.contains_key("x-cairn-checkpoint") && !is_owner {
                 return Err(Status::FORBIDDEN.into());
@@ -261,7 +309,7 @@ impl Server {
                     |row| row.get(0),
                 )
                 .optional()
-                .map_err(|_| Status::INTERNAL_SERVER_ERROR)?
+                .map_err(operations::sqlite_status)?
                 .ok_or(Status::FORBIDDEN)?;
             web::check_device(db, share, &parent)?;
             find(&parent)
@@ -299,6 +347,7 @@ impl Server {
                     &credential(&headers)?,
                     storage::Capability::from_headers(&headers),
                     None,
+                    1,
                 ));
             }
             let mut response = work(&mut db, share).map_err(operations::sqlite_status)?;
@@ -525,9 +574,12 @@ async fn next(
                 };
             seq
         };
-        storage::log_tracking(storage::record_access(db, &share, &digest, capability, Some(after)));
         let entry = db.query_row("SELECT id,seq,envelope FROM ops WHERE share=?1 AND seq>?2 ORDER BY seq LIMIT 1",
             params![share,after], |row| Ok((row.get::<_,String>(0)?,row.get::<_,i64>(1)?,row.get::<_,Vec<u8>>(2)?))).optional()?;
+        // Mid-download, write the confirmed cursor only every CURSOR_STRIDE envelopes
+        // instead of once per envelope; a caught-up client is always recorded.
+        let stride = if entry.is_some() { storage::CURSOR_STRIDE } else { 1 };
+        storage::log_tracking(storage::record_access(db, &share, &digest, capability, Some(after), stride));
         Ok(match entry {
             Some((id,seq,data)) => {
                 let mut response = ([("x-cairn-id",id),("x-cairn-sequence",seq.to_string()),("cache-control","no-store".to_owned())],data).into_response();
@@ -545,21 +597,63 @@ async fn next(
 /// one database connection, so a deeper queue only adds latency and memory;
 /// beyond this the server sheds load with 503 instead of queueing.
 const IN_FLIGHT: usize = 64;
+/// Requests one credential may have admitted at once, so a single device or
+/// token cannot hold every slot (for example with slow uploads).
+const PER_CREDENTIAL: usize = 16;
+/// How long an admitted request may take to send its body.
+const BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+/// Largest body admission buffers; each route's own limit still applies after.
+const MAX_BODY: usize = live::MAX_APPEND_BODY;
 
-/// Admits a request only while a slot is free; holds it until the response.
-async fn shed(
-    State(slots): State<Arc<tokio::sync::Semaphore>>,
+/// Admits a share request in order of cost: a well-formed share and bearer
+/// (headers only), a free per-credential and global slot, a credential the
+/// share knows, and only then the body, which must arrive within
+/// `BODY_TIMEOUT`. Strangers never hold a slot while sending a body.
+async fn admit(
+    State(server): State<Arc<Server>>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    match slots.try_acquire_owned() {
-        Ok(_slot) => next.run(request).await,
-        Err(_) => Status::SERVICE_UNAVAILABLE.into_response(),
+    let share = request
+        .uri()
+        .path()
+        .split('/')
+        .nth(3)
+        .unwrap_or_default()
+        .to_owned();
+    if !valid_id(&share) {
+        return Status::BAD_REQUEST.into_response();
     }
-}
-
-fn router(server: Arc<Server>) -> Router {
-    limited_router(server, Arc::new(tokio::sync::Semaphore::new(IN_FLIGHT)))
+    let digest = match credential(request.headers()) {
+        Ok(digest) => digest,
+        Err(status) => return status.into_response(),
+    };
+    let Some(_mine) = server.requests.try_acquire(&digest, PER_CREDENTIAL) else {
+        return Status::TOO_MANY_REQUESTS.into_response();
+    };
+    let Ok(_slot) = server.slots.clone().try_acquire_owned() else {
+        return Status::SERVICE_UNAVAILABLE.into_response();
+    };
+    let check = server.clone();
+    match tokio::task::spawn_blocking(move || check.known(&share, &digest)).await {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => return Status::FORBIDDEN.into_response(),
+        Ok(Err(status)) => return status.into_response(),
+        Err(_) => return Status::INTERNAL_SERVER_ERROR.into_response(),
+    }
+    let (parts, body) = request.into_parts();
+    let body = match tokio::time::timeout(server.body_timeout, axum::body::to_bytes(body, MAX_BODY))
+        .await
+    {
+        Ok(Ok(body)) => body,
+        Ok(Err(_)) => return Status::PAYLOAD_TOO_LARGE.into_response(),
+        Err(_) => return Status::REQUEST_TIMEOUT.into_response(),
+    };
+    next.run(axum::extract::Request::from_parts(
+        parts,
+        axum::body::Body::from(body),
+    ))
+    .await
 }
 
 async fn pair_private_device(
@@ -596,7 +690,7 @@ async fn pair_private_device(
     }).await.map_err(|_| Status::INTERNAL_SERVER_ERROR)?
 }
 
-fn limited_router(server: Arc<Server>, slots: Arc<tokio::sync::Semaphore>) -> Router {
+fn router(server: Arc<Server>) -> Router {
     Router::new()
         .route(
             "/v1/shares/{share}/members",
@@ -626,7 +720,7 @@ fn limited_router(server: Arc<Server>, slots: Arc<tokio::sync::Semaphore>) -> Ro
             "/v1/shares/{share}/live/{room}/retire",
             axum::routing::post(retire::retire),
         )
-        .layer(axum::middleware::from_fn_with_state(slots, shed))
+        .layer(axum::middleware::from_fn_with_state(server.clone(), admit))
         // Added after the limit so health probes are never shed.
         .route("/healthz", get(health))
         .layer(DefaultBodyLimit::max(1024 * 1024))
@@ -720,6 +814,11 @@ async fn serve(
     let bind = std::env::var("CAIRN_BIND").unwrap_or_else(|_| "127.0.0.1".into());
     let listener = tokio::net::TcpListener::bind((bind.as_str(), port)).await?;
     println!("http://{}", listener.local_addr()?);
-    axum::serve(listener, app).await?;
+    // The peer address keys the console's sign-in limits.
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
