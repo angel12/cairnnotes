@@ -22,7 +22,7 @@ name = "relay"
 required-features = ["relay"]
 
 [dependencies]
-uniffi = "0.32"
+uniffi = "0.33"
 walkdir = "2"
 thiserror = "2"
 yrs = { version = "0.28", features = ["small-client"] }
