@@ -4,6 +4,9 @@ from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 import json
 import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
+import struct
 import os
 from pathlib import Path
 import secrets
@@ -54,6 +57,43 @@ def request(url, path, token, data=None, room=share, expected=None):
         return error.code, error.read()
 
 
+def cached_record(path):
+    record = path.read_bytes()
+    return {"id": record[:32].decode("ascii"), "data": base64.b64encode(record[32:]).decode("ascii")}
+
+
+def check_batch_errors(root, queue):
+    def frame(item, sequence):
+        data = base64.b64decode(item["data"])
+        return item["id"].encode() + struct.pack(">QI", sequence, len(data)) + data
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            assert self.headers["X-Cairn-Batch"] == "1"
+            self.send_response(200)
+            self.send_header("X-Cairn-Batch", "1")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):
+            pass
+
+    first, following = frame(queue[0], 1), frame(queue[1], 2)
+    with HTTPServer(("127.0.0.1", 0), Handler) as http:
+        thread = Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+        try:
+            for tail in [following[:40], following[:-1], frame(queue[1], 3),
+                         frame(queue[1], 2**64 - 1), following[:-1] + bytes([following[-1] ^ 1])]:
+                payload = first + tail
+                client(f"http://127.0.0.1:{http.server_port}", root, "badBatch")
+                assert not list((root / share).glob("1.*"))
+        finally:
+            http.shutdown()
+            thread.join()
+
+
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     db, grants = root / "log.sqlite", root / "grants.json"
@@ -62,11 +102,28 @@ with tempfile.TemporaryDirectory() as tmp:
                                   grant(share=other, token=second, write=True)]))
     grants.chmod(0o600)
     a, b = root / "A", root / "B"
+    for mode in ["retry-batch", "replace-batch"]:
+        directory = root / mode
+        with server(root / (mode + ".sqlite"), grants) as url:
+            client(url, directory, "stage-batch")
+            queued = json.loads((directory / share / "outbox.json").read_bytes())
+            client(url, directory, mode, writer)
+            cached = [cached_record(directory / share / f"{n}.bin") for n in (1, 2)]
+            if mode == "retry-batch":
+                assert cached == queued
+            else:
+                assert not {item["id"] for item in cached} & {item["id"] for item in queued}
+    with server(root / "parts.sqlite", grants) as url:
+        client(url, root / "uploader", "part", writer)
+        # A second writer hasn't seen the first part. Its PUT must not skip it.
+        client(url, root / "other-writer", "gap", writer)
+        client(url, root / "uploader", "resume", writer)
     with server(db, grants) as url:
         assert request(url, "next/start", hashlib.sha256(writer.encode()).hexdigest())[0] == 403
         client(url, a, "queue", writer)
         client(url, a, "denied")
         queue = json.loads((a / share / "outbox.json").read_text())
+        check_batch_errors(root / "bad-batch", queue)
         op = "ops/" + queue[0]["id"]
         body = base64.b64decode(queue[0]["data"])
         assert request(url, "next/start", None)[0] == 401
@@ -104,6 +161,27 @@ with tempfile.TemporaryDirectory() as tmp:
     shutil.copyfile(db, old)
     with server(db, grants) as url:
         client(url, a, "push", writer)
+        client(url, root / "batched", "batch")
+        # Simulate a crash before the cursor commit, with a legacy record
+        # and a conflicting binary record already present.
+        mixed = root / "mixed"
+        cache = mixed / share
+        cache.mkdir(parents=True)
+        legacy = json.dumps(queue[0]).encode()
+        (cache / "1.json").write_bytes(legacy)
+        second_record = (root / "batched" / share / "2.bin").read_bytes()
+        damaged = second_record[:-1] + bytes([second_record[-1] ^ 1])
+        (cache / "2.bin").write_bytes(damaged)
+        client(url, mixed, "conflicting-cache")
+        assert not (cache / "cursor.json").exists()
+        assert (cache / "2.bin").read_bytes() == damaged
+        (cache / "2.bin").write_bytes(second_record)
+        client(url, mixed, "batch")
+        assert (cache / "1.json").read_bytes() == legacy and not (cache / "1.bin").exists()
+        assert cached_record(cache / "3.bin") == queue[2]
+        client(url, mixed, "pull")
+        (cache / "2.bin").write_bytes(damaged)
+        client(url, mixed, "tampered-cache")
         client(url, b, "reject", secret=base64.b64encode(secrets.token_bytes(32)).decode())
         client(url, b, "pull")
         client(url, a, "pull", writer)

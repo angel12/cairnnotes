@@ -20,6 +20,42 @@ import Foundation
         fileID: note, path: "North/Renamed.md", bytes: Data("Secret trail 🌲\n![[Flag.png]]".utf8)),
     ]
     switch args[3] {
+    case "stage-batch", "retry-batch", "replace-batch":
+      let page = try await client.pullRecords()
+      precondition(page.isEmpty)
+      let parts = [Data("part one".utf8), Data((args[3] == "replace-batch" ? "approved" : "original").utf8)]
+      if args[3] == "stage-batch" {
+        do {
+          _ = try await client.pushParts(parts)
+          fatalError("Viewer uploaded a batch")
+        } catch SyncFault.http(403) {}
+        let pending = await client.pending
+        precondition(pending == 2)
+      } else {
+        let ack = try await client.pushParts(parts)
+        let pending = await client.pending
+        let second = try await client.revision(at: 2)
+        precondition(ack?.first == 1 && pending == 0 && second.bytes == parts[1])
+      }
+    case "part":
+      let bytes = Data("first chunk".utf8)
+      let ack = try await client.pushParts([bytes])
+      let cached = try await client.record(at: 1)
+      let pending = await client.pending
+      precondition(ack?.first == 1 && ack?.ids == [cached.0] && cached.1.bytes == bytes)
+      precondition(pending == 0)
+    case "gap":
+      let bytes = Data("second chunk".utf8)
+      let ack = try await client.pushParts([bytes])
+      let received = await client.received
+      precondition(ack == nil && received == 0)
+      let first = try await client.pullOne()
+      let second = try await client.pullOne()
+      precondition(first?.bytes == Data("first chunk".utf8) && second?.bytes == bytes)
+    case "resume":
+      let next = try await client.pullOne()
+      let first = try await client.revision(at: 1)
+      precondition(first.bytes == Data("first chunk".utf8) && next?.bytes == Data("second chunk".utf8))
     case "queue":
       for revision in revisions { try await client.enqueue(revision) }
       let pending = await client.pending
@@ -35,6 +71,31 @@ import Foundation
       } catch SyncFault.http(403) {}
       let pending = await client.pending
       precondition(pending == 3)
+    case "conflicting-cache":
+      do {
+        _ = try await client.pullRecords()
+        fatalError("Overwrote an inconsistent cached record")
+      } catch SyncFault.historyChanged {}
+      let received = await client.received
+      precondition(received == 0)
+    case "tampered-cache":
+      do {
+        _ = try await client.revision(at: 2)
+        fatalError("Read unauthenticated ciphertext from disk")
+      } catch CryptoKitError.authenticationFailure {}
+    case "badBatch":
+      do {
+        _ = try await client.pullRecords()
+        fatalError("Invalid batch accepted")
+      } catch SyncFault.invalidResponse {
+      } catch CryptoKitError.authenticationFailure {}
+      let received = await client.received
+      precondition(received == 0)
+    case "batch":
+      let records = try await client.pullRecords()
+      precondition(records.map { $0.revision } == revisions)
+      let end = try await client.pullRecords()
+      precondition(end.isEmpty)
     case "reject":
       do {
         _ = try await client.pullOne()

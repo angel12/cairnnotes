@@ -11,6 +11,10 @@ struct SyncPlan: Codable, Sendable {
   // both byte streams, including binary data, and preserves the original ID.
   var conflicts: [String: String]? = nil
   var localIDs: [String: UUID]? = nil
+  // Only make() can certify that the installed bytes equal a stored snapshot.
+  // A nil entry means this path did not exist locally before the download.
+  private(set) var downloadOriginals: [String: Data?]? = nil
+
   func choosingLocal(_ paths: Set<String>) -> SyncPlan {
     guard let conflicts, !paths.isEmpty else { return self }
     var files = result
@@ -265,11 +269,13 @@ struct SyncPlan: Codable, Sendable {
     let server = Dictionary(uniqueKeysWithValues: remote.map { ($0.path, $0.bytes) })
     let paths = Set(local.keys).union(server.keys).union(output.keys)
     var changes: [String] = []
+    var originals: [String: Data?] = [:]
     for path in paths.sorted() {
       if server[path] != output[path] {
         changes.append((output[path] == nil ? "Delete on server · " : "Upload · ") + path)
       }
       if local[path] != output[path] {
+        originals.updateValue(local[path], forKey: path)
         changes.append((output[path] == nil ? "Move to local Trash · " : "Write locally · ") + path)
       }
     }
@@ -284,6 +290,7 @@ struct SyncPlan: Codable, Sendable {
     }
     return SyncPlan(
       parent: parent, target: target, local: local, result: result,
-      changes: changes, warnings: warnings, conflicts: conflicts.isEmpty ? nil : conflicts, localIDs: localIDs)
+      changes: changes, warnings: warnings, conflicts: conflicts.isEmpty ? nil : conflicts,
+      localIDs: localIDs, downloadOriginals: target == parent ? originals : nil)
   }
 }

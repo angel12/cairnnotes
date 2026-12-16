@@ -135,6 +135,18 @@ def run(root):
         quota_rows = json.loads(call(url, "/ops/v1/audit?share=*", monitor)[1])["audit"]
         assert {r["action"] for r in quota_rows} == {"quota.set"}
 
+        # Only the first frame fits in the remaining 100 bytes. Neither may commit.
+        frames = b"".join(secrets.token_hex(16).encode() + (80).to_bytes(4, "big") + os.urandom(80)
+                          for _ in range(2))
+        req = Request(f"{url}/v1/shares/{small}/parts", data=frames, method="PUT",
+                      headers={"Authorization": f"Bearer {token}", "X-Cairn-Retention": "1"})
+        try:
+            urlopen(req, timeout=10)
+            raise AssertionError("Batch exceeded quota")
+        except HTTPError as error:
+            assert error.code == 507
+        assert len(replay(url, small, token)) == 2
+
         # Health reflects the grants file the server re-reads.
         good = (root / "grants").read_bytes()
         (root / "grants").write_text("not json")

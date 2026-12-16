@@ -22,53 +22,90 @@ struct SyncArchive: Sendable {
   }
 
   let transport: PrivateSync
-  private var parts: [Data: Int] = [:]
-  private(set) var history: [SyncVersion] = []
-  private(set) var snapshotOperations: [UUID: String] = [:]
+  private struct Index: Codable, Sendable {
+    var parts: [Data: Int] = [:]
+    var history: [SyncVersion] = []
+    var snapshotOperations: [UUID: String] = [:]
+    var reuseFrom = 1
+    var operationNumbers: [String: Int] = [:]
+  }
+
+  private var cache = Index()
   private var indexed = 0
-  private var reuseFrom = 1
-  private var operationNumbers: [String: Int] = [:]
+  var history: [SyncVersion] { cache.history }
+  var snapshotOperations: [UUID: String] { cache.snapshotOperations }
 
   init(_ transport: PrivateSync) { self.transport = transport }
 
   mutating func refresh() async throws {
-    while try await transport.pullOne() != nil { try Task.checkCancellation() }
     let end = await transport.received
-    let first = await transport.firstSequence
-    if indexed == 0 { indexed = first - 1 }
-    while indexed < end {
-      try Task.checkCancellation()
-      let (operation, item) = try await transport.record(at: indexed + 1)
-      operationNumbers[operation] = indexed + 1
-      switch item.path {
-      case ":part":
-        parts[Data(SHA256.hash(data: item.bytes))] = indexed + 1
-      case ":snapshot":
-        let version = try JSONDecoder().decode(SyncVersion.self, from: item.bytes)
-        let pruned = history.isEmpty && first > 1
-        if let checkpoint = version.checkpoint {
-          guard let base = operationNumbers[checkpoint.base], base < indexed + 1,
-            !pruned || base == first
-          else { throw SyncFault.historyChanged }
-          reuseFrom = base
-        } else if pruned {
-          throw SyncFault.historyChanged
-        }
-        guard version.id == item.fileID, pruned || version.parent == history.last?.id,
-          snapshotOperations[version.id] == nil
-        else { throw SyncFault.historyChanged }
-        snapshotOperations[version.id] = operation
-        history.append(version)
-      default: throw SyncFault.invalidResponse
-      }
-      indexed += 1
+    if indexed == 0, end > 0, let data = await transport.loadIndex(at: end),
+      let saved = try? JSONDecoder().decode(Index.self, from: data)
+    {
+      cache = saved
+      indexed = end
     }
+    let previous = indexed
+    if indexed < end {
+      let first = await transport.firstSequence
+      if indexed == 0 { indexed = first - 1 }
+      while indexed < end {
+        try Task.checkCancellation()
+        let (operation, item) = try await transport.record(at: indexed + 1)
+        try index(operation, item, first: first)
+      }
+    }
+    while true {
+      let records = try await transport.pullRecords()
+      guard !records.isEmpty else { break }
+      let first = await transport.firstSequence
+      if indexed == 0 { indexed = first - 1 }
+      for record in records {
+        try Task.checkCancellation()
+        guard record.sequence == indexed + 1 else { throw SyncFault.historyChanged }
+        try index(record.id, record.revision, first: first)
+      }
+    }
+    // Only persist committed boundaries. An interrupted checkpoint may have
+    // temporarily advanced reuseFrom while staging its replacement parts.
+    if indexed != previous, let last = history.last,
+      let operation = snapshotOperations[last.id], cache.operationNumbers[operation] == indexed,
+      let data = try? JSONEncoder().encode(cache)
+    {
+      await transport.saveIndex(data, at: indexed)
+    }
+  }
+
+  private mutating func index(_ operation: String, _ item: SyncRevision, first: Int) throws {
+    cache.operationNumbers[operation] = indexed + 1
+    switch item.path {
+    case ":part":
+      cache.parts[Data(SHA256.hash(data: item.bytes))] = indexed + 1
+    case ":snapshot":
+      let version = try JSONDecoder().decode(SyncVersion.self, from: item.bytes)
+      let pruned = history.isEmpty && first > 1
+      if let checkpoint = version.checkpoint {
+        guard let base = cache.operationNumbers[checkpoint.base], base < indexed + 1,
+          !pruned || base == first
+        else { throw SyncFault.historyChanged }
+        cache.reuseFrom = base
+      } else if pruned {
+        throw SyncFault.historyChanged
+      }
+      guard version.id == item.fileID, pruned || version.parent == history.last?.id,
+        snapshotOperations[version.id] == nil
+      else { throw SyncFault.historyChanged }
+      cache.snapshotOperations[version.id] = operation
+      cache.history.append(version)
+    default: throw SyncFault.invalidResponse
+    }
+    indexed += 1
   }
 
   private func read(_ hashes: [Data]) async throws -> Data {
     var bytes = Data()
     for hash in hashes {
-      guard let seq = parts[hash] else { throw SyncFault.historyChanged }
+      guard let seq = cache.parts[hash] else { throw SyncFault.historyChanged }
       let part = try await transport.revision(at: seq)
       guard Data(SHA256.hash(data: part.bytes)) == hash else { throw SyncFault.historyChanged }
       bytes.append(part.bytes)
@@ -76,7 +113,25 @@ struct SyncArchive: Sendable {
     return bytes
   }
 
-  func files(_ id: UUID?, matching path: String? = nil) async throws -> [SyncRevision] {
+  private static let partSize = 384 * 1024
+
+  /// The scan already holds these bytes. Use them only if every chunk matches
+  /// the authenticated manifest, including the final chunk and file length.
+  private func matches(_ bytes: Data, hashes: [Data]) throws -> Bool {
+    var start = bytes.startIndex
+    for hash in hashes {
+      try Task.checkCancellation()
+      guard start < bytes.endIndex, cache.parts[hash] != nil else { return false }
+      let end = min(start + Self.partSize, bytes.endIndex)
+      guard Data(SHA256.hash(data: bytes[start..<end])) == hash else { return false }
+      start = end
+    }
+    return start == bytes.endIndex
+  }
+
+  func files(_ id: UUID?, matching path: String? = nil, local: [String: Data] = [:])
+    async throws -> [SyncRevision]
+  {
     guard let id else { return [] }
     guard let version = history.first(where: { $0.id == id }) else {
       throw SyncFault.historyChanged
@@ -92,7 +147,13 @@ struct SyncArchive: Sendable {
       else { throw SyncFault.invalidResponse }
       guard (entry.lineage == nil) == (entry.replica == nil) else { throw SyncFault.invalidResponse }
       if let path, entry.path != path { continue }
-      var file = SyncRevision(fileID: entry.id, path: entry.path, bytes: try await read(entry.parts))
+      let bytes: Data
+      if let scanned = local[entry.path], try matches(scanned, hashes: entry.parts) {
+        bytes = scanned
+      } else {
+        bytes = try await read(entry.parts)
+      }
+      var file = SyncRevision(fileID: entry.id, path: entry.path, bytes: bytes)
       if let lineage = entry.lineage, let hashes = entry.replica {
         file.document = SyncDocument(lineage: lineage, state: try await read(hashes))
       }
@@ -101,20 +162,50 @@ struct SyncArchive: Sendable {
     return result
   }
 
-  private mutating func upload(_ bytes: Data) async throws -> [Data] {
-    let size = 384 * 1024
+  private struct UploadBatch {
+    let limit: Int
+    var items: [(hash: Data, bytes: Data)] = []
+    var size = 0
+  }
+
+  private mutating func flush(_ batch: inout UploadBatch) async throws {
+    guard !batch.items.isEmpty else { return }
+    try Task.checkCancellation()
+    if let ack = try await transport.pushParts(batch.items.map { $0.bytes }) {
+      guard ack.first == indexed + 1, ack.ids.count == batch.items.count else {
+        throw SyncFault.historyChanged
+      }
+      for (id, item) in zip(ack.ids, batch.items) {
+        indexed += 1
+        cache.operationNumbers[id] = indexed
+        cache.parts[item.hash] = indexed
+      }
+    } else {
+      try await refresh()
+      guard batch.items.allSatisfy({ (cache.parts[$0.hash] ?? 0) >= cache.reuseFrom })
+      else { throw SyncFault.historyChanged }
+    }
+    batch.items.removeAll(keepingCapacity: true)
+    batch.size = 0
+  }
+
+  private mutating func upload(_ bytes: Data, batch: inout UploadBatch) async throws -> [Data] {
+    let size = Self.partSize
     var hashes: [Data] = []
     for start in stride(from: 0, to: bytes.count, by: size) {
       try Task.checkCancellation()
       let part = bytes.subdata(in: start..<min(start + size, bytes.count))
       let hash = Data(SHA256.hash(data: part))
       hashes.append(hash)
-      if (parts[hash] ?? 0) < reuseFrom {
-        try await transport.stagePart(part)
-        try await transport.push()
-        try await refresh()
-        guard (parts[hash] ?? 0) >= reuseFrom else { throw SyncFault.historyChanged }
+      guard (cache.parts[hash] ?? 0) < cache.reuseFrom,
+        !batch.items.contains(where: { $0.hash == hash }) else { continue }
+      // Three full chunks leave space for base64, encryption and frame headers.
+      if batch.items.count == batch.limit || batch.size + part.count > 3 * size {
+        try await flush(&batch)
+        if (cache.parts[hash] ?? 0) >= cache.reuseFrom { continue }
       }
+      batch.items.append((hash, part))
+      batch.size += part.count
     }
     return hashes
   }
@@ -126,20 +217,22 @@ struct SyncArchive: Sendable {
     try await refresh()
     guard history.last?.id == parent else { throw SyncFault.historyChanged }
     let start = indexed + 1
-    if checkpoint { reuseFrom = start }
+    if checkpoint { cache.reuseFrom = start }
+    var batch = UploadBatch(limit: await transport.supportsPartBatches ? 64 : 1)
     var entries: [Entry] = []
     for file in files.sorted(by: { $0.path < $1.path }) {
-      let hashes = try await upload(file.bytes)
+      let hashes = try await upload(file.bytes, batch: &batch)
       var entry = Entry(id: file.fileID, path: file.path, parts: hashes)
       if let document = file.document {
         entry.lineage = document.lineage
-        entry.replica = try await upload(document.state)
+        entry.replica = try await upload(document.state, batch: &batch)
       }
       entries.append(entry)
     }
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
-    let hashes = try await upload(encoder.encode(entries))
+    let hashes = try await upload(encoder.encode(entries), batch: &batch)
+    try await flush(&batch)
     guard history.last?.id == parent else { throw SyncFault.historyChanged }
     try await transport.stagePart(nil)
     var version = SyncVersion(id: id, date: Date(), parent: parent, manifest: hashes)

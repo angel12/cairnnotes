@@ -104,6 +104,106 @@ with tempfile.TemporaryDirectory() as tmp:
     print("Vault restore passed: interrupted transfer, fresh credentials, links and attachment bytes")
 
 
+# Each invocation opens a new client. A bad or outdated index must never
+# hide a commit or cause local edits to be treated as the installed baseline.
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    admin, source, peer = root/"admin", root/"source", root/"peer"
+    (source/"Vault").mkdir(parents=True)
+    (peer/"Vault").mkdir(parents=True)
+    media = source/"Vault"/"Attachment.bin"
+    original = os.urandom(384 * 1024 + 17)
+    media.write_bytes(original)
+    writer = pair(admin, "init", "writer", "http://127.0.0.1:47392")
+    reader = pair(admin, "issue", "reader", "http://127.0.0.1:47392")
+    with host(root/"db", admin) as url:
+        code = code_for(url, writer)
+        run(source, code)
+        # Errors inside the coordinated batch must unwind without blocking later scans.
+        link = media.parent/"Link.bin"
+        link.symlink_to(media)
+        run(source, code, "blocked-scan")
+        link.unlink()
+        placeholder = media.parent/".Missing.md.icloud"
+        placeholder.touch()
+        run(source, code, "blocked-scan")
+        placeholder.unlink()
+        index, = (source/"State").rglob("archive-index.bin")
+        saved = index.read_bytes()
+        assert "versions 1 changes 0" in run(source, code, "preview")
+        assert index.read_bytes() == saved
+        damaged = saved[:-1] + bytes([saved[-1] ^ 1])
+        index.write_bytes(damaged)
+        assert "versions 1 changes 0" in run(source, code, "preview")
+        assert index.read_bytes() != damaged
+        stamp = media.stat()
+        for edit in [original[:-1], original + b"x", original[:-1] + bytes([original[-1] ^ 1])]:
+            media.write_bytes(edit)
+            os.utime(media, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            assert "versions 1 changes 1" in run(source, code, "preview")
+        run(source, code)
+        index.write_bytes(saved)
+        assert "versions 2 changes 0" in run(source, code, "preview")
+        assert index.read_bytes() != saved
+        index.unlink()
+        assert "versions 2 changes 0" in run(source, code, "preview")
+        assert index.is_file()
+        run(peer, code_for(url, reader))
+        assert files(source/"Vault") == files(peer/"Vault")
+    print("Archive index passed: restart, tampering, stale cursor, rebuild and multi-part edits")
+
+
+# A committed upload may lose its baseline write. Preserve edits made after
+# that interruption, even when the journal contains no copy of the vault.
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    admin, source = root/"admin", root/"source"
+    vault = source/"Vault"
+    vault.mkdir(parents=True)
+    attachment = os.urandom(1024 * 1024)
+    (vault/"Media.bin").write_bytes(attachment)
+    (vault/"Note.md").write_text("published")
+    writer = pair(admin, "init", "writer", "http://127.0.0.1:47392")
+    with host(root/"db", admin) as url:
+        code = code_for(url, writer)
+        run(source, code, "interrupt-upload")
+        journal, = (source/"State").rglob("pending.bin")
+        assert 28 < journal.stat().st_size < 1024
+        (vault/"Note.md").write_text("edited after publication")
+        assert "versions 1" in run(source, code)
+        assert not journal.exists()
+        assert (vault/"Note.md").read_text() == "published"
+        assert (vault/"Note recovered 1.md").read_text() == "edited after publication"
+        assert (vault/"Media.bin").read_bytes() == attachment
+        assert "versions 1 changes 1" in run(source, code, "preview")
+        # With an identical local vault, only the baseline needs to advance.
+        peer = root/"peer"
+        (peer/"Vault").mkdir(parents=True)
+        (peer/"Vault"/"Note.md").write_text("published")
+        (peer/"Vault"/"Media.bin").write_bytes(attachment)
+        run(peer, code, "interrupt-baseline")
+        marker, = (peer/"State").rglob("pending.bin")
+        assert 28 < marker.stat().st_size < 1024
+        assert "versions 1 changes 0" in run(peer, code)
+        assert not marker.exists()
+        # Replace a note and add another while leaving a large attachment untouched.
+        (vault/"Note.md").write_text("updated")
+        (vault/"New.md").write_text("added")
+        run(source, code)
+        run(peer, code, "stale-download")
+        run(peer, code, "interrupt-download")
+        assert 28 < marker.stat().st_size < 1024
+        assert files(peer/"Vault") == files(vault)
+        (peer/"Vault"/"Note.md").write_text("after download")
+        run(peer, code)
+        assert not marker.exists()
+        assert (peer/"Vault"/"Note.md").read_text() == "updated"
+        assert (peer/"Vault"/"Note recovered 2.md").read_text() == "after download"
+        assert (peer/"Vault"/"New.md").read_text() == "added"
+        assert (peer/"Vault"/"Media.bin").read_bytes() == attachment
+    print("Recovery passed: compact upload and download journals, deferred installs and racing edits")
+
+
 # Use separate share credentials and different local folder names on each device.
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)

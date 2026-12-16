@@ -42,11 +42,11 @@ struct NoteFile {
       readable: info.isReadable == true, download: info.ubiquitousItemDownloadingStatus)
   }
 
-  func read(limit: Int? = nil) throws -> Data {
+  func read(limit: Int? = nil, coordinator: NSFileCoordinator = NSFileCoordinator()) throws -> Data {
     try validate(url)
     var error: NSError?
     var result: Result<Data, Error>?
-    NSFileCoordinator().coordinate(readingItemAt: url, error: &error) { file in
+    coordinator.coordinate(readingItemAt: url, error: &error) { file in
       result = Result {
         try validate(file)
         if let limit {

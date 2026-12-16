@@ -235,6 +235,24 @@ struct SyncFolder: Sendable {
 
   func inventory() throws -> Inventory {
     try validate()
+    // Prepare presenters once for this scope. The batch itself grants no
+    // read access, so NoteFile still coordinates and validates each file.
+    let coordinator = NSFileCoordinator()
+    var error: NSError?
+    var result: Result<Inventory, Error>?
+    coordinator.prepare(
+      forReadingItemsAt: [disk.root], options: [], writingItemsAt: [], options: [], error: &error
+    ) { finish in
+      defer { finish() }
+      result = Result { try scanFiles(coordinator) }
+    }
+    if let error { throw error }
+    guard let result else { throw NoteError.unavailable }
+    try validate()
+    return try result.get()
+  }
+
+  private func scanFiles(_ coordinator: NSFileCoordinator) throws -> Inventory {
     let fm = FileManager.default
     let keys: Set<URLResourceKey> = [
       .isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey, .isHiddenKey,
@@ -252,6 +270,7 @@ struct SyncFolder: Sendable {
         })
     else { throw NoteError.unavailable }
     var result = Inventory()
+    let rootComponents = canonical.pathComponents
     var names = Set<String>()
     for case let url as URL in items {
       if url.lastPathComponent.hasPrefix(".") {
@@ -269,8 +288,8 @@ struct SyncFolder: Sendable {
       if info.isDirectory == true { continue }
       guard info.isRegularFile == true else { throw NoteError.unsafePath }
       let components = url.resolvingSymlinksInPath().standardizedFileURL.pathComponents
-      guard components.starts(with: canonical.pathComponents) else { throw NoteError.unsafePath }
-      let path = url.pathComponents.suffix(components.count - canonical.pathComponents.count)
+      guard components.starts(with: rootComponents) else { throw NoteError.unsafePath }
+      let path = url.pathComponents.suffix(components.count - rootComponents.count)
         .joined(separator: "/")
       guard VaultDisk.acceptsPath(path) else {
         result.skipped.append(path)
@@ -279,10 +298,9 @@ struct SyncFolder: Sendable {
       guard names.insert(linkKey(path: path)).inserted else {
         throw VaultIssue("Rename duplicate paths before syncing · " + path)
       }
-      result.files[path] = try disk.file(path).read()
+      result.files[path] = try disk.file(path).read(coordinator: coordinator)
     }
     if let failure { throw failure }
-    try validate()
     result.skipped.sort()
     return result
   }
@@ -321,13 +339,17 @@ struct SyncFolder: Sendable {
   }
 
   @discardableResult
-  func install(_ plan: SyncPlan, automatic: Bool = false, openPath: String? = nil) throws -> Bool {
+  func install(
+    _ plan: SyncPlan, automatic: Bool = false, openPath: String? = nil,
+    beforeWrite: () throws -> Void = {}
+  ) throws -> Bool {
     let output = plan.output
     guard try scan() == plan.local else {
       if automatic { return false }
       throw NoteError.changed
     }
     try checkDestinations(plan.result)
+    try beforeWrite()
     var wroteFiles = false
     var handled: String?
     do {
@@ -473,14 +495,55 @@ actor VaultSync {
   // Populated by the authenticated pull in liveBase, including on an empty response.
   var liveAccess: PrivateSync.Access? { get async { await archive.transport.access } }
 
-  private func loadPlan() throws -> SyncPlan? {
-    guard FileManager.default.fileExists(atPath: journal.path) else { return nil }
-    let sealed = try AES.GCM.SealedBox(combined: Data(contentsOf: journal))
-    return try JSONDecoder().decode(SyncPlan.self, from: AES.GCM.open(sealed, using: key))
+  // Reconstruct snapshot-backed plans from authenticated history. Downloads
+  // also need the original bytes of files they replace or delete.
+  private struct PendingMarker: Codable {
+    let snapshot: UUID
+    let uploads: Bool
+    let warnings: [String]
+    let originals: [String: Data?]?
   }
 
-  private func record(_ plan: SyncPlan) throws {
-    let data = try JSONEncoder().encode(plan)
+  private func loadPlan(applied: UUID?, local: [String: Data]) async throws -> SyncPlan? {
+    guard hasPendingWork else { return nil }
+    let sealed = try AES.GCM.SealedBox(combined: Data(contentsOf: journal))
+    let data = try AES.GCM.open(sealed, using: key)
+    let decoder = JSONDecoder()
+    guard let marker = try? decoder.decode(PendingMarker.self, from: data) else {
+      // Mixed syncs, recovery copies and older clients retain full plans.
+      return try decoder.decode(SyncPlan.self, from: data)
+    }
+    // A baseline-only download changed no files. A fresh preview can retry it.
+    if !marker.uploads && marker.originals == nil {
+      try FileManager.default.removeItem(at: journal)
+      return nil
+    }
+    // Retire compact journals under the same lock as full plans. A missing
+    // download target could mean a rollback, so keep it for manual review.
+    let version = archive.history.first { $0.id == marker.snapshot }
+    if marker.snapshot == applied || (marker.uploads && version == nil) {
+      try FileManager.default.removeItem(at: journal)
+      return nil
+    }
+    guard let version else { throw SyncFault.historyChanged }
+    let files = try await archive.files(version.id, local: local)
+    var original = Dictionary(uniqueKeysWithValues: files.map { ($0.path, $0.bytes) })
+    for (path, bytes) in marker.originals ?? [:] { original[path] = bytes }
+    return SyncPlan(
+      parent: marker.uploads ? version.parent : version.id, target: version.id,
+      local: original, result: files, changes: [], warnings: marker.warnings)
+  }
+
+  private func record(_ plan: SyncPlan, writesFiles: Bool) throws {
+    let data: Data
+    if writesFiles && plan.downloadOriginals == nil {
+      data = try JSONEncoder().encode(plan)
+    } else {
+      data = try JSONEncoder().encode(
+        PendingMarker(
+          snapshot: plan.target, uploads: plan.uploads, warnings: plan.warnings,
+          originals: writesFiles ? plan.downloadOriginals : nil))
+    }
     guard let sealed = try AES.GCM.seal(data, using: key).combined else {
       throw SyncFault.invalidConfiguration
     }
@@ -501,7 +564,7 @@ actor VaultSync {
       guard let data = sealed.combined else { throw SyncFault.invalidConfiguration }
       try data.write(to: deferredBase, options: VaultDisk.privateWrite)
     }
-    try FileManager.default.removeItem(at: journal)
+    if hasPendingWork { try FileManager.default.removeItem(at: journal) }
     return .deferred
   }
 
@@ -542,7 +605,7 @@ actor VaultSync {
     let access = await archive.transport.access
     UserDefaults.standard.set(access?.rawValue ?? "legacy", forKey: roleKey)
     let latest = archive.history.last?.id
-    var pending = try loadPlan()
+    var pending = try await loadPlan(applied: applied, local: local)
     if let stale = pending,
       stale.isRetired(
         applied: applied, committed: archive.history.contains { $0.id == stale.target },
@@ -571,8 +634,8 @@ actor VaultSync {
       // A committed upload whose files already match it needs only the baseline.
       safe = applied != nil && plan.finishes(pending)
     } else {
-      var base = try await archive.files(applied)
-      let remote = applied == latest ? base : try await archive.files(latest)
+      var base = try await archive.files(applied, local: local)
+      let remote = applied == latest ? base : try await archive.files(latest, local: local)
       // A skipped file must never look deleted. Only a file that was never synced
       // can be skipped; otherwise stop and name it.
       let unsyncable = Set(inventory.skipped.map { linkKey(path: $0) })
@@ -623,7 +686,7 @@ actor VaultSync {
       }
       let output = plan.output
       safe =
-        applied != nil && pending == nil && plan.warnings.isEmpty
+        applied != nil && !hasPendingWork && plan.warnings.isEmpty
         && (!plan.uploads || access == .editor)
         && (automatic || (base.allSatisfy { local[$0.path] != nil && output[$0.path] != nil }
           && remote.allSatisfy { output[$0.path] != nil }))
@@ -687,23 +750,28 @@ actor VaultSync {
       try JSONEncoder().encode(transition).write(to: transitionURL, options: VaultDisk.privateWrite)
     }
     defer { if trackActions { try? FileManager.default.removeItem(at: transitionURL) } }
-    guard try folder.scan() == plan.local else { throw NoteError.changed }
+    // Downloads have no publication to guard. Validate the reviewed bytes once,
+    // inside install, after the network and automatic-install checks complete.
+    let journalAtInstall = writesFiles && plan.downloadOriginals != nil && !hasPendingWork
+    if !journalAtInstall, try folder.scan() != plan.local { throw NoteError.changed }
     try await refresh()
     guard archive.history.last?.id == plan.parent else { throw SyncFault.historyChanged }
     // Recheck the journal against the refreshed history before replacing it.
-    if canInstallAutomatically != nil, let pending = try loadPlan() {
+    if canInstallAutomatically != nil, hasPendingWork {
       let applied =
         FileManager.default.fileExists(atPath: baseline.path)
         ? try JSONDecoder().decode(UUID.self, from: Data(contentsOf: baseline)) : nil
-      let committed = archive.history.contains { $0.id == pending.target }
-      guard pending.isRetired(applied: applied, committed: committed, current: plan.local)
-        || (applied != nil && plan.finishes(pending))
-      else { throw VaultIssue("Review the interrupted sync in Private sync.") }
+      if let pending = try await loadPlan(applied: applied, local: plan.local) {
+        let committed = archive.history.contains { $0.id == pending.target }
+        guard pending.isRetired(applied: applied, committed: committed, current: plan.local)
+          || (applied != nil && plan.finishes(pending))
+        else { throw VaultIssue("Review the interrupted sync in Private sync.") }
+      }
     }
     // Refresh rechecks the role, including when the server has no new revisions.
     if plan.uploads, await archive.transport.access == .viewer { throw SyncFault.http(403) }
     try folder.validate()
-    try record(plan)
+    if !journalAtInstall { try record(plan, writesFiles: writesFiles) }
     if plan.uploads {
       var updated = archive
       try await updated.publish(plan.result, id: plan.target, parent: plan.parent)
@@ -714,10 +782,17 @@ actor VaultSync {
     if writesFiles, let canInstallAutomatically, !(await canInstallAutomatically()) {
       return try deferInstall(plan)
     }
-    if writesFiles || canInstallAutomatically == nil {
-      guard try folder.install(plan, automatic: canInstallAutomatically != nil, openPath: openPath) else {
-        return try deferInstall(plan)
+    if writesFiles {
+      let installed = try folder.install(
+        plan, automatic: canInstallAutomatically != nil, openPath: openPath
+      ) {
+        if journalAtInstall { try record(plan, writesFiles: true) }
       }
+      if !installed { return try deferInstall(plan) }
+    } else if canInstallAutomatically == nil {
+      // No install to guard. Manual sync still checks for changes during upload.
+      try folder.checkDestinations(plan.result)
+      guard try folder.scan() == plan.local else { throw NoteError.changed }
     } else {
       // The published snapshot describes the bytes captured at preview. An edit
       // saved during transfer is a new change relative to that snapshot.

@@ -1054,3 +1054,149 @@ async fn downloads_record_the_cursor_per_page_not_per_envelope() {
     assert_eq!(send(&app, next(&ids[2])).await.status, Status::NO_CONTENT);
     assert_eq!(cursor(), 3, "a caught-up client is recorded");
 }
+
+async fn batch(app: &Router, cursor: &str) -> Reply {
+    send(
+        app,
+        Request::get(format!("/v1/shares/{SHARE}/next/{cursor}"))
+            .header(AUTHORIZATION, "Bearer reader")
+            .header("x-cairn-batch", "1")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn batches_stop_at_byte_limit_and_resume_at_last_id() {
+    let fixture = Fixture::new(&standard());
+    let app = fixture.router();
+    let data = vec![9; 1024 * 1024];
+    for id in [OP, OTHER_OP] {
+        assert_eq!(append_op(&app, id, &data, None).await.status, Status::OK);
+    }
+    for (cursor, id, sequence) in [("start", OP, 1_u64), (OP, OTHER_OP, 2)] {
+        let page = batch(&app, cursor).await;
+        assert_eq!(page.status, Status::OK);
+        assert_eq!(page.headers["x-cairn-batch"], "1");
+        assert_eq!(page.headers["x-cairn-role"], "viewer");
+        assert_eq!(&page.body[..32], id.as_bytes());
+        assert_eq!(&page.body[32..40], &sequence.to_be_bytes());
+        assert_eq!(&page.body[40..44], &(data.len() as u32).to_be_bytes());
+        assert_eq!(&page.body[44..], data);
+    }
+    assert_eq!(batch(&app, OTHER_OP).await.status, Status::NO_CONTENT);
+    assert_eq!(batch(&app, SECOND).await.status, Status::CONFLICT);
+}
+
+#[tokio::test]
+async fn small_records_page_by_count_in_log_order() {
+    let fixture = Fixture::new(&standard());
+    let app = fixture.router();
+    for i in 1..=65 {
+        assert_eq!(
+            append_op(&app, &format!("{i:032x}"), &[i; 28], None)
+                .await
+                .status,
+            Status::OK
+        );
+    }
+    let first = batch(&app, "start").await;
+    assert_eq!(first.body.len(), 64 * 72);
+    for (i, frame) in first.body.as_chunks::<72>().0.iter().enumerate() {
+        assert_eq!(&frame[44..], &[(i + 1) as u8; 28]);
+    }
+    let last = batch(&app, &format!("{:032x}", 64)).await;
+    assert_eq!(&last.body[44..], &[65; 28]);
+}
+
+fn part_frame(id: &str, payload: &[u8]) -> Vec<u8> {
+    [
+        id.as_bytes(),
+        &(payload.len() as u32).to_be_bytes(),
+        payload,
+    ]
+    .concat()
+}
+
+fn put_parts(share: &str, token: &str) -> axum::http::request::Builder {
+    Request::put(format!("/v1/shares/{share}/parts"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .header("x-cairn-retention", "1")
+}
+
+#[tokio::test]
+async fn part_uploads_replay_atomically_and_reject_conflicting_suffixes() {
+    let fixture = Fixture::new(&standard());
+    let app = fixture.router();
+    let first = part_frame(OP, &[1; 28]);
+    let second = part_frame(OTHER_OP, &[2; 28]);
+    let third = part_frame(SECOND, &[3; 28]);
+    let pair = [first.clone(), second.clone()].concat();
+    let upload = |data: Vec<u8>| put_parts(SHARE, "writer").body(Body::from(data)).unwrap();
+    let empty = batch(&app, "start").await;
+    assert_eq!(empty.headers["x-cairn-upload-batch"], "1");
+    let denied = put_parts(SHARE, "reader")
+        .body(Body::from(pair.clone()))
+        .unwrap();
+    assert_eq!(send(&app, denied).await.status, Status::FORBIDDEN);
+    let stale = put_parts(SHARE, "writer")
+        .header("x-cairn-after", SECOND)
+        .body(Body::from(pair.clone()))
+        .unwrap();
+    assert_eq!(send(&app, stale).await.status, Status::CONFLICT);
+    for invalid in [
+        vec![],
+        first.repeat(2),
+        pair[..pair.len() - 1].to_vec(),
+        part_frame(OP, &[0; 27]),
+    ] {
+        assert_eq!(
+            send(&app, upload(invalid)).await.status,
+            Status::BAD_REQUEST
+        );
+    }
+    assert_eq!(batch(&app, "start").await.status, Status::NO_CONTENT);
+    assert_eq!(send(&app, upload(pair.clone())).await.body, b"1");
+    for conflict in [
+        [third.clone(), first.clone()].concat(),
+        [first.clone(), third.clone()].concat(),
+        [second, first].concat(),
+        part_frame(OP, &[9; 28]),
+    ] {
+        assert_eq!(send(&app, upload(conflict)).await.status, Status::CONFLICT);
+    }
+    assert_eq!(batch(&app, OTHER_OP).await.status, Status::NO_CONTENT);
+    assert_eq!(send(&app, upload(third)).await.body, b"3");
+    assert_eq!(send(&app, upload(pair)).await.body, b"1");
+    assert_eq!(batch(&app, SECOND).await.status, Status::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn upload_bounds_and_epoch_apply_to_every_frame() {
+    let fixture = Fixture::new(&standard());
+    let app = fixture.router();
+    let folder = |data: Vec<u8>| {
+        put_parts(FOLDER, "owner")
+            .header("x-cairn-scope", "folder")
+            .header("x-cairn-epoch", "0")
+            .body(Body::from(data))
+            .unwrap()
+    };
+    let mixed = [part_frame(OP, &[0; 32]), part_frame(OTHER_OP, &[1; 32])].concat();
+    assert_eq!(send(&app, folder(mixed)).await.status, Status::BAD_REQUEST);
+    let frames: Vec<u8> = (0..65)
+        .flat_map(|i| part_frame(&format!("{i:032x}"), &[0; 32]))
+        .collect();
+    assert_eq!(send(&app, folder(frames)).await.status, Status::BAD_REQUEST);
+    assert_eq!(
+        send(&app, folder(vec![0; UPLOAD_BYTES + 1])).await.status,
+        Status::PAYLOAD_TOO_LARGE
+    );
+    let large = [
+        part_frame(OP, &vec![0; 700_000]),
+        part_frame(OTHER_OP, &vec![0; 700_000]),
+    ]
+    .concat();
+    assert_eq!(send(&app, folder(large)).await.body, b"1");
+}

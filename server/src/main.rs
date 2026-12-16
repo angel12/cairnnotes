@@ -442,23 +442,30 @@ fn healthcheck() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+fn upload_epoch(headers: &HeaderMap) -> Result<Option<u32>, Status> {
+    headers
+        .get("x-cairn-epoch")
+        .map(|v| {
+            v.to_str()
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .ok_or(Status::BAD_REQUEST)
+        })
+        .transpose()
+}
+
+fn valid_envelope(body: &[u8], epoch: Option<u32>) -> bool {
+    (28..=1024 * 1024).contains(&body.len())
+        && epoch.is_none_or(|e| body.len() >= 32 && body.starts_with(&e.to_be_bytes()))
+}
+
 async fn append(
     State(server): State<Arc<Server>>,
     Path((share, id)): Path<(String, String)>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Failure> {
-    if let Some(value) = headers.get("x-cairn-epoch") {
-        let epoch = value
-            .to_str()
-            .ok()
-            .and_then(|s| s.parse::<u32>().ok())
-            .ok_or(Status::BAD_REQUEST)?;
-        if body.len() < 32 || !body.starts_with(&epoch.to_be_bytes()) {
-            return Err(Status::BAD_REQUEST.into());
-        }
-    }
-    if !valid_id(&id) || body.len() < 28 {
+    if !valid_id(&id) || !valid_envelope(&body, upload_epoch(&headers)?) {
         return Err(Status::BAD_REQUEST.into());
     }
     let expected = headers
@@ -569,6 +576,153 @@ async fn append(
         .await
 }
 
+// Leave room under the default reverse proxy's 2 MB request limit.
+const UPLOAD_BYTES: usize = 1792 * 1024;
+
+fn parse_parts(mut body: &[u8], epoch: Option<u32>) -> Result<Vec<(&str, &[u8])>, Status> {
+    let mut parts = Vec::new();
+    let mut ids = HashSet::new();
+    while !body.is_empty() {
+        if parts.len() == BATCH_RECORDS as usize {
+            return Err(Status::BAD_REQUEST);
+        }
+        let (raw_id, rest) = body.split_at_checked(32).ok_or(Status::BAD_REQUEST)?;
+        let id = std::str::from_utf8(raw_id).map_err(|_| Status::BAD_REQUEST)?;
+        let (size, rest) = rest.split_first_chunk::<4>().ok_or(Status::BAD_REQUEST)?;
+        let (data, rest) = rest
+            .split_at_checked(u32::from_be_bytes(*size) as usize)
+            .ok_or(Status::BAD_REQUEST)?;
+        if !valid_id(id) || !ids.insert(id) || !valid_envelope(data, epoch) {
+            return Err(Status::BAD_REQUEST);
+        }
+        parts.push((id, data));
+        body = rest;
+    }
+    if parts.is_empty() {
+        return Err(Status::BAD_REQUEST);
+    }
+    Ok(parts)
+}
+
+async fn append_parts(
+    State(server): State<Arc<Server>>,
+    Path(share): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Failure> {
+    if !headers.get("x-cairn-retention").is_some_and(|h| h == "1")
+        || headers.contains_key("x-cairn-expected")
+        || headers.contains_key("x-cairn-checkpoint")
+    {
+        return Err(Status::BAD_REQUEST.into());
+    }
+    let epoch = upload_epoch(&headers)?;
+    let anchor = headers.get("x-cairn-after").cloned();
+    server
+        .run(headers, share, true, move |db, share| {
+            let Ok(parts) = parse_parts(&body, epoch) else {
+                return Ok(Status::BAD_REQUEST.into_response());
+            };
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if let Some(anchor) = anchor {
+                let Ok(id) = anchor.to_str() else {
+                    return Ok(Status::BAD_REQUEST.into_response());
+                };
+                if !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM ops WHERE share=?1 AND id=?2)",
+                    params![share, id],
+                    |r| r.get::<_, bool>(0),
+                )? {
+                    return Ok(Status::CONFLICT.into_response());
+                }
+            }
+
+            // A retry must match a contiguous run byte-for-byte. Never mix replayed
+            // operations with new ones, even if a later frame would otherwise fit.
+            let mut first = 0;
+            let mut replay = false;
+            for (offset, (id, data)) in parts.into_iter().enumerate() {
+                let prior = tx
+                    .query_row(
+                        "SELECT seq,envelope=?3 FROM ops WHERE share=?1 AND id=?2",
+                        params![share, id, data],
+                        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
+                    )
+                    .optional()?;
+                if offset == 0 {
+                    replay = prior.is_some();
+                }
+                let seq = match prior {
+                    Some((seq, true)) if replay => seq,
+                    None if !replay => tx.query_row(
+                        "INSERT INTO ops(share,id,seq,envelope)
+                    VALUES(?1,?2,(SELECT COALESCE(MAX(seq),0)+1 FROM ops WHERE share=?1),?3)
+                    RETURNING seq",
+                        params![share, id, data],
+                        |r| r.get(0),
+                    )?,
+                    _ => return Ok(Status::CONFLICT.into_response()),
+                };
+                if offset == 0 {
+                    first = seq;
+                }
+                if first.checked_add(offset as i64) != Some(seq) {
+                    return Ok(Status::CONFLICT.into_response());
+                }
+            }
+            tx.commit()?;
+            Ok(first.to_string().into_response())
+        })
+        .await
+}
+
+// Bound both the time spent under the database lock and response memory.
+// Each frame is a 32-byte operation ID, big-endian sequence and length,
+// followed by the exact ciphertext accepted by PUT.
+const BATCH_BYTES: usize = 2 * 1024 * 1024;
+const BATCH_RECORDS: i64 = 64;
+
+fn next_batch(db: &Connection, share: &str, after: i64) -> rusqlite::Result<Response> {
+    let mut query = db.prepare(
+        "SELECT id,seq,envelope FROM ops WHERE share=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
+    )?;
+    let mut rows = query.query(params![share, after, BATCH_RECORDS])?;
+    let mut body = Vec::new();
+    let mut base = None;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let seq: i64 = row.get(1)?;
+        let rusqlite::types::ValueRef::Blob(data) = row.get_ref(2)? else {
+            return Ok(Status::INTERNAL_SERVER_ERROR.into_response());
+        };
+        if !valid_id(&id) || !(28..=1024 * 1024).contains(&data.len()) {
+            return Ok(Status::INTERNAL_SERVER_ERROR.into_response());
+        }
+        if body.len() + 44 + data.len() > BATCH_BYTES {
+            break;
+        }
+        if body.is_empty() && after == 0 && seq > 1 {
+            base = Some(seq);
+        }
+        body.extend_from_slice(id.as_bytes());
+        body.extend_from_slice(&seq.to_be_bytes());
+        body.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        body.extend_from_slice(data);
+    }
+    if body.is_empty() {
+        return Ok((Status::NO_CONTENT, [("cache-control", "no-store")]).into_response());
+    }
+    let mut response = (
+        [("x-cairn-batch", "1"), ("cache-control", "no-store")],
+        body,
+    )
+        .into_response();
+    if let Some(seq) = base {
+        response.headers_mut().insert("x-cairn-base", seq.into());
+    }
+    Ok(response)
+}
+
 // The previous operation ID anchors a cursor even when a backup has lost a suffix.
 async fn next(
     State(server): State<Arc<Server>>,
@@ -578,9 +732,10 @@ async fn next(
     if cursor != "start" && !valid_id(&cursor) {
         return Err(Status::BAD_REQUEST.into());
     }
+    let batch = headers.get("x-cairn-batch").is_some_and(|h| h == "1");
     let capability = storage::Capability::from_headers(&headers);
     let digest = credential(&headers)?;
-    server.run(headers, share, false, move |db, share| {
+    let mut response = server.run(headers, share, false, move |db, share| {
         let after = if cursor == "start" { 0_i64 } else {
             let Some(seq) = db.query_row("SELECT seq FROM ops WHERE share=?1 AND id=?2",
                 params![share,cursor], |row| row.get(0)).optional()? else {
@@ -588,6 +743,12 @@ async fn next(
                 };
             seq
         };
+        if batch {
+            let response = next_batch(db, &share, after)?;
+            let stride = if response.status() == Status::NO_CONTENT { 1 } else { storage::CURSOR_STRIDE };
+            storage::log_tracking(storage::record_access(db, &share, &digest, capability, Some(after), stride));
+            return Ok(response);
+        }
         let entry = db.query_row("SELECT id,seq,envelope FROM ops WHERE share=?1 AND seq>?2 ORDER BY seq LIMIT 1",
             params![share,after], |row| Ok((row.get::<_,String>(0)?,row.get::<_,i64>(1)?,row.get::<_,Vec<u8>>(2)?))).optional()?;
         // Mid-download, write the confirmed cursor only every CURSOR_STRIDE envelopes
@@ -604,7 +765,11 @@ async fn next(
             },
             None => (Status::NO_CONTENT,[("cache-control","no-store")]).into_response(),
         })
-    }).await
+    }).await?;
+    response
+        .headers_mut()
+        .insert("x-cairn-upload-batch", HeaderValue::from_static("1"));
+    Ok(response)
 }
 
 /// Requests admitted at once across all share routes. Every request runs on
@@ -617,7 +782,7 @@ const PER_CREDENTIAL: usize = 16;
 /// How long an admitted request may take to send its body.
 const BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 /// Largest body admission buffers; each route's own limit still applies after.
-const MAX_BODY: usize = live::MAX_APPEND_BODY;
+const MAX_BODY: usize = UPLOAD_BYTES;
 
 /// Admits a share request in order of cost: a well-formed share and bearer
 /// (headers only), a free per-credential and global slot, a credential the
@@ -712,6 +877,10 @@ fn router(server: Arc<Server>) -> Router {
             put(pair_private_device),
         )
         .route("/v1/shares/{share}/ops/{id}", put(append))
+        .route(
+            "/v1/shares/{share}/parts",
+            put(append_parts).layer(DefaultBodyLimit::max(UPLOAD_BYTES)),
+        )
         .route(
             "/v1/shares/{share}/live/{room}/socket",
             get(socket::upgrade),
