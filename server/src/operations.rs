@@ -30,7 +30,7 @@ use std::{
 use subtle::ConstantTimeEq;
 
 #[cfg(test)]
-use schema::{AUDIT_KEEP, recount};
+use schema::{AUDIT_KEEP, DENIALS_KEEP, recount};
 pub use schema::{DEFAULT_SHARE, QuotaConfig, apply_quotas, audit, default_quota, quota_for};
 
 /// Minimum length of `CAIRN_METRICS_TOKEN`.
@@ -42,6 +42,30 @@ const AUDIT_MAX: i64 = 1000;
 const DASHBOARD_AUDIT: i64 = 50;
 /// Shares listed in `/ops/v1/status`, largest first.
 const STATUS_SHARES: i64 = 20;
+/// Denial audit writes waiting for the database at once. Further denials are
+/// counted in `cairn_audit_dropped_total` but not recorded, so a flood cannot
+/// queue blocking tasks without bound.
+const AUDIT_QUEUE: usize = 32;
+
+/// Denial audit writes queued or running.
+static AUDIT_PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Releases one `AUDIT_PENDING` place when the write finishes or is abandoned.
+struct Queued;
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        AUDIT_PENDING.fetch_sub(1, Relaxed);
+    }
+}
+
+/// Takes a place in the denial audit queue, if one is free.
+fn enqueue() -> Option<Queued> {
+    AUDIT_PENDING
+        .try_update(Relaxed, Relaxed, |n| (n < AUDIT_QUEUE).then_some(n + 1))
+        .ok()
+        .map(|_| Queued)
+}
 
 struct Ops {
     db: Mutex<Connection>,
@@ -121,7 +145,12 @@ pub async fn observe(request: Request, next: Next) -> Response {
         && let Some(ops) = OPS.get().cloned()
     {
         let action = format!("http.{}.{method}", metrics::ROUTES[route]);
+        let Some(queued) = enqueue() else {
+            metrics::AUDIT_DROPPED.fetch_add(1, Relaxed);
+            return response;
+        };
         tokio::task::spawn_blocking(move || {
+            let _queued = queued;
             let result = ops
                 .db
                 .lock()
@@ -162,10 +191,14 @@ pub fn dashboard(db: &Connection) -> anyhow::Result<Value> {
     }))
 }
 
+/// Newest rows of the audit log and the separate denial log, merged.
 fn recent_audit(db: &Connection, limit: i64, share: Option<&str>) -> rusqlite::Result<Vec<Value>> {
     db.prepare(
-        "SELECT at,action,actor,share,status FROM audit_v1
-         WHERE ?2 IS NULL OR share=?2 ORDER BY rowid DESC LIMIT ?1",
+        "SELECT at,action,actor,share,status FROM (
+           SELECT at,action,actor,share,status,rowid n,1 log FROM audit_v1 WHERE ?2 IS NULL OR share=?2
+           UNION ALL
+           SELECT at,action,actor,share,status,rowid n,0 log FROM audit_denials_v1 WHERE ?2 IS NULL OR share=?2)
+         ORDER BY at DESC, log DESC, n DESC LIMIT ?1",
     )?
     .query_map(params![limit, share], |r| {
         Ok(json!({
@@ -262,7 +295,11 @@ fn storage(db: &Connection) -> rusqlite::Result<Storage> {
         shares,
         near_quota,
         over_quota,
-        audit_rows: db.query_row("SELECT COUNT(*) FROM audit_v1", [], |r| r.get(0))?,
+        audit_rows: db.query_row(
+            "SELECT (SELECT COUNT(*) FROM audit_v1) + (SELECT COUNT(*) FROM audit_denials_v1)",
+            [],
+            |r| r.get(0),
+        )?,
         default_quota: default_quota(db)?,
     })
 }

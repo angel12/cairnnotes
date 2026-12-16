@@ -217,6 +217,42 @@ fn push_bounded(cell: &mut String, text: &str) -> bool {
     true
 }
 
+/// Columns declared if `line`, or what follows any of its blockquote or list
+/// markers, is a table delimiter row. Tables inside blockquotes and list
+/// items are padded like any other, so their markers must not hide them.
+/// Takes the widest reading, since over-counting is the safe direction.
+fn delimiter_width(line: &str) -> Option<usize> {
+    let mut rest = line;
+    let mut widest = None;
+    loop {
+        rest = rest.trim();
+        if rest.contains('-') && rest.chars().all(|c| "|:- \t".contains(c)) {
+            let columns = rest.split('|').filter(|cell| cell.contains('-')).count();
+            widest = widest.max(Some(columns));
+        }
+        rest = if let Some(inner) = rest.strip_prefix('>') {
+            inner
+        } else if let Some(inner) = list_item(rest) {
+            inner
+        } else {
+            return widest;
+        };
+    }
+}
+
+/// The content after a bullet (`-`, `+`, `*`) or ordered (`1.`, `1)`) list
+/// marker, which must be followed by whitespace.
+fn list_item(line: &str) -> Option<&str> {
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    let marker = match line.as_bytes().get(digits) {
+        Some(b'.' | b')') if (1..=9).contains(&digits) => digits + 1,
+        Some(b'-' | b'+' | b'*') if digits == 0 => 1,
+        _ => return None,
+    };
+    let inner = &line[marker..];
+    inner.starts_with([' ', '\t']).then_some(inner)
+}
+
 /// pulldown-cmark pads every table row to its header width while building its
 /// first-pass tree, before any event reaches us. Estimate that padding from
 /// the source (delimiter-row width times following non-blank lines, which
@@ -230,8 +266,8 @@ fn table_budget_prefix(source: &str) -> usize {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             width = 0;
-        } else if trimmed.contains('-') && trimmed.chars().all(|c| "|:- \t".contains(c)) {
-            width = trimmed.split('|').filter(|cell| cell.contains('-')).count();
+        } else if let Some(columns) = delimiter_width(trimmed) {
+            width = columns;
             cells = cells.saturating_add(width);
         } else {
             cells = cells.saturating_add(width);
@@ -336,4 +372,55 @@ pub fn markdown_tables(source: &str) -> MarkdownTables {
         ));
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delimiter_rows_are_found_inside_containers() {
+        for line in [
+            "|-|-|-|",
+            "> |-|-|-|",
+            ">|-|-|-|",
+            "> > |:-|-:|-|",
+            "- |-|-|-|",
+            "  |-|-|-|",
+            "1. |-|-|-|",
+            "12) |-|-|-|",
+            "> - |-|-|-|",
+            "- > |-|-|-|",
+            "* > 3. |-|-|-|",
+        ] {
+            // At least the three columns; a leading `-` marker may add one.
+            assert!(
+                delimiter_width(line.trim()).is_some_and(|w| w >= 3),
+                "{line:?}"
+            );
+        }
+        for line in ["> text", "- item", "1.|-|", "-|x|", "| a | b |", ">"] {
+            assert_eq!(delimiter_width(line.trim()), None, "{line:?}");
+        }
+        // The unstripped reading is wider, and over-counting is safe.
+        assert_eq!(delimiter_width("- | - | -"), Some(3));
+    }
+
+    /// Quoted and listed tables are padded by pulldown-cmark too, so a flood
+    /// of them is cut before parsing, like an unquoted one.
+    #[test]
+    fn nested_table_floods_are_budgeted() {
+        for (first, rest) in [("> ", "> "), (">", ">"), ("> - ", ">   "), ("- > ", "  > ")] {
+            let mut source = String::new();
+            while source.len() < 200_000 {
+                source.push_str(&format!("{first}{}|\n", "|h".repeat(500)));
+                source.push_str(&format!("{rest}{}|\n", "|-".repeat(500)));
+                for _ in 0..520 {
+                    source.push_str(&format!("{rest}x\n"));
+                }
+                source.push('\n');
+            }
+            assert!(table_budget_prefix(&source) < source.len(), "{first:?}");
+        }
+    }
 }

@@ -27,6 +27,8 @@ struct VaultIndex {
   private var drawingText: [String: String] = [:]
   var documents: [String] { paths + drawings }
   static func isInk(_ path: String) -> Bool { path.lowercased().hasSuffix(".cairnink") }
+  /// ASCII punctuation, which a backslash escapes in a Markdown link destination.
+  static let markdownPunctuation = CharacterSet(charactersIn: "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
   static func icon(_ path: String) -> String { isInk(path) ? "pencil.and.scribble" : "doc.text" }
 
   static func readDrawing(_ file: NoteFile) throws -> (data: Data, text: String) {
@@ -396,7 +398,17 @@ struct VaultIndex {
     var changes: [MovePlan.Change] = []
     func rewrite(_ original: String, source: String, parsed: [NoteLink]) throws -> String {
       let updated = NSMutableString(string: original)
-      for link in parsed.reversed() {
+      // Rewrite back to front. Refuse rather than corrupt the note if ranges overlap.
+      var located: [(link: NoteLink, range: NSRange)] = []
+      for link in parsed.sorted(by: { $0.destination < $1.destination }) {
+        guard let start = Int(exactly: link.destination),
+          let length = Int(exactly: link.destinationLength),
+          start >= (located.last.map { NSMaxRange($0.range) } ?? 0),
+          length <= updated.length - start
+        else { throw VaultIssue("Cannot safely rewrite the links in " + source) }
+        located.append((link, NSRange(location: start, length: length)))
+      }
+      for (link, range) in located.reversed() {
         guard let resolved = target(link, from: source) else { continue }
         // Moving a namesake nearby can also redirect a previously unique wikilink.
         guard
@@ -408,7 +420,18 @@ struct VaultIndex {
         let pieces = link.target.split(
           separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
         guard let raw = pieces.first, !raw.isEmpty else { continue }
-        let suffix = pieces.count > 1 ? "#" + pieces[1] : ""
+        var suffix = pieces.count > 1 ? "#" + pieces[1] : ""
+        if updated.substring(with: range) != link.target {
+          // The target has Markdown escapes and entities decoded, so escape the heading again.
+          suffix = suffix.unicodeScalars.map { scalar in
+            if scalar.properties.isWhitespace || scalar.value < 0x20 || scalar.value == 0x7F {
+              return String(scalar).addingPercentEncoding(withAllowedCharacters: .alphanumerics)
+                ?? ""
+            }
+            return Self.markdownPunctuation.contains(scalar) && scalar != "#"
+              ? "\\" + String(scalar) : String(scalar)
+          }.joined()
+        }
         let isDrawing = Self.isInk(dest)
         let touchesDrawing = isDrawing || Self.isInk(source)
         let rooted = touchesDrawing && raw.hasPrefix("/")
@@ -440,9 +463,7 @@ struct VaultIndex {
             }
           }
         }
-        updated.replaceCharacters(
-          in: NSRange(location: Int(link.destination), length: Int(link.destinationLength)),
-          with: name + suffix)
+        updated.replaceCharacters(in: range, with: name + suffix)
       }
       return updated as String
     }

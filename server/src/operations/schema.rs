@@ -11,6 +11,16 @@ pub const QUOTA_MESSAGE: &str = "cairn: storage quota exceeded";
 pub const DEFAULT_SHARE: &str = "*";
 /// Audit rows kept; older rows are pruned in batches as new ones arrive.
 pub const AUDIT_KEEP: i64 = 10_000;
+/// Refusal rows kept in `audit_denials_v1`, pruned the same way. They have their own
+/// table so that requests anyone can send never evict the record of what
+/// authenticated callers and administrators did.
+pub const DENIALS_KEEP: i64 = 10_000;
+
+/// Whether an audit status records a refused request (401, 403, 429 or a 507
+/// quota refusal, which an editor of a full share can repeat without limit).
+pub fn is_denial(status: u16) -> bool {
+    matches!(status, 401 | 403 | 429 | 507)
+}
 
 /// Creates the operations tables and triggers. Additive and idempotent.
 ///
@@ -36,6 +46,13 @@ pub fn initialize(db: &Connection) -> rusqlite::Result<()> {
         CREATE TRIGGER IF NOT EXISTS audit_cap_v1 AFTER INSERT ON audit_v1
         WHEN NEW.rowid % 256 = 0 BEGIN
           DELETE FROM audit_v1 WHERE rowid <= NEW.rowid - {AUDIT_KEEP};
+        END;
+        CREATE TABLE IF NOT EXISTS audit_denials_v1 (
+          at INTEGER NOT NULL, action TEXT NOT NULL, actor TEXT, share TEXT, status INTEGER NOT NULL
+        );
+        CREATE TRIGGER IF NOT EXISTS audit_denials_cap_v1 AFTER INSERT ON audit_denials_v1
+        WHEN NEW.rowid % 256 = 0 BEGIN
+          DELETE FROM audit_denials_v1 WHERE rowid <= NEW.rowid - {DENIALS_KEEP};
         END;
 
         CREATE TRIGGER IF NOT EXISTS quota_ops_v1 BEFORE INSERT ON ops
@@ -214,7 +231,8 @@ pub fn default_quota(db: &Connection) -> rusqlite::Result<Option<i64>> {
     .optional()
 }
 
-/// Appends one audit row.
+/// Appends one audit row. Refusals (see [`is_denial`]) go to `audit_denials_v1`;
+/// readers see both tables merged.
 pub fn audit(
     db: &Connection,
     action: &str,
@@ -222,11 +240,13 @@ pub fn audit(
     share: Option<&str>,
     status: u16,
 ) -> rusqlite::Result<()> {
-    db.execute(
-        "INSERT INTO audit_v1(at,action,actor,share,status) VALUES(unixepoch(),?1,?2,?3,?4)",
-        params![action, actor, share, status],
-    )
-    .map(drop)
+    let sql = if is_denial(status) {
+        "INSERT INTO audit_denials_v1(at,action,actor,share,status) VALUES(unixepoch(),?1,?2,?3,?4)"
+    } else {
+        "INSERT INTO audit_v1(at,action,actor,share,status) VALUES(unixepoch(),?1,?2,?3,?4)"
+    };
+    db.execute(sql, params![action, actor, share, status])
+        .map(drop)
 }
 
 /// Maps a storage error to the HTTP status a client should see.
