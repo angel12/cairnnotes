@@ -177,6 +177,12 @@ struct VaultIndex {
     }
   }
 
+  // Use the current buffer for playback without exposing stale navigation offsets.
+  static func audioLinks(in body: String) -> [NoteLink] {
+    guard body.contains("!") else { return [] }
+    return noteLinks(source: body).filter { $0.embed && isAudio($0.target.components(separatedBy: "#")[0]) }
+  }
+
   static func isAudio(_ path: String) -> Bool {
     path.lowercased().hasSuffix(".m4a")
   }

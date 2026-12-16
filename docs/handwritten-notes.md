@@ -13,8 +13,9 @@ Phase 7 · Drawing feedback, recovery and link navigation · December 2026
 ### Thickness, photos and recordings
 
 - Choose **Pen** or **Marker**, then open the point-size menu next to the color swatch. Each tool remembers its own width on this device. Changes apply to new strokes.
-- Choose **Photo**, pick an image and tap the page to place its upper-left corner. Cairn saves a JPEG copy up to 2,048 pixels on its longest edge. Photos sit above the ink and appear in PDF exports.
-- Choose **Record audio** and continue drawing. **Stop and insert** adds a recording near the top of the current page. **Cancel** discards it. Recording stops automatically after 30 minutes or when the app enters the background. Tap a recording in the reader to play or pause it.
+- Choose **Photo**, pick an image and tap the page to place its upper-left corner. Cairn saves a JPEG copy up to 2,048 pixels on its longest edge. Photos sit above the ink and appear in PDF exports. If an image is missing, unreadable or larger than 16 MiB, the PDF includes a placeholder and Cairn lists the skipped images after export.
+- Choose **Record audio** and continue drawing. **Stop and insert** adds a recording near the top of the current page. **Cancel** discards it. Recording stops automatically after 30 minutes or when the app enters the background. On Mac, switching apps can leave a window inactive and recording. Tap a recording in the reader to play or pause it.
+- Starting a recording stops playback. If insertion fails or you close the editor, Cairn keeps the clip locally. Choose **Retry insert** or **Keep for later**. Reopen the same note for editing to retry. Insert or cancel the pending recording before moving the note or sending it to Trash.
 - In **Text** mode, drag a photo or recording to move it. Tap it to resize the photo, play the recording or remove the attachment from the page. Undo and redo include these edits. Adding media is available during ordinary editing outside **Draw together**.
 - Cairn writes attachments beside the drawing as soon as you place a photo or finish recording. Removing an attachment or discarding the drawing edits leaves those files in the vault. Paired vaults can sync them even before you save the drawing.
 

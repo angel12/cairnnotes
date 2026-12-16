@@ -195,6 +195,7 @@ struct VaultDisk: Sendable {
   }
 
   func trash(_ path: String, expecting original: Data? = nil) throws {
+    try requireNoRecording(path)
     if path.lowercased().hasSuffix(".cairnink"), hasDraft(path) {
       throw VaultIssue("Save or discard the drawing draft before moving it to Trash.")
     }
@@ -299,6 +300,18 @@ struct VaultDisk: Sendable {
       return []
     }
     return names.filter(Self.isRecoveryFile).map { state.appending(path: $0).path }
+  }
+
+  // An unfinished clip stays local to its vault and note until inserted or discarded.
+  func recordingDraft(_ path: String, create: Bool = false) throws -> URL {
+    if create { try prepareState() }
+    return recovery.appending(path: Self.digest(Data(path.utf8)) + ".m4a")
+  }
+
+  private func requireNoRecording(_ path: String) throws {
+    if fm.fileExists(atPath: try recordingDraft(path).path) {
+      throw VaultIssue("Open " + path + " for editing and insert or cancel its pending recording first.")
+    }
   }
 
   /// Drafts and move journals hold plaintext note bodies. Keep them out of
@@ -448,6 +461,8 @@ struct VaultDisk: Sendable {
   private var journal: URL { recovery.appending(path: "move.json") }
 
   func move(_ plan: MovePlan) throws {
+    try requireNoRecording(plan.from)
+    try requireNoRecording(plan.to)
     guard !fm.fileExists(atPath: journal.path) else {
       throw VaultIssue("Reopen this vault to finish the previous move.")
     }

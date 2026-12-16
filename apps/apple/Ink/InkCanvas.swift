@@ -108,6 +108,7 @@ enum InkMode: String, CaseIterable {
     final class Surface: UIView, PKCanvasViewDelegate, UIGestureRecognizerDelegate {
       let canvas = PKCanvasView()
       private let overlay = UIView()
+      private var mediaIDs = Set<String>()
       private var photos: [String: UILabel] = [:]
       private let paper = UIView()
       private let guides = CAShapeLayer()
@@ -273,9 +274,11 @@ enum InkMode: String, CaseIterable {
             && (value.mode == .pen || value.mode == .marker)
         }
         for view in overlay.subviews { view.removeFromSuperview() }
+        mediaIDs.removeAll(keepingCapacity: true)
         var visiblePhotos: [String: UILabel] = [:]
         for box in page.boxes {
           let target = box.media(in: value.index, from: value.session.path)
+          if target != nil { mediaIDs.insert(box.id) }
           let key = box.id + ":" + (target ?? "")
           let label = photos[key] ?? UILabel()
           if let target, VaultIndex.isImage(target) { visiblePhotos[key] = label }
@@ -288,10 +291,7 @@ enum InkMode: String, CaseIterable {
                 photo.autoresizingMask = [.flexibleWidth, .flexibleHeight]
                 label.addSubview(photo)
                 Task { [weak photo, weak label, disk = value.session.disk] in
-                  let image = await Task.detached {
-                    (try? disk.file(target).read(limit: InkDocument.byteLimit)).flatMap(
-                      NotePhoto.thumbnail)
-                  }.value
+                  let image = await NotePhoto.load(disk, path: target)
                   if let image {
                     label?.text = nil
                     photo?.image = UIImage(cgImage: image)
@@ -363,7 +363,7 @@ enum InkMode: String, CaseIterable {
               .height
             label.frame = CGRect(
               x: box.x * z - offset.x, y: box.y * z - offset.y, width: width,
-              height: label.subviews.isEmpty ? min(height, box.height * z) : box.height * z)
+              height: mediaIDs.contains(box.id) ? box.height * z : min(height, box.height * z))
           } else if page.pins.indices.contains(i - page.boxes.count) {
             let p = page.pins[i - page.boxes.count]
             view.frame = CGRect(

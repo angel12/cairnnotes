@@ -405,6 +405,23 @@ final class InkAuthoringTests: XCTestCase {
       XCTAssertNotEqual(split[1].id, "first")
     }
 
+    @MainActor func testAudioHitTargetUsesFullBoxHeight() throws {
+      let disk = try vault()
+      let session = try editor(disk)
+      let target = try disk.addMedia(Data([1]), beside: path, audio: true)
+      let embed = "![[" + (target as NSString).lastPathComponent + "]]"
+      XCTAssertTrue(session.edit {
+        $0.page.boxes.append(.init(id: "audio", text: embed, markdown: true,
+          x: 20, y: 30, width: 210, height: 44, fontSize: 18))
+      })
+      let surface = InkCanvas.Surface(frame: CGRect(x: 0, y: 0, width: 400, height: 500))
+      surface.update(InkCanvas(session: session, mode: .text, index: try VaultIndex(disk),
+        color: .black, finger: false, revision: session.canvasRevision, tap: { _, _ in }, pin: { _, _ in }))
+      surface.layoutIfNeeded()
+      let label = try XCTUnwrap(surface.subviews.flatMap(\.subviews).first { $0.accessibilityIdentifier == "audio" })
+      XCTAssertEqual(label.frame.height, 44 * surface.canvas.zoomScale, accuracy: 0.01)
+    }
+
     @MainActor func testChangingThicknessReconfiguresCurrentPencilTool() throws {
       let session = try editor(vault())
       let surface = InkCanvas.Surface(frame: CGRect(x: 0, y: 0, width: 400, height: 500))

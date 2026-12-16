@@ -395,8 +395,15 @@ struct InkReader: View {
       isPresented: $exporting, document: pdf, contentType: .pdf,
       defaultFilename: ((path as NSString).lastPathComponent as NSString).deletingPathExtension
     ) { result in
-      pdf = nil
-      if case .failure(let error) = result { library.error = error.localizedDescription }
+      defer { pdf = nil }
+      switch result {
+      case .failure(let error): library.error = error.localizedDescription
+      case .success:
+        if let skipped = pdf?.skippedPhotos, !skipped.isEmpty {
+          library.error =
+            "PDF saved with placeholders for unavailable photos: " + skipped.joined(separator: ", ")
+        }
+      }
     }
     .sheet(isPresented: $recognize) {
       if let document, let original {
@@ -624,7 +631,7 @@ private struct InkPageView<Pages: View>: View {
         Group {
           if let target = box.media(in: library.index, from: path), let root = library.root {
             if VaultIndex.isImage(target) {
-              LocalImage(disk: VaultDisk(root: root), path: target)
+              InkPhoto(disk: VaultDisk(root: root), path: target)
             } else {
               RecordingPlayer(disk: VaultDisk(root: root), path: target).id(target)
                 .buttonStyle(.plain).font(.system(size: box.fontSize * scale))

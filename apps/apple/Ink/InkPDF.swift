@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 struct InkPDF: FileDocument {
   static var readableContentTypes: [UTType] { [.pdf] }
   let data: Data
+  private(set) var skippedPhotos: [String] = []
 
   init(configuration: ReadConfiguration) throws {
     guard let bytes = configuration.file.regularFileContents else { throw InkError.invalid }
@@ -46,11 +47,10 @@ struct InkPDF: FileDocument {
       }
       context.draw(bitmap, in: bounds)
       for box in page.boxes {
-        if let disk, let target = box.media(in: index, from: path), VaultIndex.isImage(target) {
-          let photo = try await Task.detached {
-            try NotePhoto.thumbnail(disk.file(target).read(limit: InkDocument.byteLimit))
-          }.value
-          guard let photo else { throw VaultIssue("Couldn’t export " + target) }
+        let target = box.media(in: index, from: path)
+        if let disk, let target, VaultIndex.isImage(target),
+          let photo = await NotePhoto.load(disk, path: target)
+        {
           let ratio = min(box.width / CGFloat(photo.width), box.height / CGFloat(photo.height))
           let width = CGFloat(photo.width) * ratio
           let height = CGFloat(photo.height) * ratio
@@ -62,10 +62,18 @@ struct InkPDF: FileDocument {
           )
           continue
         }
-        let text =
-          box.markdown == true
-          ? ReadingLine(box.text, index: index, path: path, includeNotes: true).text
-          : AttributedString(box.text)
+        let text: AttributedString
+        if let link = box.mediaLink, VaultIndex.isImage(link.target) {
+          skippedPhotos.append(target ?? link.target)
+          text = AttributedString("Photo unavailable · " + link.target)
+        } else if let target, VaultIndex.isAudio(target) {
+          text = AttributedString("Audio recording")
+        } else {
+          text =
+            box.markdown == true
+            ? ReadingLine(box.text, index: index, path: path, includeNotes: true).text
+            : AttributedString(box.text)
+        }
         let label = Text(text).font(.system(size: box.fontSize)).foregroundStyle(.black)
           .frame(width: box.width, height: box.height, alignment: .topLeading).clipped()
         ImageRenderer(content: label).render { _, draw in

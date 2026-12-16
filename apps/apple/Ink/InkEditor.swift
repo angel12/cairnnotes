@@ -194,7 +194,7 @@ struct InkEditor: View {
         if let target = box.media(in: library.index, from: session.path) {
           VStack(spacing: 16) {
             if VaultIndex.isImage(target) {
-              LocalImage(disk: session.disk, path: target).frame(maxHeight: 300)
+              InkPhoto(disk: session.disk, path: target).frame(maxHeight: 300)
               HStack {
                 ForEach([160, 320, 480], id: \.self) { length in
                   Button("\(length) pt") {
@@ -263,8 +263,11 @@ struct InkEditor: View {
         recorder.issue = nil
       }
     }
+    .onAppear {
+      if session.together == nil { recorder.recover(session.disk, path: session.path) }
+    }
     .onDisappear {
-      recorder.cancel()
+      recorder.leave()
       session.stopPreview()
     }
     .interactiveDismissDisabled()
@@ -396,8 +399,10 @@ struct InkEditor: View {
           PhotosPicker(selection: $photo, matching: .images) {
             Label("Photo", systemImage: "photo")
           }
-          Button("Record audio", systemImage: "mic") { recorder.start() }
-            .disabled(recorder.active)
+          Button("Record audio", systemImage: "mic") {
+            recorder.start(session.disk, path: session.path)
+          }
+          .disabled(recorder.active)
         }
         #if os(iOS)
           Toggle(isOn: $finger) { Label("Finger drawing", systemImage: "hand.draw") }
@@ -408,26 +413,44 @@ struct InkEditor: View {
   }
 
   private var recordingPoint: CGPoint {
-    let count = page.boxes.filter { $0.text.hasSuffix(".m4a]]") }.count
-    return CGPoint(x: 24, y: 24 + 52 * count)
+    var origin = CGPoint(x: 24, y: 24)
+    let boxes = page.boxes.compactMap { box -> CGRect? in
+      guard let target = box.media(in: library.index, from: session.path),
+        VaultIndex.isAudio(target)
+      else { return nil }
+      return CGRect(x: box.x, y: box.y, width: box.width, height: box.height)
+    }
+    for rect in boxes.sorted(by: { $0.minY < $1.minY }) {
+      if rect.intersects(CGRect(origin: origin, size: CGSize(width: 210, height: 44))) {
+        origin.y = rect.maxY + 8
+      }
+    }
+    return origin
   }
 
   private func insertMedia(_ data: Data, size: CGSize, at point: CGPoint, audio: Bool) throws {
     try SavedPair.requireInkAccess(session.disk.root, path: session.path)
     let asset = try session.disk.addMedia(data, beside: session.path, audio: audio)
     library.index.addAsset(asset)
+    let embed = "![[" + (asset as NSString).lastPathComponent + "]]"
+    if audio
+      && session.current.document.pages.contains(where: { $0.boxes.contains { $0.text == embed } })
+    {
+      try session.flush()
+      return
+    }
     let scale = min(1, page.editorSize.width / size.width, page.editorSize.height / size.height)
     let fitted = CGSize(width: size.width * scale, height: size.height * scale)
     let origin = page.clamped(point, size: fitted)
     let box = InkDocument.Box(
       id: UUID().uuidString,
-      text: "![[" + (asset as NSString).lastPathComponent + "]]", markdown: true,
+      text: embed, markdown: true,
       x: origin.x, y: origin.y, width: fitted.width, height: fitted.height, fontSize: 18)
     if session.edit({ $0.page.boxes.append(box) }) {
       mode = .text
-      if scene != .active { flush() }
+      if audio || scene != .active { try session.flush() }
     } else {
-      session.issue = "Attachment saved separately as " + asset
+      throw VaultIssue(session.issue ?? "Attachment saved separately as " + asset)
     }
   }
 
@@ -604,10 +627,10 @@ private struct InkTextEditor: View {
 }
 
 #if os(iOS)
-  @MainActor private final class DraftBackgroundTime {
+  @MainActor final class DraftBackgroundTime {
     private var identifier: UIBackgroundTaskIdentifier = .invalid
     init() {
-      identifier = UIApplication.shared.beginBackgroundTask(withName: "Save drawing draft") {
+      identifier = UIApplication.shared.beginBackgroundTask(withName: "Save note draft") {
         [weak self] in
         self?.end()
       }

@@ -41,6 +41,7 @@ import UniformTypeIdentifiers
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+      NoteRecorder.stopForTermination()
       Library.autosaveAllWindows()
     }
   }
@@ -84,10 +85,11 @@ struct NoteView: View {
   @State private var showingTables = false
   @State private var tables: [[[String]]] = []
   @StateObject private var recorder = NoteRecorder()
+  @State private var editingAudioLinks: [NoteLink] = []
   private var recordings: [String] {
-    let saved = links.isEmpty && dirty ? library.index.links[path] ?? [] : links
+    let current = links.isEmpty && dirty ? editingAudioLinks : links
     var seen = Set<String>()
-    return saved.filter(\.embed).compactMap { library.index.target($0, from: path) }
+    return current.filter(\.embed).compactMap { library.index.target($0, from: path) }
       .filter { VaultIndex.isAudio($0) && seen.insert($0).inserted }
   }
   private var images: [String] {
@@ -119,8 +121,11 @@ struct NoteView: View {
           else { throw VaultIssue("Wait for the note to finish loading, then retry.") }
           let asset = try disk.addMedia(data, beside: path, audio: true)
           library.index.addAsset(asset)
-          editor.insert("![[" + (asset as NSString).lastPathComponent + "]]")
-          flushAutosave()
+          let embed = "![[" + (asset as NSString).lastPathComponent + "]]"
+          if !bodyText.contains(embed) { editor.insert(embed) }
+          guard bodyText.contains(embed), library.autosave() else {
+            throw VaultIssue("Couldn’t save the recording link. Retry insertion or keep it for later.")
+          }
         }
       }
       if !recordings.isEmpty || (mode == .formatted && !images.isEmpty) { attachments }
@@ -185,9 +190,17 @@ struct NoteView: View {
       }
     }
     .sheet(isPresented: $showingTables) { TableViewer(tables: tables) }
+    .task(id: bodyText) {
+      guard dirty else { editingAudioLinks = links.filter(\.embed); return }
+      let updated = await Task.detached(priority: .userInitiated) { [bodyText] in
+        VaultIndex.audioLinks(in: bodyText)
+      }.value
+      if !Task.isCancelled { editingAudioLinks = updated }
+    }
     .task(id: liveTaskID) { await collaborate() }
     .onAppear {
       if original == nil { read() }
+      recorder.recover(disk, path: path)
       library.composer = editor
       editor.view.pasteImage = paste
       editor.view.activate = activate
@@ -210,7 +223,7 @@ struct NoteView: View {
     }
     .onChange(of: scenePhase) { _, phase in if phase != .active { flushAutosave() } }
     .onDisappear {
-      recorder.cancel()
+      recorder.leave()
       library.recording = false
       library.noteSheetOpen = false
       flushAutosave()
@@ -498,7 +511,7 @@ struct NoteView: View {
       }.disabled(busy || syncPending || original == nil)
       Button("Rename or move…", systemImage: "folder") { library.action = .move }
         .disabled(dirty || library.locked)
-      Button("Record audio", systemImage: "mic") { recorder.start() }
+      Button("Record audio", systemImage: "mic") { recorder.start(disk, path: path) }
         .disabled(recorder.active || busy || syncPending || library.loading || original == nil)
       Button("Paste image", systemImage: "photo") {
         if let bytes = CairnTextView.clipboardImage() {

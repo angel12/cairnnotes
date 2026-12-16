@@ -1,3 +1,4 @@
+import AVFoundation
 import PDFKit
 import XCTest
 
@@ -21,6 +22,101 @@ final class InkVaultTests: XCTestCase {
     return disk
   }
 
+  private func makeClip(at url: URL) throws {
+    let file = try AVAudioFile(
+      forWriting: url,
+      settings: [
+        AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 44100,
+        AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 64000,
+      ])
+    let buffer = try XCTUnwrap(
+      AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 4410))
+    buffer.frameLength = 4410
+    let samples = try XCTUnwrap(buffer.floatChannelData)
+    samples[0].initialize(repeating: 0, count: 4410)
+    try file.write(from: buffer)
+  }
+
+  @MainActor func testFailedRecordingRecoversAcrossWindowsAndRetriesWithoutDuplicates() throws {
+    let disk = try vault()
+    let url = try disk.recordingDraft(summary, create: true)
+    try makeClip(at: url)
+    let first = NoteRecorder()
+    first.recover(disk, path: summary)
+    XCTAssertTrue(first.canRetry)
+    let second = NoteRecorder()
+    second.recover(disk, path: summary)
+    XCTAssertFalse(second.active)
+    var installed: String?
+    first.finish { data in
+      installed = try disk.addMedia(data, beside: summary, audio: true)
+      throw VaultIssue("Note is busy")
+    }
+    XCTAssertEqual(first.issue, "Note is busy")
+    XCTAssertTrue(first.canRetry)
+    NoteRecorder.stopForTermination()
+    XCTAssertFalse(first.active)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+    let move = try VaultIndex(disk).plan(from: summary, to: "Notes/Renamed.md")
+    XCTAssertThrowsError(try disk.move(move))
+    XCTAssertThrowsError(try disk.trash(summary))
+    second.recover(disk, path: drawing)
+    XCTAssertFalse(second.active)
+    second.recover(disk, path: summary)
+    XCTAssertTrue(second.active)
+    second.finish { data in
+      let retried = try disk.addMedia(data, beside: summary, audio: true)
+      XCTAssertEqual(retried, installed)
+      XCTAssertEqual(try disk.file(retried).read(), data)
+    }
+    XCTAssertNil(second.issue)
+    XCTAssertFalse(second.active)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    XCTAssertNoThrow(try disk.move(move))
+  }
+
+  @MainActor func testInvalidClipStaysRecoverableUntilExplicitCancel() throws {
+    let disk = try vault()
+    let url = try disk.recordingDraft(drawing, create: true)
+    try Data([1, 2]).write(to: url)
+    let recorder = NoteRecorder()
+    recorder.recover(disk, path: drawing)
+    recorder.finish { _ in XCTFail("Invalid audio should not be attached") }
+    XCTAssertNotNil(recorder.issue)
+    XCTAssertTrue(recorder.canRetry)
+    recorder.cancel()
+    XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    XCTAssertFalse(recorder.active)
+  }
+
+  func testAudioLinksFollowUnsavedText() {
+    XCTAssertEqual(VaultIndex.audioLinks(in: "![[First.m4a]]").map(\.target), ["First.m4a"])
+    XCTAssertTrue(VaultIndex.audioLinks(in: "[[First.m4a]] ![[Image.jpg]]").isEmpty)
+    XCTAssertEqual(
+      VaultIndex.audioLinks(in: "typing ![[Second.M4A]]").map(\.target), ["Second.M4A"])
+  }
+
+  @MainActor func testPDFExportsWithMissingCorruptAndOversizedImages() async throws {
+    let disk = try vault()
+    try disk.create("Field/Bad.jpg", data: Data([1, 2]))
+    try disk.create("Field/Large.jpg", data: Data(count: InkDocument.byteLimit + 1))
+    let index = try VaultIndex(disk)
+    let oversized = await NotePhoto.load(disk, path: "Field/Large.jpg")
+    XCTAssertNil(oversized)
+    var page = InkDocument.Page.blank()
+    for (i, name) in ["Bad.jpg", "Large.jpg", "Missing.jpg"].enumerated() {
+      page.boxes.append(
+        .init(
+          id: UUID().uuidString, text: "![[" + name + "]]", markdown: true,
+          x: 10, y: Double(i * 100), width: 300, height: 80, fontSize: 18))
+    }
+    let pdf = try await InkPDF(
+      document: InkDocument(pages: [page, .blank()]), index: index,
+      path: drawing, disk: disk)
+    XCTAssertEqual(pdf.skippedPhotos, ["Field/Bad.jpg", "Field/Large.jpg", "Missing.jpg"])
+    XCTAssertEqual(PDFDocument(data: pdf.data)?.pageCount, 2)
+  }
+
   @MainActor func testMediaEmbedsSurviveDrawingAndMarkdownReload() async throws {
     let disk = try vault()
     let audio = try disk.addMedia(Data([1, 2, 3]), beside: drawing, audio: true)
@@ -30,7 +126,7 @@ final class InkVaultTests: XCTestCase {
           "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
       ))
     let (jpeg, size) = try NotePhoto.prepare(png)
-    XCTAssertEqual(size, CGSize(width: 320, height: 320))
+    XCTAssertEqual(size, CGSize(width: 1, height: 1))
     let photo = try disk.addMedia(jpeg, beside: drawing, audio: false)
     var page = InkDocument.Page.blank()
     for asset in [audio, photo] {
@@ -56,6 +152,7 @@ final class InkVaultTests: XCTestCase {
     XCTAssertNil(mixed.media(in: index, from: source))
     let pdf = try await InkPDF(document: doc, index: index, path: source, disk: disk)
     XCTAssertEqual(PDFDocument(data: pdf.data)?.pageCount, 1)
+    XCTAssertTrue(pdf.skippedPhotos.isEmpty)
     XCTAssertThrowsError(try disk.addMedia(Data(), beside: source, audio: true))
   }
 

@@ -234,7 +234,7 @@
           Group {
             if let target = box.media(in: index, from: session.path) {
               if VaultIndex.isImage(target) {
-                LocalImage(disk: session.disk, path: target)
+                InkPhoto(disk: session.disk, path: target)
               } else {
                 Label("Recording", systemImage: "waveform")
               }
