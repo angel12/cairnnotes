@@ -74,6 +74,10 @@ def run(root):
         native(url, "signin", expected=403, origin="https://evil.example", **member)
         native(url, "signin", expected=403, marker="0", **member)
         native(url, "signin", expected=401, email=member["email"], password="x" * 16)
+        # Known and unknown emails answer alike, including short or missing passwords.
+        for fields, status in [({}, 400), ({"password": "abc"}, 401)]:
+            for email in [member["email"], "nobody@example.org"]:
+                native(url, "signin", expected=status, email=email, **fields)
         native(url, "me", expected=401)
 
         first = native(url, "signin", label="Reader iPhone", platform="iOS", **member)
