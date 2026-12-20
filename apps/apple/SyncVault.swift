@@ -511,10 +511,10 @@ actor VaultSync {
   // revision before considering any later edits or issuing another publish.
   private var pendingDrawing: (parent: UUID, drawing: Drawing)?
   // The drawing version this device's archive was current with when it last
-  // pulled or published, cleared whenever an exchange fails. A save from that
-  // version skips its leading pull. That is safe because the anchored part
-  // upload and the conditional publish reject a stale base, and the retry
-  // after that refreshes first.
+  // pulled or published. Each exchange clears it and only a successful one
+  // sets it again. A save from that version skips its leading pull. That is
+  // safe because the anchored part upload and the conditional publish reject
+  // a stale base, and the retry after that refreshes first.
   private var drawingCurrent: UUID?
   typealias DrawingInstaller = @Sendable (Drawing, NoteFile, Data) throws -> Void
 

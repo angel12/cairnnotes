@@ -274,6 +274,9 @@ struct SyncArchive: Sendable {
     let hashes = try await upload(encoder.encode(entries), batch: &batch)
     try await flush(&batch)
     guard history.last?.id == parent else { throw SyncFault.historyChanged }
+    // The conditional publish expects the transport's last record. A failed
+    // refresh can leave this index behind it, and the parent would be stale.
+    guard indexed == (await transport.received) else { throw SyncFault.historyChanged }
     try await transport.stagePart(nil)
     var version = SyncVersion(id: id, date: Date(), parent: parent, manifest: hashes)
     version.inkFile = inkFile
