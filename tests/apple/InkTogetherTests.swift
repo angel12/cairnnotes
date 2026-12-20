@@ -559,7 +559,7 @@ final class InkTogetherTests: XCTestCase {
       let env = ProcessInfo.processInfo.environment
       let config = (env["CAIRN_TEST_PAIR"] ?? "").components(separatedBy: ":")
       let ink = (env["CAIRN_INK_PAIR"] ?? "").components(separatedBy: ":")
-      guard config.count >= 4, ink.count == 4 else { throw XCTSkip("Use scripts/roundtrip.sh") }
+      guard config.count >= 4, ink.count >= 4 else { throw XCTSkip("Use scripts/roundtrip.sh") }
       let pair = SyncPair(
         server: try XCTUnwrap(URL(string: "http://127.0.0.1:" + config[0])),
         share: ink[2], token: ink[3], key: Data(SHA256.hash(data: Data(config[3].utf8))))

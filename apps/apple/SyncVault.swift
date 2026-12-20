@@ -510,11 +510,12 @@ actor VaultSync {
   // A remote commit is immutable. If installation fails, finish that exact
   // revision before considering any later edits or issuing another publish.
   private var pendingDrawing: (parent: UUID, drawing: Drawing)?
-  // The drawing version this device's archive was current with when it last
-  // pulled or published. Each exchange clears it and only a successful one
-  // sets it again. A save from that version skips its leading pull. That is
-  // safe because the anchored part upload and the conditional publish reject
-  // a stale base, and the retry after that refreshes first.
+  // The drawing version this device's archive was current with after its
+  // last join or exchange. An exchange clears it once it holds the lock, and
+  // a missing value only costs a pull. A save from that version skips its
+  // leading pull. If a peer committed meanwhile, the parts land out of
+  // sequence and flush pulls and rejects the stale parent, or the conditional
+  // publish fails. Either becomes busy, and the retry pulls first.
   private var drawingCurrent: UUID?
   typealias DrawingInstaller = @Sendable (Drawing, NoteFile, Data) throws -> Void
 
@@ -571,7 +572,9 @@ actor VaultSync {
   ) async throws -> Drawing {
     let lock = try acquire()
     defer { Darwin.close(lock) }
-    let known = drawingCurrent == prior.version && !peerCommitted && pendingDrawing == nil
+    let caughtUp = await archive.isCurrent
+    let known =
+      caughtUp && drawingCurrent == prior.version && !peerCommitted && pendingDrawing == nil
     drawingCurrent = nil
     try await archive.transport.checkOwnership()
     if changes == nil || !known { try await refresh() }

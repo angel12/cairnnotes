@@ -40,6 +40,10 @@ struct SyncArchive: Sendable {
 
   mutating func refresh() async throws { try await refresh(pulling: true) }
 
+  /// Whether every record in the local log is indexed. A refresh that fails
+  /// partway can leave the log ahead of this index.
+  var isCurrent: Bool { get async { indexed == (await transport.received) } }
+
   private mutating func refresh(pulling: Bool) async throws {
     let end = await transport.received
     if indexed == 0, end > 0, let data = await transport.loadIndex(at: end),
@@ -276,7 +280,8 @@ struct SyncArchive: Sendable {
     guard history.last?.id == parent else { throw SyncFault.historyChanged }
     // The conditional publish expects the transport's last record. A failed
     // refresh can leave this index behind it, and the parent would be stale.
-    guard indexed == (await transport.received) else { throw SyncFault.historyChanged }
+    // An upload catches that in flush; this also covers a save with no new parts.
+    guard await isCurrent else { throw SyncFault.historyChanged }
     try await transport.stagePart(nil)
     var version = SyncVersion(id: id, date: Date(), parent: parent, manifest: hashes)
     version.inkFile = inkFile
