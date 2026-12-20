@@ -282,8 +282,8 @@ private final class InkCheckpoint: @unchecked Sendable {
   }
 
   // A box ends a stroke-only preview. Keep it out of the live session until both
-  // the checkpoint and the recording have been installed successfully.
-  func installRecording(_ clip: RecordingClip, makeBox: (String) throws -> InkDocument.Box) throws
+  // the checkpoint and the attachment have been installed successfully.
+  func installMedia(_ clip: NoteAttachment, makeBox: (String) throws -> InkDocument.Box) throws
     -> String
   {
     guard !saving, together == nil else { throw InkError.unsupported }

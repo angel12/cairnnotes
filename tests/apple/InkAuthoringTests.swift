@@ -408,7 +408,8 @@ final class InkAuthoringTests: XCTestCase {
     @MainActor func testAudioHitTargetUsesFullBoxHeight() throws {
       let disk = try vault()
       let session = try editor(disk)
-      let target = try disk.addMedia(Data([1]), beside: path, audio: true)
+      let target = "Field notes/Recording.m4a"
+      try disk.create(target, data: Data([1]))
       let embed = "![[" + (target as NSString).lastPathComponent + "]]"
       XCTAssertTrue(session.edit {
         $0.page.boxes.append(.init(id: "audio", text: embed, markdown: true,

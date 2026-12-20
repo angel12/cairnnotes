@@ -50,10 +50,10 @@ final class InkVaultTests: XCTestCase {
       let before = session.current.document
       let url = try disk.recordingDraft(drawing, create: true)
       try makeClip(at: url)
-      let clip = try RecordingClip(draft: url)
-      let conflict = "Field/Recording-" + clip.id + ".m4a"
+      let clip = try NoteAttachment(draft: url)
+      let conflict = "Field/" + clip.name
       XCTAssertThrowsError(
-        try session.installRecording(clip) { embed in
+        try session.installMedia(clip) { embed in
           // Simulate an external file arriving after staging, so the final rename fails.
           try disk.create(conflict, data: Data([42]))
           return .init(
@@ -107,18 +107,18 @@ final class InkVaultTests: XCTestCase {
     XCTAssertTrue(b.canRetry)
     b.cancel()
     XCTAssertThrowsError(try disk.requireNoRecording(drawing))
-    let clip = try RecordingClip(draft: disk.recordingDraft(drawing))
+    let clip = try NoteAttachment(draft: disk.recordingDraft(drawing))
     let bytes = try disk.file(drawing).read()
     let session = InkSession(
       disk: disk, path: drawing, bytes: bytes,
       document: try InkDocument.read(bytes), index: 0)
     let initial = session.current.document
-    let asset = try session.installRecording(clip) { embed in
+    let asset = try session.installMedia(clip) { embed in
       .init(
         id: "audio", text: embed, markdown: true, x: 0, y: 0, width: 210, height: 44, fontSize: 18)
     }
     XCTAssertEqual(try disk.file(asset).read(), clip.data)
-    XCTAssertEqual(try session.installRecording(clip) { _ in throw InkError.invalid }, asset)
+    XCTAssertEqual(try session.installMedia(clip) { _ in throw InkError.invalid }, asset)
     session.undo()
     XCTAssertEqual(session.current.document, initial)
     try session.discard()
@@ -216,7 +216,7 @@ final class InkVaultTests: XCTestCase {
     let disk = try vault()
     let url = try disk.recordingDraft(drawing, create: true)
     try makeClip(at: url)
-    let clip = try RecordingClip(draft: url)
+    let clip = try NoteAttachment(draft: url)
     let asset = try clip.install(in: disk, beside: drawing) { _ in }
     XCTAssertThrowsError(
       try clip.install(in: disk, beside: drawing) { _ in
@@ -228,7 +228,7 @@ final class InkVaultTests: XCTestCase {
     XCTAssertEqual(try disk.file(asset).read(), clip.data)
     let next = try disk.recordingDraft(drawing, create: true)
     try clip.data.write(to: next)
-    let other = try RecordingClip(draft: next)
+    let other = try NoteAttachment(draft: next)
     XCTAssertNotEqual(try other.install(in: disk, beside: drawing) { _ in }, asset)
     XCTAssertEqual(try VaultIndex(disk).assets.filter(VaultIndex.isAudio).count, 2)
   }
@@ -248,6 +248,8 @@ final class InkVaultTests: XCTestCase {
   }
 
   func testAudioLinksFollowUnsavedText() {
+    XCTAssertTrue(VaultIndex.audioLinks(in: "```\n![[First.m4a]]\n```").isEmpty)
+    XCTAssertEqual(VaultIndex.audioLinks(in: "🎙 ![[First.m4a]]").first?.start, 3)
     XCTAssertEqual(VaultIndex.audioLinks(in: "![[First.m4a]]").map(\.target), ["First.m4a"])
     XCTAssertTrue(VaultIndex.audioLinks(in: "[[First.m4a]] ![[Image.jpg]]").isEmpty)
     XCTAssertEqual(
@@ -277,7 +279,8 @@ final class InkVaultTests: XCTestCase {
 
   @MainActor func testMediaEmbedsSurviveDrawingAndMarkdownReload() async throws {
     let disk = try vault()
-    let audio = try disk.addMedia(Data([1, 2, 3]), beside: drawing, audio: true)
+    let audio = "Field/Recording.m4a"
+    try disk.create(audio, data: Data([1, 2, 3]))
     let png = try XCTUnwrap(
       Data(
         base64Encoded:
@@ -285,7 +288,17 @@ final class InkVaultTests: XCTestCase {
       ))
     let (jpeg, size) = try NotePhoto.prepare(png)
     XCTAssertEqual(size, CGSize(width: 1, height: 1))
-    let photo = try disk.addMedia(jpeg, beside: drawing, audio: false)
+    let attachment = try NoteAttachment(photo: jpeg)
+    let bytes = try disk.file(drawing).read()
+    let session = InkSession(
+      disk: disk, path: drawing, bytes: bytes, document: try InkDocument.read(bytes), index: 0)
+    XCTAssertThrowsError(try session.installMedia(attachment) { embed in
+      .init(id: "", text: embed, x: 0, y: 0, width: 1, height: 1, fontSize: 18)
+    })
+    XCTAssertFalse(try VaultIndex(disk).assets.contains("Field/" + attachment.name))
+    let photo = try session.installMedia(attachment) { embed in
+      .init(id: "photo", text: embed, markdown: true, x: 0, y: 0, width: 1, height: 1, fontSize: 18)
+    }
     var page = InkDocument.Page.blank()
     for asset in [audio, photo] {
       XCTAssertTrue(asset.hasPrefix("Field/"))
@@ -311,7 +324,7 @@ final class InkVaultTests: XCTestCase {
     let pdf = try await InkPDF(document: doc, index: index, path: source, disk: disk)
     XCTAssertEqual(PDFDocument(data: pdf.data)?.pageCount, 1)
     XCTAssertTrue(pdf.skippedPhotos.isEmpty)
-    XCTAssertThrowsError(try disk.addMedia(Data(), beside: source, audio: true))
+    XCTAssertThrowsError(try NoteAttachment(photo: Data()))
   }
 
   func testInterruptedDrawingInstallRecognizesOnlyTheTwoExpectedBases() throws {
@@ -466,6 +479,20 @@ final class InkVaultTests: XCTestCase {
     XCTAssertEqual(try disk.file(summary).read(), plan.changes.first?.before)
     XCTAssertEqual(try disk.file(plan.to).read(), replacement)
     XCTAssertFalse(fm.fileExists(atPath: journal.path))
+  }
+
+  func testPendingRecordingBlocksSyncBeforeAnyWrites() throws {
+    let disk = try vault()
+    let folder = try SyncFolder(root: disk.root, folder: "")
+    let current = try folder.scan()
+    let original = current.map { SyncRevision(fileID: UUID(), path: $0.key, bytes: $0.value) }
+    let plan = try SyncPlan.make(
+      base: original, remote: [], local: current, parent: UUID(), deleteMissing: false)
+    let draft = try folder.vault.recordingDraft(summary, create: true)
+    defer { try? FileManager.default.removeItem(at: draft) }
+    try Data([1]).write(to: draft)
+    XCTAssertThrowsError(try folder.install(plan, openPath: drawing) { XCTFail("Started writing") })
+    XCTAssertEqual(try folder.scan(), current)
   }
 
   func testInterruptedSyncKeepsLateDrawing() throws {

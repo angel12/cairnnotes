@@ -349,6 +349,9 @@ struct SyncFolder: Sendable {
       throw NoteError.changed
     }
     try checkDestinations(plan.result)
+    for path in plan.local.keys where output[path] == nil {
+      try vault.requireNoRecording(folder.isEmpty ? path : folder + "/" + path)
+    }
     try beforeWrite()
     var wroteFiles = false
     var handled: String?

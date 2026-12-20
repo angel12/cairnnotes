@@ -182,6 +182,7 @@ struct NoteView: View {
     .task(id: bodyText) {
       guard dirty else { editingAudioLinks = links.filter(\.embed); return }
       guard bodyText.utf8.count > 32_000 else { return }
+      do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
       let updated = await Task.detached(priority: .userInitiated) { [bodyText] in
         VaultIndex.audioLinks(in: bodyText)
       }.value
@@ -715,7 +716,7 @@ struct NoteView: View {
     library.navigate(target, fragment: link.fragment)
   }
 
-  private func insertRecording(_ clip: RecordingClip) throws {
+  private func insertRecording(_ clip: NoteAttachment) throws {
     guard library.root == root, library.selection == path, !busy, !syncPending, original != nil
     else { throw VaultIssue("Wait for the note to finish loading, then retry.") }
     editor.commitComposition()
@@ -724,11 +725,22 @@ struct NoteView: View {
     var added: String?
     do {
       let asset = try clip.install(in: disk, beside: path) { embed in
-        if !bodyText.contains(embed) {
+        if !VaultIndex.audioLinks(in: bodyText).contains(where: { $0.target == clip.name }) {
+          guard selection.location != NSNotFound, NSMaxRange(selection) <= previous.length else {
+            throw VaultIssue("Select an insertion point and retry.")
+          }
+          let proposed = previous.replacingCharacters(in: selection, with: embed)
+          guard VaultIndex.audioLinks(in: proposed).contains(where: {
+            $0.target == clip.name && $0.start == selection.location
+          }) else {
+            throw VaultIssue("Move the cursor to regular Markdown text and retry the recording.")
+          }
           editor.insert(embed)
           added = embed
         }
-        guard bodyText.contains(embed), library.autosave() else {
+        guard VaultIndex.audioLinks(in: bodyText).contains(where: { $0.target == clip.name }),
+          library.autosave()
+        else {
           throw VaultIssue("Couldn’t save the recording link. Retry insertion or keep it for later.")
         }
       }
@@ -736,8 +748,8 @@ struct NoteView: View {
     } catch {
       // Undo only this insertion, preserving a selection it replaced and any merged edits.
       if let added, selection.location != NSNotFound, NSMaxRange(selection) <= previous.length {
-        let range = (bodyText as NSString).range(of: added)
-        if range.location != NSNotFound {
+        let range = NSRange(location: selection.location, length: added.utf16.count)
+        if NSMaxRange(range) <= bodyText.utf16.count, (bodyText as NSString).substring(with: range) == added {
           editor.insert(previous.substring(with: selection), at: range)
           editor.liveSelection = selection
           flushAutosave()
@@ -871,7 +883,7 @@ struct NoteView: View {
   }
 
   func save() {
-    guard dirty, library.root == root, library.selection == path, !library.locked else { return }
+    guard dirty, library.root == root, library.selection == path, !busy, !library.loading else { return }
     if library.installingRename == path {
       library.autosave()
       return

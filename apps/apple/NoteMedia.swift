@@ -4,22 +4,17 @@ import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
-extension VaultDisk {
-  func addMedia(_ data: Data, beside path: String, audio: Bool) throws -> String {
-    guard !data.isEmpty, data.count <= InkDocument.byteLimit else {
-      throw VaultIssue("Attachments must contain data and fit within 16 MiB.")
-    }
-    let name = (audio ? "Recording-" : "Photo-") + UUID().uuidString + (audio ? ".m4a" : ".jpg")
-    let relative = ((path as NSString).deletingLastPathComponent as NSString)
-      .appendingPathComponent(name)
-    try installNew(relative, data: data)
-    return relative
-  }
-}
-
-struct RecordingClip {
+struct NoteAttachment {
   let data: Data
-  let id: String
+  let name: String
+
+  init(photo: Data) throws {
+    guard !photo.isEmpty, photo.count <= InkDocument.byteLimit else {
+      throw VaultIssue("Photos must contain data and fit within 16 MiB.")
+    }
+    data = photo
+    name = "Photo-" + UUID().uuidString + ".jpg"
+  }
 
   init(draft: URL) throws {
     data = try Data(contentsOf: draft, options: .mappedIfSafe)
@@ -30,9 +25,10 @@ struct RecordingClip {
       throw VaultIssue("Recording is empty.")
     }
     // Older drafts used a content-based filename in the vault.
-    id =
+    let id =
       UUID(uuidString: draft.deletingPathExtension().pathExtension)?.uuidString
       ?? VaultDisk.digest(data)
+    name = "Recording-" + id + ".m4a"
   }
 
   // Stage the bytes under a hidden name until the note or drawing draft accepts the embed.
@@ -40,7 +36,6 @@ struct RecordingClip {
   func install(in disk: VaultDisk, beside path: String, persist: (String) throws -> Void) throws
     -> String
   {
-    let name = "Recording-" + id + ".m4a"
     let relative = ((path as NSString).deletingLastPathComponent as NSString)
       .appendingPathComponent(name)
     let embed = "![[" + name + "]]"
@@ -49,7 +44,7 @@ struct RecordingClip {
       guard try target.read(limit: InkDocument.byteLimit) == data else {
         throw VaultIssue(
           "Another file already uses " + relative
-            + ". Move it before retrying. Your recording is still in recovery.")
+            + ". Move it before retrying.")
       }
       try persist(embed)
     } else {
@@ -145,7 +140,7 @@ struct InkPhoto: View {
 
   func play(_ next: AVAudioPlayer) -> Bool {
     guard !recording else { return false }
-    player?.stop()
+    if player !== next { player?.stop() }
     #if os(iOS)
       let session = AVAudioSession.sharedInstance()
       do {
@@ -341,7 +336,7 @@ struct InkPhoto: View {
     leave()
   }
 
-  func finish(_ insert: (RecordingClip) throws -> Void) {
+  func finish(_ insert: (NoteAttachment) throws -> Void) {
     guard let draft else { return }
     #if os(iOS)
       let lease = DraftBackgroundTime()
@@ -350,7 +345,7 @@ struct InkPhoto: View {
     stopInput()
     completed = false
     do {
-      try insert(RecordingClip(draft: draft))
+      try insert(NoteAttachment(draft: draft))
       try FileManager.default.removeItem(at: draft)
       leave()
     } catch { issue = error.localizedDescription }
@@ -359,7 +354,7 @@ struct InkPhoto: View {
 
 struct RecordingBar: View {
   @ObservedObject var recorder: NoteRecorder
-  let insert: (RecordingClip) throws -> Void
+  let insert: (NoteAttachment) throws -> Void
   @Environment(\.scenePhase) private var phase
 
   var body: some View {

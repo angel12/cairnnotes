@@ -409,27 +409,27 @@ struct InkEditor: View {
     }.fixedSize(horizontal: false, vertical: true)
   }
 
-  private var recordingPoint: CGPoint {
-    var origin = CGPoint(x: 24, y: 24)
-    let boxes = page.boxes.compactMap { box -> CGRect? in
-      guard let target = box.media(in: library.index, from: session.path),
-        VaultIndex.isAudio(target)
-      else { return nil }
-      return CGRect(x: box.x, y: box.y, width: box.width, height: box.height)
-    }
-    for rect in boxes.sorted(by: { $0.minY < $1.minY }) {
-      if rect.intersects(CGRect(origin: origin, size: CGSize(width: 210, height: 44))) {
-        origin.y = rect.maxY + 8
+  private func recordingBox(_ embed: String) throws -> InkDocument.Box {
+    let occupied = page.boxes.map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }
+    let size = CGSize(width: 210, height: 44)
+    var point = CGPoint(x: 24, y: 24)
+    while true {
+      let box = mediaBox(embed, size: size, at: point)
+      let frame = CGRect(x: box.x, y: box.y, width: box.width, height: box.height)
+      if !occupied.contains(where: { $0.intersects(frame) }) { return box }
+      if frame.minY < page.editorBounds.maxY - frame.height {
+        point.y = frame.maxY + 8
+      } else if frame.minX < page.editorBounds.maxX - frame.width {
+        point = CGPoint(x: frame.maxX + 8, y: 24)
+      } else {
+        throw VaultIssue("Make room on this page or add a page, then retry the recording.")
       }
     }
-    return origin
   }
 
-  private func insertRecording(_ clip: RecordingClip) throws {
+  private func insertRecording(_ clip: NoteAttachment) throws {
     try SavedPair.requireInkAccess(session.disk.root, path: session.path)
-    let asset = try session.installRecording(clip) { embed in
-      mediaBox(embed, size: CGSize(width: 210, height: 44), at: recordingPoint)
-    }
+    let asset = try session.installMedia(clip, makeBox: recordingBox)
     library.index.addAsset(asset)
     mode = .text
   }
@@ -448,12 +448,11 @@ struct InkEditor: View {
     if let (data, size) = pendingPhoto {
       do {
         try SavedPair.requireInkAccess(session.disk.root, path: session.path)
-        let asset = try session.disk.addMedia(data, beside: session.path, audio: false)
+        let asset = try session.installMedia(NoteAttachment(photo: data)) { embed in
+          mediaBox(embed, size: size, at: p)
+        }
         library.index.addAsset(asset)
-        let box = mediaBox("![[" + (asset as NSString).lastPathComponent + "]]", size: size, at: p)
-        guard session.edit({ $0.page.boxes.append(box) }) else { return }
         mode = .text
-        if scene != .active { try session.flush() }
         pendingPhoto = nil
       } catch { session.issue = error.localizedDescription }
       return
