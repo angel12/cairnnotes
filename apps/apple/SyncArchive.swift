@@ -283,8 +283,10 @@ struct SyncArchive: Sendable {
     try await transport.publish(
       SyncRevision(fileID: id, path: ":snapshot", bytes: encoder.encode(version)),
       checkpoint: version.checkpoint?.base)
-    // The transport logged our accepted record, so index it without a pull.
-    try await refresh(pulling: false)
+    // The transport logged our accepted record, so a drawing save indexes it
+    // without a pull. Other commits still pull: the server records how far a
+    // device has synced only when it pulls, and retention reads that record.
+    try await refresh(pulling: inkFile == nil)
     guard history.last?.id == id else { throw SyncFault.historyChanged }
   }
 }

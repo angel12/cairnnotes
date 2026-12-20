@@ -63,6 +63,7 @@ for log in "$work/mac.log" "$work/mobile.log"; do
   grep "testPrivateExchange.*passed" "$log"
   grep "testVaultSync.*passed" "$log"
 done
+grep "testSaveFromStaleBaseRebases.*passed" "$work/mac.log"
 # Restore to a new server with fresh read-only device tokens. Each client starts
 # with an empty local cache and recovers the opposite platform's snapshot.
 kill "$private"

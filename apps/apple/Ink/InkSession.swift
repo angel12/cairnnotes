@@ -736,13 +736,20 @@ extension InkSession {
       try Task.checkCancellation()
       let peerCommitted = shared.peerCommitted
       shared.peerCommitted = false
-      let next = try await shared.engine.exchangeDrawing(
-        shared.installed, changes: changes, peerCommitted: peerCommitted
-      ) {
-        [queue, checkpointCache, disk, path] next, file, bytes in
-        try queue.sync {
-          try checkpointCache.install(next, file: file, prior: bytes, disk: disk, path: path)
+      let next: VaultSync.Drawing
+      do {
+        next = try await shared.engine.exchangeDrawing(
+          shared.installed, changes: changes, peerCommitted: peerCommitted
+        ) {
+          [queue, checkpointCache, disk, path] next, file, bytes in
+          try queue.sync {
+            try checkpointCache.install(next, file: file, prior: bytes, disk: disk, path: path)
+          }
         }
+      } catch {
+        // Keep the announcement for the retry, which may otherwise skip its pull.
+        if peerCommitted { shared.peerCommitted = true }
+        throw error
       }
       if next.version == shared.installed.version && changes == nil { return }
       shared.awaitingCanvas = next
@@ -883,7 +890,14 @@ extension InkSession {
         return
       }
       if together?.awaitingCanvas != nil { try await exchangeTogether() }
-      if dirty { try await exchangeTogether() }
+      if dirty {
+        do {
+          try await exchangeTogether()
+        } catch SyncFault.busy {
+          // A save from an outdated version is rejected. The retry pulls first.
+          try await exchangeTogether()
+        }
+      }
       guard !dirty else { throw SyncFault.busy }
     } catch {
       closingTogether = false
