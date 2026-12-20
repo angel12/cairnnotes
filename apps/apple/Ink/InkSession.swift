@@ -228,6 +228,9 @@ private final class InkCheckpoint: @unchecked Sendable {
   private var redoStack: [State] = []
   let together: InkTogether?
   private var exchanging = false
+  // Local edits and peers' commits wake the Draw together loop early.
+  private var nap: (id: UUID, wake: CheckedContinuation<Void, Never>)?
+  private var kicked = false
   @Published private(set) var closingTogether = false
   var canUndo: Bool { together?.contributions.canUndo ?? !undoStack.isEmpty }
   var canRedo: Bool { together?.contributions.canRedo ?? !redoStack.isEmpty }
@@ -287,10 +290,13 @@ private final class InkCheckpoint: @unchecked Sendable {
       issue = error.localizedDescription
       return false
     }
+    var added: ArraySlice<InkDocument.Stroke> = []
     if let together {
       do {
         try together.contributions.record(
           from: current.document, to: candidate.document, index: current.index)
+        added = candidate.document.pages[current.index].strokes
+          .dropFirst(current.page.strokes.count)
       } catch {
         issue =
           "Draw together supports new pen and marker strokes. Use Undo to remove your own strokes."
@@ -302,6 +308,9 @@ private final class InkCheckpoint: @unchecked Sendable {
     if undoStack.count > 50 { undoStack.removeFirst() }
     redoStack.removeAll()
     current = candidate
+    if let together, !added.isEmpty {
+      together.presence.share(Array(added), page: current.page.id)
+    }
     changed(resetCanvas)
     return true
   }
@@ -470,6 +479,7 @@ private final class InkCheckpoint: @unchecked Sendable {
     status = "Unsaved"
     if let together {
       previewStatus = together.paused ? "Sharing paused · Local changes" : "Changes pending"
+      kickTogether()
     }
     cancel()
     if protected {
@@ -668,6 +678,8 @@ private final class InkCheckpoint: @unchecked Sendable {
     self.engine = engine
     self.installed = installed
     self.generation = generation
+    presence.reconcile(
+      current: installed.document, installed: installed.document, version: installed.version)
   }
 }
 
@@ -692,6 +704,8 @@ extension InkSession {
       }
       shared.contributions = next
       current = State(document: result, index: index)
+      shared.presence.reconcile(
+        current: result, installed: shared.installed.document, version: shared.installed.version)
       changed(true, protected: protectNow)
     } catch { issue = error.localizedDescription }
   }
@@ -752,6 +766,8 @@ extension InkSession {
     shared.installed = received
     shared.awaitingCanvas = nil
     current = State(document: integrated, index: previousIndex)
+    shared.presence.reconcile(
+      current: integrated, installed: received.document, version: received.version)
     if integrated != received.document {
       changed(needsRender)
     } else {
@@ -765,13 +781,56 @@ extension InkSession {
     }
   }
 
+  /// Wake the Draw together loop now instead of at its next idle poll.
+  func kickTogether() {
+    if let nap {
+      self.nap = nil
+      nap.wake.resume()
+    } else {
+      kicked = true
+    }
+  }
+
+  private func endNap(_ id: UUID) {
+    guard let nap, nap.id == id else { return }
+    self.nap = nil
+    nap.wake.resume()
+  }
+
+  /// Sleep until the idle poll interval passes, a kick arrives or the task ends.
+  private func napTogether(_ duration: Duration) async {
+    if kicked {
+      kicked = false
+      return
+    }
+    // A replaced loop must never be left suspended.
+    if let stale = nap {
+      nap = nil
+      stale.wake.resume()
+    }
+    let id = UUID()
+    let timer = Task { [weak self] in
+      try? await Task.sleep(for: duration)
+      self?.endNap(id)
+    }
+    await withTaskCancellationHandler {
+      await withCheckedContinuation { nap = (id, $0) }
+    } onCancel: {
+      timer.cancel()
+    }
+    timer.cancel()
+  }
+
   func runTogether() async {
     guard let together else { return }
     together.paused = false
     previewStatus = "Drawing together"
+    together.presence.onRemoteCommit = { [weak self] in self?.kickTogether() }
     while !Task.isCancelled {
-      if closingTogether {
-        do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+      // Exchanges wait for the pen to lift. Check often so a short pause
+      // between strokes is enough, without consuming a pending kick.
+      if closingTogether || gestureStart != nil {
+        do { try await Task.sleep(for: .milliseconds(closingTogether ? 100 : 32)) } catch { return }
         continue
       }
       do {
@@ -784,6 +843,7 @@ extension InkSession {
         do { try await Task.sleep(for: .seconds(2)) } catch { return }
       } catch is URLError {
         previewStatus = "Offline · Retrying"
+        do { try await Task.sleep(for: .seconds(1)) } catch { return }
       } catch {
         guard !Task.isCancelled else { return }
         together.paused = true
@@ -791,7 +851,7 @@ extension InkSession {
         issue = error.localizedDescription
         return
       }
-      do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+      await napTogether(.milliseconds(450))
     }
   }
 

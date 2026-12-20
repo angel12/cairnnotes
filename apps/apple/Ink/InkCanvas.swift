@@ -122,6 +122,33 @@ enum InkMode: String, CaseIterable {
       }
       private var previous = PKDrawing()
       private var installed: UUID?
+      private var repaint: DispatchWorkItem?
+
+      /// When the canvas opens, PencilKit's first render can leave tiles stale
+      /// if another participant's stroke replaces the drawing while it runs,
+      /// so part of the page stays blank until the canvas reopens. Clearing
+      /// and reinstalling dirties every stroke's bounds, so the next render
+      /// covers those tiles. Once that render settles replacements draw
+      /// correctly, so later ones skip this and avoid a one-frame flash.
+      private var settledAfter: TimeInterval = 0
+      private static let settling: TimeInterval = 2
+      private func scheduleRepaint(_ revision: UUID) {
+        guard ProcessInfo.processInfo.systemUptime < settledAfter else { return }
+        repaint?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+          guard let self, self.installed == revision, self.canvas.drawing == self.previous
+          else { return }
+          switch self.canvas.drawingGestureRecognizer.state {
+          case .began, .changed: return
+          default: break
+          }
+          let drawing = self.previous
+          self.install(PKDrawing())
+          self.install(drawing)
+        }
+        repaint = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+      }
       private var pageID: String?
       private var workspace = CGRect.zero
       private var moving: String?
@@ -183,6 +210,9 @@ enum InkMode: String, CaseIterable {
           let center = CGPoint(
             x: (canvas.contentOffset.x + canvas.bounds.width / 2) / oldZoom + workspace.minX,
             y: (canvas.contentOffset.y + canvas.bounds.height / 2) / oldZoom + workspace.minY)
+          if !samePage || canvas.frame.isEmpty {
+            settledAfter = ProcessInfo.processInfo.systemUptime + Self.settling
+          }
           pageID = page.id
           workspace = page.editorBounds
           paper.frame = rect
@@ -236,9 +266,11 @@ enum InkMode: String, CaseIterable {
                 translated.transform[5] -= page.editorBounds.minY
                 return try translated.pencilStroke()
               })
+            let replacing = installed != nil && pageID == page.id
             installed = value.revision
             install(next)
             setNeedsLayout()
+            if replacing && value.session.together != nil { scheduleRepaint(value.revision) }
           } catch {
             DispatchQueue.main.async {
               value.session.issue = "Cannot load the strokes on this page."

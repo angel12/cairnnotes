@@ -106,6 +106,97 @@ final class InkTogetherTests: XCTestCase {
     XCTAssertTrue(writer.local.points.isEmpty)
   }
 
+  @MainActor func testFinishedStrokePreviewsBridgeTheCommit() throws {
+    let points = [CGPoint(x: 1, y: 2), CGPoint(x: 1.125, y: 2.5), CGPoint(x: 900, y: -50)]
+    let encoded = InkStrokePreview.encode(points)
+    XCTAssertEqual(encoded.count, 16)
+    XCTAssertEqual(
+      InkStrokePreview(id: "a", page: "p", marker: false, rgba: [0, 0, 0, 255], width: 2,
+        points: encoded).decoded(), points)
+
+    let pair = SyncPair(
+      server: URL(string: "http://127.0.0.1:1")!, share: String(repeating: "a", count: 32),
+      token: String(repeating: "b", count: 64), key: Data(repeating: 42, count: 32))
+    let file = UUID()
+    let writer = try InkPresence(pair: pair, file: file, name: "Writer")
+    let reader = try InkPresence(pair: pair, file: file, name: "Reader")
+    let fixture = try InkExperiment.document(InkExperiment.drawing()).pages[0].strokes
+    let saved = InkDocument(pages: [.blank()])
+    let page = saved.pages[0]
+    var first = saved
+    first.pages[0].strokes.append(fixture[0])
+    let v1 = UUID()
+    writer.reconcile(current: saved, installed: saved, version: v1)
+    reader.reconcile(current: saved, installed: saved, version: v1)
+    writer.move(CGPoint(x: 5, y: 5), on: page, marker: false, contact: false)
+    var commits = 0
+    reader.onRemoteCommit = { commits += 1 }
+    var sequence = 0
+    func send() throws {
+      sequence += 1
+      var packet = writer.local
+      packet.sequence = sequence
+      reader.receive([try writer.sealFitting(packet)], pages: saved.pages)
+    }
+
+    writer.share([fixture[0]], page: page.id)
+    writer.reconcile(current: first, installed: saved, version: v1)
+    XCTAssertEqual(writer.local.strokes?.map(\.id), [fixture[0].id])
+    try send()
+    XCTAssertEqual(reader.previews.map(\.id), [fixture[0].id])
+    XCTAssertNil(reader.peers.first?.strokes)
+    XCTAssertEqual(commits, 0)
+
+    // The writer's commit drops the preview from its packet before this
+    // reader has fetched it. The ink stays until the reader installs it.
+    let v2 = UUID()
+    writer.reconcile(current: first, installed: first, version: v2)
+    XCTAssertNil(writer.local.strokes)
+    try send()
+    XCTAssertEqual(commits, 1)
+    XCTAssertEqual(reader.previews.map(\.id), [fixture[0].id])
+    // A slow fetch keeps the ink. Only the safety limit retires it unseen.
+    reader.expire(now: .now + .seconds(5))
+    XCTAssertEqual(reader.previews.map(\.id), [fixture[0].id])
+    reader.reconcile(current: first, installed: first, version: v2)
+    XCTAssertTrue(reader.previews.isEmpty)
+
+    // A preview trimmed from a full packet is not an undo. The ink stays.
+    var second = first
+    second.pages[0].strokes.append(fixture[1])
+    writer.share([fixture[1]], page: page.id)
+    try send()
+    XCTAssertEqual(reader.previews.map(\.id), [fixture[1].id])
+    XCTAssertTrue(reader.previews[0].marker)
+    sequence += 1
+    var trimmed = writer.local
+    trimmed.sequence = sequence
+    trimmed.strokes = nil
+    reader.receive([try writer.seal(trimmed)], pages: saved.pages)
+    XCTAssertEqual(reader.previews.map(\.id), [fixture[1].id])
+
+    // An undone, never committed stroke disappears as soon as the undo arrives.
+    writer.reconcile(current: first, installed: first, version: v2)
+    XCTAssertEqual(writer.local.undone, [fixture[1].id])
+    try send()
+    XCTAssertTrue(reader.previews.isEmpty)
+    XCTAssertEqual(commits, 1)
+    // Redo withdraws the undo, so the stroke can be previewed again.
+    writer.share([fixture[1]], page: page.id)
+    writer.reconcile(current: second, installed: first, version: v2)
+    XCTAssertNil(writer.local.undone)
+    try send()
+    XCTAssertEqual(reader.previews.map(\.id), [fixture[1].id])
+    writer.reconcile(current: first, installed: first, version: v2)
+    try send()
+    XCTAssertTrue(reader.previews.isEmpty)
+
+    // A busy writer still fits the relay's limit, keeping its newest ink.
+    for _ in 0..<16 { writer.share([fixture[0]], page: page.id) }
+    for i in 0..<96 { writer.move(CGPoint(x: i, y: i), on: page, marker: false) }
+    XCTAssertLessThanOrEqual(try writer.sealFitting(writer.local).utf8.count, 8192)
+  }
+
   @MainActor func testJoinWaitReasonsAndCancellation() async throws {
     let pair = SyncPair(
       server: URL(string: "http://127.0.0.1:1")!, share: String(repeating: "a", count: 32),
