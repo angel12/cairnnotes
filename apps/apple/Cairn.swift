@@ -839,14 +839,14 @@ struct NoteView: View {
     return .note(original: data, body: draft.body, draft: draft)
   }
 
-  func read(discard: Bool = false) {
+  func read(discard: Bool = false, afterRecovery: Bool = false) {
     // Read-only until the text is loaded: a keystroke into an empty or stale
     // buffer would otherwise be saved over the note.
     original = nil
     do {
       if sample { syncPending = SampleStore(file: file, state: stateFile).pending }
       let listed = library.index.drafts.first(where: { $0.path == path })
-      let loaded = try Self.load(file, disk: disk, draft: discard ? nil : listed)
+      let loaded = try Self.load(file, disk: disk, draft: discard || afterRecovery ? nil : listed)
       guard case .note(let data, let body, let draft) = loaded else {
         if case .recovered(let copy) = loaded {
           status = "Your edits are in " + copy
@@ -859,8 +859,8 @@ struct NoteView: View {
       if discard {
         try drafts.clear(disk: disk, path: path)
         if let listed { try disk.clear(path, session: listed.session) }
-        library.saved(path: path, body: text)
       }
+      if discard || afterRecovery { library.saved(path: path, body: text) }
       if let draft, !body.utf8.elementsEqual(data) {
         // This editor now owns the draft; its save or discard removes it.
         try drafts.adopt(draft, disk: disk)
@@ -902,7 +902,13 @@ struct NoteView: View {
         try disk.create(copy, data: Data(bodyText.utf8))
         try drafts.clear(disk: disk, path: path)
         dirty = false
-        library.open(root, select: copy)
+        if recorder.active || library.recording {
+          // Keep the recorder bound to the original, with a fresh base for its embed.
+          library.index.addNote(copy, body: bodyText)
+          read(afterRecovery: true)
+        } else {
+          library.open(root, select: copy)
+        }
         library.error =
           "Another editor changed the original. Your edits were saved separately in " + copy
       } catch { status = error.localizedDescription }
