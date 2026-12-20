@@ -124,11 +124,16 @@ enum InkMode: String, CaseIterable {
       private var installed: UUID?
       private var repaint: DispatchWorkItem?
 
-      /// PencilKit occasionally leaves a tile stale when another participant's
-      /// stroke replaces the drawing, showing only part of that stroke until
-      /// the canvas reopens. Clearing and reinstalling dirties every stroke's
-      /// bounds, so the next render covers those tiles.
+      /// When the canvas opens, PencilKit's first render can leave tiles stale
+      /// if another participant's stroke replaces the drawing while it runs,
+      /// so part of the page stays blank until the canvas reopens. Clearing
+      /// and reinstalling dirties every stroke's bounds, so the next render
+      /// covers those tiles. Once that render settles replacements draw
+      /// correctly, so later ones skip this and avoid a one-frame flash.
+      private var settledAfter: TimeInterval = 0
+      private static let settling: TimeInterval = 2
       private func scheduleRepaint(_ revision: UUID) {
+        guard ProcessInfo.processInfo.systemUptime < settledAfter else { return }
         repaint?.cancel()
         let work = DispatchWorkItem { [weak self] in
           guard let self, self.installed == revision, self.canvas.drawing == self.previous
@@ -205,6 +210,9 @@ enum InkMode: String, CaseIterable {
           let center = CGPoint(
             x: (canvas.contentOffset.x + canvas.bounds.width / 2) / oldZoom + workspace.minX,
             y: (canvas.contentOffset.y + canvas.bounds.height / 2) / oldZoom + workspace.minY)
+          if !samePage || canvas.frame.isEmpty {
+            settledAfter = ProcessInfo.processInfo.systemUptime + Self.settling
+          }
           pageID = page.id
           workspace = page.editorBounds
           paper.frame = rect
