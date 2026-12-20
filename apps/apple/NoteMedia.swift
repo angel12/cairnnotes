@@ -46,7 +46,11 @@ struct RecordingClip {
     let embed = "![[" + name + "]]"
     let target = try disk.file(relative)
     if FileManager.default.fileExists(atPath: target.url.path) {
-      guard try target.read(limit: InkDocument.byteLimit) == data else { throw NoteError.changed }
+      guard try target.read(limit: InkDocument.byteLimit) == data else {
+        throw VaultIssue(
+          "Another file already uses " + relative
+            + ". Move it before retrying. Your recording is still in recovery.")
+      }
       try persist(embed)
     } else {
       try disk.installNew(relative, data: data) { try persist(embed) }
@@ -366,7 +370,7 @@ struct RecordingBar: View {
         Button("Stop and insert") { recorder.finish(insert) }
       } else if recorder.canRetry {
         Button("Retry insert") { recorder.finish(insert) }
-        Button("Keep for later") { recorder.leave(notify: false) }.help(
+        Button("Keep for later") { recorder.leave() }.help(
           "Recover this recording when you reopen the editor")
       } else {
         Text("Waiting for microphone…")
@@ -417,7 +421,11 @@ struct RecordingPlayer: View {
         systemImage: playing ? "pause.circle.fill" : "play.circle.fill")
     }.help(path).disabled(audio.recording)
       .onChange(of: audio.recording) { _, recording in
-        if recording { playing = false }
+        if recording {
+          player?.stop()
+          player = nil
+          playing = false
+        }
         failed = false
       }
       .task(id: playing) {
@@ -429,7 +437,10 @@ struct RecordingPlayer: View {
           let data = await Task.detached { [disk, path] in
             try? disk.file(path).read(limit: InkDocument.byteLimit)
           }.value
-          guard !Task.isCancelled else { return }
+          guard !Task.isCancelled, !audio.recording else {
+            if audio.recording { playing = false }
+            return
+          }
           player = data.flatMap { try? AVAudioPlayer(data: $0) }
         }
         guard !audio.recording else {
@@ -437,6 +448,7 @@ struct RecordingPlayer: View {
           return
         }
         guard let player, audio.play(player) else {
+          self.player = nil
           failed = true
           playing = false
           return

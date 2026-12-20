@@ -180,6 +180,7 @@ struct InkReader: View {
       library.selection == path
     else { return }
     do {
+      if together != nil { try VaultDisk(root: root).requireNoRecording(path) }
       try SavedPair.requireInkAccess(root, path: path)
       clearPreview()
       library.noteSheetOpen = true

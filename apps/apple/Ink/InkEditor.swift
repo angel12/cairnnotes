@@ -427,38 +427,21 @@ struct InkEditor: View {
 
   private func insertRecording(_ clip: RecordingClip) throws {
     try SavedPair.requireInkAccess(session.disk.root, path: session.path)
-    var addedID: String?
-    let wasDirty = session.dirty
-    do {
-      let asset = try clip.install(in: session.disk, beside: session.path) { embed in
-        if !session.current.document.pages.contains(where: {
-          $0.boxes.contains { $0.text == embed }
-        }) {
-          addedID = try placeMedia(embed, size: CGSize(width: 210, height: 44), at: recordingPoint)
-        }
-        try session.flush()
-      }
-      library.index.addAsset(asset)
-    } catch {
-      if let addedID { session.rollbackAddedBox(addedID, previouslyDirty: wasDirty) }
-      throw error
+    let asset = try session.installRecording(clip) { embed in
+      mediaBox(embed, size: CGSize(width: 210, height: 44), at: recordingPoint)
     }
+    library.index.addAsset(asset)
+    mode = .text
   }
 
-  private func placeMedia(_ embed: String, size: CGSize, at point: CGPoint) throws -> String {
+  private func mediaBox(_ embed: String, size: CGSize, at point: CGPoint) -> InkDocument.Box {
     let scale = min(1, page.editorSize.width / size.width, page.editorSize.height / size.height)
     let fitted = CGSize(width: size.width * scale, height: size.height * scale)
     let origin = page.clamped(point, size: fitted)
-    let box = InkDocument.Box(
+    return InkDocument.Box(
       id: UUID().uuidString,
       text: embed, markdown: true,
       x: origin.x, y: origin.y, width: fitted.width, height: fitted.height, fontSize: 18)
-    if session.edit({ $0.page.boxes.append(box) }) {
-      mode = .text
-      return box.id
-    } else {
-      throw VaultIssue(session.issue ?? "Couldn’t place this attachment.")
-    }
   }
 
   private func editText(_ p: CGPoint, _ id: String?) {
@@ -467,7 +450,9 @@ struct InkEditor: View {
         try SavedPair.requireInkAccess(session.disk.root, path: session.path)
         let asset = try session.disk.addMedia(data, beside: session.path, audio: false)
         library.index.addAsset(asset)
-        _ = try placeMedia("![[" + (asset as NSString).lastPathComponent + "]]", size: size, at: p)
+        let box = mediaBox("![[" + (asset as NSString).lastPathComponent + "]]", size: size, at: p)
+        guard session.edit({ $0.page.boxes.append(box) }) else { return }
+        mode = .text
         if scene != .active { try session.flush() }
         pendingPhoto = nil
       } catch { session.issue = error.localizedDescription }

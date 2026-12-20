@@ -332,22 +332,6 @@ final class InkAuthoringTests: XCTestCase {
     XCTAssertTrue(try VaultIndex(disk).drafts.isEmpty)
   }
 
-  @MainActor func testRecordingRollbackKeepsPriorEdits() throws {
-    let disk = try vault()
-    let session = try editor(disk)
-    let box = InkDocument.Box(id: "audio", text: "![[Clip.m4a]]", markdown: true,
-      x: 0, y: 0, width: 210, height: 44, fontSize: 18)
-    session.edit { $0.page.paperTemplate = .ruled }
-    let before = session.current.document
-    session.edit { $0.page.boxes.append(box) }
-    try session.flush()
-    session.rollbackAddedBox(box.id, previouslyDirty: true)
-    XCTAssertEqual(session.current.document, before)
-    XCTAssertTrue(session.dirty)
-    let draft = try XCTUnwrap(VaultIndex(disk).drafts.first)
-    XCTAssertEqual(try InkDocument.read(Data(draft.body.utf8)), before)
-  }
-
   @MainActor func testAbandonEmptyBoxAndSizeBudget() throws {
     let disk = try vault()
     let session = try editor(disk)

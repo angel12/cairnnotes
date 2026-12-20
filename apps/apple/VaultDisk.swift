@@ -312,7 +312,7 @@ struct VaultDisk: Sendable {
     // A take keeps its UUID across retries and window handoffs, even for identical audio.
     let prefix = key + "."
     let names = try fm.contentsOfDirectory(atPath: recovery.path)
-    if let name = names.first(where: {
+    if let name = names.sorted().first(where: {
       $0.hasPrefix(prefix) && $0.hasSuffix(".m4a")
         && UUID(uuidString: String($0.dropFirst(prefix.count).dropLast(4))) != nil
     }) { return recovery.appending(path: name) }

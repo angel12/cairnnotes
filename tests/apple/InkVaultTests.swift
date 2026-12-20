@@ -37,6 +37,93 @@ final class InkVaultTests: XCTestCase {
     try file.write(from: buffer)
   }
 
+  @MainActor func testRecordingRollbackKeepsPreviewAndPriorEdits() async throws {
+    for dirty in [false, true] {
+      let disk = try vault()
+      let saved = InkDocument(pages: [.blank()])
+      let bytes = try saved.encoded()
+      let session = InkSession(disk: disk, path: drawing, bytes: bytes, document: saved, index: 0)
+      let channel = try XCTUnwrap(session.startPreview(refreshEvery: 4))
+      let stroke = try XCTUnwrap(
+        InkExperiment.document(InkExperiment.drawing()).pages[0].strokes.first)
+      if dirty { session.edit { $0.page.strokes.append(stroke) } }
+      let before = session.current.document
+      let url = try disk.recordingDraft(drawing, create: true)
+      try makeClip(at: url)
+      let clip = try RecordingClip(draft: url)
+      let conflict = "Field/Recording-" + clip.id + ".m4a"
+      XCTAssertThrowsError(
+        try session.installRecording(clip) { embed in
+          // Simulate an external file arriving after staging, so the final rename fails.
+          try disk.create(conflict, data: Data([42]))
+          return .init(
+            id: "audio", text: embed, markdown: true, x: 0, y: 0,
+            width: 210, height: 44, fontSize: 18)
+        })
+      XCTAssertEqual(try disk.file(conflict).read(), Data([42]))
+      XCTAssertEqual(try Data(contentsOf: url), clip.data)
+      XCTAssertEqual(session.current.document, before)
+      XCTAssertEqual(session.dirty, dirty)
+      XCTAssertEqual(session.edited, dirty)
+      XCTAssertEqual(session.canUndo, dirty)
+      XCTAssertFalse(session.canRedo)
+      let drafts = try VaultIndex(disk).drafts
+      if dirty {
+        let draft = try XCTUnwrap(drafts.first)
+        XCTAssertEqual(try InkDocument.read(Data(draft.body.utf8)), before)
+      } else {
+        XCTAssertTrue(drafts.isEmpty)
+      }
+      var next = stroke
+      next.id = UUID().uuidString
+      session.edit { $0.page.strokes.append(next) }
+      session.stopPreview()
+      var projection = try InkPreviewProjection(session: channel.id, bytes: bytes)
+      var last: InkDocument?
+      for await frame in channel.frames {
+        try projection.receive(frame)
+        if let document = projection.document { last = document }
+      }
+      XCTAssertEqual(last, session.current.document)
+      try session.discard()
+    }
+  }
+
+  @MainActor func testRecordingRetryAndMultipleDrafts() throws {
+    let disk = try vault()
+    let url = try disk.recordingDraft(drawing, create: true)
+    try makeClip(at: url)
+    let other = url.deletingLastPathComponent().appending(
+      path:
+        VaultDisk.digest(Data(drawing.utf8)) + "." + UUID().uuidString + ".m4a")
+    try FileManager.default.copyItem(at: url, to: other)
+    let first = try disk.recordingDraft(drawing)
+    XCTAssertEqual(first.lastPathComponent, min(url.lastPathComponent, other.lastPathComponent))
+    let a = NoteRecorder()
+    let b = NoteRecorder()
+    a.observe(disk, path: drawing)
+    b.observe(disk, path: drawing)
+    a.leave()
+    XCTAssertTrue(b.canRetry)
+    b.cancel()
+    XCTAssertThrowsError(try disk.requireNoRecording(drawing))
+    let clip = try RecordingClip(draft: disk.recordingDraft(drawing))
+    let bytes = try disk.file(drawing).read()
+    let session = InkSession(
+      disk: disk, path: drawing, bytes: bytes,
+      document: try InkDocument.read(bytes), index: 0)
+    let initial = session.current.document
+    let asset = try session.installRecording(clip) { embed in
+      .init(
+        id: "audio", text: embed, markdown: true, x: 0, y: 0, width: 210, height: 44, fontSize: 18)
+    }
+    XCTAssertEqual(try disk.file(asset).read(), clip.data)
+    XCTAssertEqual(try session.installRecording(clip) { _ in throw InkError.invalid }, asset)
+    session.undo()
+    XCTAssertEqual(session.current.document, initial)
+    try session.discard()
+  }
+
   @MainActor func testFailedRecordingRecoversAcrossWindowsAndRetriesWithoutDuplicates() throws {
     let disk = try vault()
     let url = try disk.recordingDraft(summary, create: true)

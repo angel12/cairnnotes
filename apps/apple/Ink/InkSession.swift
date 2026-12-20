@@ -250,39 +250,91 @@ private final class InkCheckpoint: @unchecked Sendable {
     status = draft == nil ? "Saved locally" : "Recovered draft · save or discard"
   }
 
+  private func validatedEdit(_ change: (inout State) -> Void) throws -> State {
+    var candidate = current
+    change(&candidate)
+    if candidate.page.isInfinite {
+      candidate.page.expandForLabelsAndPins()
+    }
+    try candidate.document.validate(previous: current.document)
+    if candidate.page.isInfinite {
+      try candidate.page.expandForInk(previous: current.page)
+    }
+    // Include original metadata in the budget. Only do the expensive full
+    // encoding when the conservative projection approaches the file limit.
+    let bound = candidate.document.encodingBound() + original.count
+    if bound >= InkDocument.byteLimit {
+      let incremental =
+        current.checkedSizeBound.map {
+          $0 + candidate.document.encodingBound(since: current.document)
+        } ?? bound
+      if incremental >= InkDocument.byteLimit {
+        candidate.checkedSizeBound = try writeInk(
+          original: original, edited: candidate.document.encoded()
+        ).count
+      } else {
+        candidate.checkedSizeBound = incremental
+      }
+    } else {
+      candidate.checkedSizeBound = nil
+    }
+    return candidate
+  }
+
+  // A box ends a stroke-only preview. Keep it out of the live session until both
+  // the checkpoint and the recording have been installed successfully.
+  func installRecording(_ clip: RecordingClip, makeBox: (String) throws -> InkDocument.Box) throws
+    -> String
+  {
+    guard !saving, together == nil else { throw InkError.unsupported }
+    let nextID = UUID()
+    var staged: State?
+    let asset: String
+    do {
+      asset = try clip.install(in: disk, beside: path) { embed in
+        if current.document.pages.contains(where: { $0.boxes.contains { $0.text == embed } }) {
+          try flush()
+          return
+        }
+        let box = try makeBox(embed)
+        let candidate = try validatedEdit { $0.page.boxes.append(box) }
+        try queue.sync {
+          _ = try checkpointCache.protect(
+            nextID, disk: disk, path: path, base: base,
+            original: original, document: candidate.document)
+        }
+        staged = candidate
+      }
+    } catch {
+      if staged != nil {
+        // Publication failed after the staged draft replaced the previous one.
+        if dirty {
+          protectedID = nil
+          try flush()
+        } else {
+          try queue.sync { try disk.clear(path) }
+        }
+      }
+      throw error
+    }
+    if let staged {
+      undoStack.append(current)
+      if undoStack.count > 50 { undoStack.removeFirst() }
+      redoStack.removeAll()
+      current = staged
+      changed(false, protected: true, id: nextID)
+    }
+    return asset
+  }
+
   @discardableResult
   func edit(resetCanvas: Bool = false, coalesce: Bool = false, _ change: (inout State) -> Void)
     -> Bool
   {
     guard !saving, !closingTogether else { return false }
-    var candidate = current
-    change(&candidate)
+    let candidate: State
     do {
-      if candidate.page.isInfinite {
-        candidate.page.expandForLabelsAndPins()
-      }
-      try candidate.document.validate(previous: current.document)
-      if candidate.page.isInfinite {
-        try candidate.page.expandForInk(previous: current.page)
-      }
-      // Include original metadata in the budget. Only do the expensive full
-      // encoding when the conservative projection approaches the file limit.
-      let bound = candidate.document.encodingBound() + original.count
-      if bound >= InkDocument.byteLimit {
-        let incremental =
-          current.checkedSizeBound.map {
-            $0 + candidate.document.encodingBound(since: current.document)
-          } ?? bound
-        if incremental >= InkDocument.byteLimit {
-          candidate.checkedSizeBound = try writeInk(
-            original: original, edited: candidate.document.encoded()
-          ).count
-        } else {
-          candidate.checkedSizeBound = incremental
-        }
-      } else {
-        candidate.checkedSizeBound = nil
-      }
+      candidate = try validatedEdit(change)
     } catch {
       issue = error.localizedDescription
       return false
@@ -315,14 +367,8 @@ private final class InkCheckpoint: @unchecked Sendable {
   }
 
   func abandonEmptyBox(_ id: String, previouslyDirty: Bool) {
-    guard current.page.boxes.contains(where: { $0.id == id && $0.text.isEmpty }) else { return }
-    rollbackAddedBox(id, previouslyDirty: previouslyDirty)
-  }
-
-  // Drop only the undo group that added this box, never unrelated drawing edits.
-  func rollbackAddedBox(_ id: String, previouslyDirty: Bool) {
     guard !saving, let old = undoStack.last,
-      let i = current.page.boxes.firstIndex(where: { $0.id == id })
+      let i = current.page.boxes.firstIndex(where: { $0.id == id && $0.text.isEmpty })
     else { return }
     var restored = current
     restored.page.boxes.remove(at: i)
@@ -465,11 +511,11 @@ private final class InkCheckpoint: @unchecked Sendable {
     gestureStart = nil
   }
 
-  private func changed(_ reset: Bool, protected: Bool = false) {
+  private func changed(_ reset: Bool, protected: Bool = false, id: UUID = UUID()) {
     edited = true
     if gestureStart == nil { preview?.submit(current.document) }
     if reset { canvasRevision = UUID() }
-    contentID = UUID()
+    contentID = id
     dirty = true
     status = "Unsaved"
     if let together {
