@@ -38,7 +38,9 @@ struct SyncArchive: Sendable {
 
   init(_ transport: PrivateSync) { self.transport = transport }
 
-  mutating func refresh() async throws {
+  mutating func refresh() async throws { try await refresh(pulling: true) }
+
+  private mutating func refresh(pulling: Bool) async throws {
     let end = await transport.received
     if indexed == 0, end > 0, let data = await transport.loadIndex(at: end),
       let saved = try? JSONDecoder().decode(Index.self, from: data)
@@ -56,7 +58,7 @@ struct SyncArchive: Sendable {
         try index(operation, item, first: first)
       }
     }
-    while true {
+    while pulling {
       let records = try await transport.pullRecords()
       guard !records.isEmpty else { break }
       let first = await transport.firstSequence
@@ -281,7 +283,8 @@ struct SyncArchive: Sendable {
     try await transport.publish(
       SyncRevision(fileID: id, path: ":snapshot", bytes: encoder.encode(version)),
       checkpoint: version.checkpoint?.base)
-    try await refresh()
+    // The transport logged our accepted record, so index it without a pull.
+    try await refresh(pulling: false)
     guard history.last?.id == id else { throw SyncFault.historyChanged }
   }
 }

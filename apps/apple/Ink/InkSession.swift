@@ -612,6 +612,8 @@ private final class InkCheckpoint: @unchecked Sendable {
   var awaitingCanvas: VaultSync.Drawing?
   var paused = false
   var contributions = InkContributions()
+  /// Another participant announced a version this device has not installed.
+  var peerCommitted = false
   let generation: UUID
 
   let presence: InkPresence
@@ -732,7 +734,11 @@ extension InkSession {
         previewStatus = "Sharing changes…"
       }
       try Task.checkCancellation()
-      let next = try await shared.engine.exchangeDrawing(shared.installed, changes: changes) {
+      let peerCommitted = shared.peerCommitted
+      shared.peerCommitted = false
+      let next = try await shared.engine.exchangeDrawing(
+        shared.installed, changes: changes, peerCommitted: peerCommitted
+      ) {
         [queue, checkpointCache, disk, path] next, file, bytes in
         try queue.sync {
           try checkpointCache.install(next, file: file, prior: bytes, disk: disk, path: path)
@@ -825,7 +831,11 @@ extension InkSession {
     guard let together else { return }
     together.paused = false
     previewStatus = "Drawing together"
-    together.presence.onRemoteCommit = { [weak self] in self?.kickTogether() }
+    together.presence.onRemoteCommit = { [weak self, weak together] in
+      together?.peerCommitted = true
+      self?.kickTogether()
+    }
+    var retriedBusy = false
     while !Task.isCancelled {
       // Exchanges wait for the pen to lift. Check often so a short pause
       // between strokes is enough, without consuming a pending kick.
@@ -835,9 +845,14 @@ extension InkSession {
       }
       do {
         try await exchangeTogether()
+        retriedBusy = false
         if !dirty { previewStatus = "Drawing together" }
       } catch SyncFault.busy {
-        // A parallel upload won the conditional commit.
+        // A parallel upload won the conditional commit, or another sync holds
+        // the vault lock. Retry once at once: the next exchange refreshes and
+        // rebases these strokes. Later attempts wait for the idle poll.
+        if !retriedBusy { kickTogether() }
+        retriedBusy = true
       } catch is VaultSync.DrawingWriteFailure {
         previewStatus = "Local save failed · Retrying"
         do { try await Task.sleep(for: .seconds(2)) } catch { return }
