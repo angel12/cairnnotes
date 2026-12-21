@@ -17,14 +17,11 @@ permissions:
 
 jobs:
   check:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, Linux, X64, ssd]
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Locate Rust tools outside interactive shells
-        run: echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
       - name: Install the pinned toolchain
         run: rustup toolchain install
       - run: cargo fmt --all --check
@@ -41,16 +38,13 @@ jobs:
           python3 tests/operations_server.py
 
   adversarial:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, Linux, X64, ssd]
+    runs-on: ubuntu-24.04
     env:
       PROPTEST_CASES: ${{ github.event_name == 'schedule' && '10000' || '2000' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Locate Rust tools outside interactive shells
-        run: echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
       - name: Install the pinned toolchain
         run: rustup toolchain install
       - run: cargo test --release --locked --test adversarial

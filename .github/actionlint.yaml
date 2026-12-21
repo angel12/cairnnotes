@@ -1,4 +1,4 @@
+# actionlint does not know this GitHub-hosted label yet; it is not a self-hosted runner.
 self-hosted-runner:
   labels:
-    - Hermes-Mini
-    - ssd
+    - xcode-27
