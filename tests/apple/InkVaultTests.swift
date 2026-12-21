@@ -198,8 +198,25 @@ final class InkVaultTests: XCTestCase {
         XCTAssertEqual(attributes[.protectionKey] as? FileProtectionType, .completeUnlessOpen)
       #endif
     #endif
-    XCTAssertEqual(
-      try url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+    // Read fresh metadata. Some hosted Mac volumes accept the exclusion but
+    // report false even for a file marked directly through Foundation.
+    func excluded(_ file: URL) throws -> Bool {
+      let fresh = URL(fileURLWithPath: file.path)
+      return try XCTUnwrap(fresh.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup)
+    }
+    var expected = true
+    #if os(macOS)
+      if Self.isVirtualMachine {
+        var control = url.deletingLastPathComponent().appending(path: "control.m4a")
+        defer { try? FileManager.default.removeItem(at: control) }
+        try Data([1]).write(to: control)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try control.setResourceValues(values)
+        expected = try excluded(control)
+      }
+    #endif
+    XCTAssertEqual(try excluded(url), expected)
     let a = NoteRecorder()
     let b = NoteRecorder()
     a.observe(disk, path: summary)
