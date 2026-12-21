@@ -256,7 +256,9 @@ actor PrivateSync {
     guard response.statusCode == 200,
       Int(String(decoding: reply, as: UTF8.self)) == cursor.sequence + 1
     else { throw SyncFault.invalidResponse }
-
+    // The server accepted exactly these bytes as the next record, so log
+    // them now rather than downloading our own record again.
+    try capture([entry], startingAt: cursor.sequence + 1)
   }
 
   private func request(

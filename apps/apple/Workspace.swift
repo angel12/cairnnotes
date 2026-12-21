@@ -327,7 +327,8 @@ enum VaultAction: String, Identifiable {
 
   func open(
     _ url: URL, select preferred: String? = nil, report: Bool = false, liveSync: Bool = false,
-    editNewDrawing: Bool = false, onFailure: ((Error) -> Void)? = nil, onOpened: (() async -> Void)? = nil
+    editNewDrawing: Bool = false, preserveDrawingContext: Bool = false,
+    onFailure: ((Error) -> Void)? = nil, onOpened: (() async -> Void)? = nil
   ) {
     guard !locked, autosave() else { return }
     loading = true
@@ -402,15 +403,19 @@ enum VaultAction: String, Identifiable {
             return before.utf8.elementsEqual(after.utf8)
               && !index.drafts.contains { $0.path == path } && !result.drafts.contains { $0.path == path }
           } == true
+        let keepDrawing = preserveDrawingContext && root == url && chosen == selection
+          && chosen == preferred && chosen.map(VaultIndex.isInk) == true
         if !keepEditor { editorRevision = UUID() }
         dirty = false
         root = url
         indexedInstall = install
         index = result
         capture = CaptureSettings.load(url)
-        search = ""
+        if !keepDrawing {
+          search = ""
+          inkJump = nil
+        }
         anchor = nil
-        inkJump = nil
         selection = chosen
         newDrawing = editNewDrawing && selection == preferred ? preferred : nil
         revision = UUID()

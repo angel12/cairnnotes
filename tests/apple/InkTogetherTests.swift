@@ -1,5 +1,6 @@
 import Combine
 import CryptoKit
+import Darwin
 import XCTest
 
 @testable import Cairn
@@ -105,11 +106,149 @@ final class InkTogetherTests: XCTestCase {
     XCTAssertTrue(writer.local.points.isEmpty)
   }
 
+  @MainActor func testFinishedStrokePreviewsBridgeTheCommit() throws {
+    let points = [CGPoint(x: 1, y: 2), CGPoint(x: 1.125, y: 2.5), CGPoint(x: 900, y: -50)]
+    let encoded = InkStrokePreview.encode(points)
+    XCTAssertEqual(encoded.count, 16)
+    XCTAssertEqual(
+      InkStrokePreview(id: "a", page: "p", marker: false, rgba: [0, 0, 0, 255], width: 2,
+        points: encoded).decoded(), points)
+
+    let pair = SyncPair(
+      server: URL(string: "http://127.0.0.1:1")!, share: String(repeating: "a", count: 32),
+      token: String(repeating: "b", count: 64), key: Data(repeating: 42, count: 32))
+    let file = UUID()
+    let writer = try InkPresence(pair: pair, file: file, name: "Writer")
+    let reader = try InkPresence(pair: pair, file: file, name: "Reader")
+    let fixture = try InkExperiment.document(InkExperiment.drawing()).pages[0].strokes
+    let saved = InkDocument(pages: [.blank()])
+    let page = saved.pages[0]
+    var first = saved
+    first.pages[0].strokes.append(fixture[0])
+    let v1 = UUID()
+    writer.reconcile(current: saved, installed: saved, version: v1)
+    reader.reconcile(current: saved, installed: saved, version: v1)
+    writer.move(CGPoint(x: 5, y: 5), on: page, marker: false, contact: false)
+    var commits = 0
+    reader.onRemoteCommit = { commits += 1 }
+    var sequence = 0
+    func send() throws {
+      sequence += 1
+      var packet = writer.local
+      packet.sequence = sequence
+      reader.receive([try writer.sealFitting(packet)], pages: saved.pages)
+    }
+
+    writer.share([fixture[0]], page: page.id)
+    writer.reconcile(current: first, installed: saved, version: v1)
+    XCTAssertEqual(writer.local.strokes?.map(\.id), [fixture[0].id])
+    try send()
+    XCTAssertEqual(reader.previews.map(\.id), [fixture[0].id])
+    XCTAssertNil(reader.peers.first?.strokes)
+    XCTAssertEqual(commits, 0)
+
+    // The writer's commit drops the preview from its packet before this
+    // reader has fetched it. The ink stays until the reader installs it.
+    let v2 = UUID()
+    writer.reconcile(current: first, installed: first, version: v2)
+    XCTAssertNil(writer.local.strokes)
+    try send()
+    XCTAssertEqual(commits, 1)
+    XCTAssertEqual(reader.previews.map(\.id), [fixture[0].id])
+    // A slow fetch keeps the ink. Only the safety limit retires it unseen.
+    reader.expire(now: .now + .seconds(5))
+    XCTAssertEqual(reader.previews.map(\.id), [fixture[0].id])
+    reader.reconcile(current: first, installed: first, version: v2)
+    XCTAssertTrue(reader.previews.isEmpty)
+
+    // A preview trimmed from a full packet is not an undo. The ink stays.
+    var second = first
+    second.pages[0].strokes.append(fixture[1])
+    writer.share([fixture[1]], page: page.id)
+    try send()
+    XCTAssertEqual(reader.previews.map(\.id), [fixture[1].id])
+    XCTAssertTrue(reader.previews[0].marker)
+    sequence += 1
+    var trimmed = writer.local
+    trimmed.sequence = sequence
+    trimmed.strokes = nil
+    reader.receive([try writer.seal(trimmed)], pages: saved.pages)
+    XCTAssertEqual(reader.previews.map(\.id), [fixture[1].id])
+
+    // An undone, never committed stroke disappears as soon as the undo arrives.
+    writer.reconcile(current: first, installed: first, version: v2)
+    XCTAssertEqual(writer.local.undone, [fixture[1].id])
+    try send()
+    XCTAssertTrue(reader.previews.isEmpty)
+    XCTAssertEqual(commits, 1)
+    // Redo withdraws the undo, so the stroke can be previewed again.
+    writer.share([fixture[1]], page: page.id)
+    writer.reconcile(current: second, installed: first, version: v2)
+    XCTAssertNil(writer.local.undone)
+    try send()
+    XCTAssertEqual(reader.previews.map(\.id), [fixture[1].id])
+    writer.reconcile(current: first, installed: first, version: v2)
+    try send()
+    XCTAssertTrue(reader.previews.isEmpty)
+
+    // A busy writer still fits the relay's limit, keeping its newest ink.
+    for _ in 0..<16 { writer.share([fixture[0]], page: page.id) }
+    for i in 0..<96 { writer.move(CGPoint(x: i, y: i), on: page, marker: false) }
+    XCTAssertLessThanOrEqual(try writer.sealFitting(writer.local).utf8.count, 8192)
+  }
+
+  @MainActor func testJoinWaitReasonsAndCancellation() async throws {
+    let pair = SyncPair(
+      server: URL(string: "http://127.0.0.1:1")!, share: String(repeating: "a", count: 32),
+      token: String(repeating: "b", count: 64), key: Data(repeating: 42, count: 32))
+    let entry = SavedPair(pair: pair, folder: "", live: true)
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let vault = root.appending(path: "Vault")
+    try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
+    let account = try SyncIdentity.account(vault)
+    let path = "Shared.cairnink"
+    XCTAssertThrowsError(try InkReader.readyToJoin(.background)) { error in
+      XCTAssertTrue(error is CancellationError)
+    }
+    do {
+      _ = try await InkTogether.join(root: vault, path: path, entry: entry, timeout: .zero) { nil }
+      XCTFail("Joined without loaded bytes")
+    } catch InkTogether.JoinError.readerLoading {}
+    Library.pollingVaults.insert(account)
+    defer { Library.pollingVaults.remove(account) }
+    do {
+      _ = try await InkTogether.join(root: vault, path: path, entry: entry, timeout: .zero) {
+        XCTFail("Read during an active poll")
+        return nil
+      }
+      XCTFail("Joined during an active poll")
+    } catch SyncFault.busy {}
+    XCTAssertTrue(Library.pollingVaults.contains(account))
+    Library.pollingVaults.remove(account)
+
+    // Cancel after the reader supplies bytes. Even a failing disk check must
+    // surface as cancellation and release the reservation.
+    let cancelled = Task { @MainActor in
+      _ = try await InkTogether.join(
+        root: vault, path: path, entry: entry, storage: root.appending(path: "sync")
+      ) {
+        withUnsafeCurrentTask { $0?.cancel() }
+        return Data()
+      }
+    }
+    do {
+      try await cancelled.value
+      XCTFail("Cancelled join succeeded")
+    } catch is CancellationError {}
+    XCTAssertFalse(Library.pollingVaults.contains(account))
+  }
+
   @MainActor func testDrawTogether() async throws {
     let env = ProcessInfo.processInfo.environment
     let config = (env["CAIRN_TEST_PAIR"] ?? "").components(separatedBy: ":")
     let ink = (env["CAIRN_INK_PAIR"] ?? "").components(separatedBy: ":")
-    guard config.count >= 4, ink.count == 2 else { throw XCTSkip("Use scripts/roundtrip.sh") }
+    guard config.count >= 4, ink.count >= 2 else { throw XCTSkip("Use scripts/roundtrip.sh") }
     let pair = SyncPair(
       server: try XCTUnwrap(URL(string: "http://127.0.0.1:" + config[0])),
       share: ink[0], token: ink[1], key: Data(SHA256.hash(data: Data(config[3].utf8))))
@@ -138,6 +277,15 @@ final class InkTogetherTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(100))
       }
     #endif
+    let readers = [root.appending(path: "A"), root.appending(path: "B")]
+    // Two readers have the saved drawing open before anyone writes.
+    for reader in readers {
+      let vault = reader.appending(path: "Vault")
+      try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
+      let client = try VaultSync(
+        root: vault, scope: "", pair: pair, storage: reader.appending(path: "sync"))
+      try await client.apply(client.preview().plan)
+    }
     let bytes = try Data(contentsOf: url)
     let initial = try await engine.joinDrawing(path: path, bytes: bytes)
     let shared = try InkTogether(
@@ -328,6 +476,70 @@ final class InkTogetherTests: XCTestCase {
       XCTAssertEqual(try Data(contentsOf: other), Data("baseline".utf8))
     #endif
     try await session.finishTogether()
+    // Join after several remote commits, while one reader is polling and
+    // the other has a different window holding its sync lock.
+    let first = readers[0].appending(path: "Vault")
+    let second = readers[1].appending(path: "Vault")
+    let account = try SyncIdentity.account(first)
+    Library.pollingVaults.insert(account)
+    defer { Library.pollingVaults.remove(account) }
+    let lock = try SyncFileAction.directory(
+      root: second, scope: "", pair: pair, storage: readers[1].appending(path: "sync")
+    ).appending(path: pair.share).appending(path: "sync.lock")
+    let fd = Darwin.open(lock.path, O_RDWR)
+    XCTAssertGreaterThanOrEqual(fd, 0)
+    defer { Darwin.close(fd) }
+    XCTAssertEqual(flock(fd, LOCK_EX | LOCK_NB), 0)
+    let joins = readers.map { reader in
+      Task { @MainActor in
+        let vault = reader.appending(path: "Vault")
+        var reads = 0
+        let shared = try await InkTogether.join(
+          root: vault, path: path, entry: SavedPair(pair: pair, folder: "", live: true),
+          storage: reader.appending(path: "sync")
+        ) {
+          reads += 1
+          // The second reader is briefly inactive, then resumes joining.
+          if vault == second && reads == 1 {
+            XCTAssertFalse(try InkReader.readyToJoin(.inactive))
+            return nil
+          }
+          guard try InkReader.readyToJoin(.active) else { return nil }
+          // The first reader starts reloading while its first join is in flight.
+          if vault == first && reads == 2 { return nil }
+          return try Data(contentsOf: vault.appending(path: path))
+        }
+        if vault == first { XCTAssertGreaterThanOrEqual(reads, 4) }
+        return try await shared.engine.exchangeDrawing(shared.installed, changes: nil)
+      }
+    }
+    try await Task.sleep(for: .milliseconds(250))
+    Library.pollingVaults.remove(account)
+    XCTAssertEqual(flock(fd, LOCK_UN), 0)
+    for join in joins {
+      let received = try await join.value
+      XCTAssertEqual(received.document, session.current.document)
+    }
+
+    // A stale reader must not replace the installed drawing. A locally
+    // modified drawing must stay untouched even if the reader matches it.
+    let file = first.appending(path: path)
+    let saved = try Data(contentsOf: file)
+    let entry = SavedPair(pair: pair, folder: "", live: true)
+    let storage = readers[0].appending(path: "sync")
+    do {
+      _ = try await InkTogether.join(root: first, path: path, entry: entry, storage: storage) { bytes }
+      XCTFail("Joined with stale reader bytes")
+    } catch NoteError.changed {}
+    XCTAssertEqual(try Data(contentsOf: file), saved)
+    try bytes.write(to: file)
+    do {
+      _ = try await InkTogether.join(root: first, path: path, entry: entry, storage: storage) { bytes }
+      XCTFail("Joined with unpublished local changes")
+    } catch is VaultIssue {}
+    XCTAssertEqual(try Data(contentsOf: file), bytes)
+    XCTAssertFalse(Library.pollingVaults.contains(account))
+
     // An outside edit must win the disk comparison even if another stroke
     // would otherwise be valid.
     try bytes.write(to: url)
@@ -337,4 +549,90 @@ final class InkTogetherTests: XCTestCase {
     } catch NoteError.changed {}
     XCTAssertEqual(try Data(contentsOf: url), bytes)
   }
+
+  #if os(macOS)
+    /// A save skips its leading pull when this device last confirmed the head.
+    /// A commit it has not heard about must still reject that save, and the
+    /// retry must rebase onto it without losing or duplicating strokes. Mac
+    /// only: it uses its own drawing share so the iOS run cannot interfere.
+    @MainActor func testSaveFromStaleBaseRebases() async throws {
+      let env = ProcessInfo.processInfo.environment
+      let config = (env["CAIRN_TEST_PAIR"] ?? "").components(separatedBy: ":")
+      let ink = (env["CAIRN_INK_PAIR"] ?? "").components(separatedBy: ":")
+      guard config.count >= 4, ink.count >= 4 else { throw XCTSkip("Use scripts/roundtrip.sh") }
+      let pair = SyncPair(
+        server: try XCTUnwrap(URL(string: "http://127.0.0.1:" + config[0])),
+        share: ink[2], token: ink[3], key: Data(SHA256.hash(data: Data(config[3].utf8))))
+      let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+      defer { try? FileManager.default.removeItem(at: root) }
+      let path = "Stale.cairnink"
+      func vault(_ name: String) throws -> (URL, VaultDisk, VaultSync) {
+        let folder = root.appending(path: name).appending(path: "Vault")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let disk = VaultDisk(root: folder, recoveryRoot: root.appending(path: name + "-drafts"))
+        let engine = try VaultSync(
+          root: folder, scope: "", pair: pair, storage: root.appending(path: name + "-sync"))
+        return (folder, disk, engine)
+      }
+      let (writerFolder, writerDisk, writerEngine) = try vault("writer")
+      try writerDisk.createInk(path)
+      try await writerEngine.apply(writerEngine.preview().plan)
+      let (peerFolder, peerDisk, peerEngine) = try vault("peer")
+      try await peerEngine.apply(peerEngine.preview().plan)
+
+      func session(_ folder: URL, _ disk: VaultDisk, _ engine: VaultSync) async throws
+        -> InkSession
+      {
+        let bytes = try Data(contentsOf: folder.appending(path: path))
+        let installed = try await engine.joinDrawing(path: path, bytes: bytes)
+        let shared = try InkTogether(
+          engine: engine, installed: installed, generation: SavedPair.generation, pair: pair)
+        return InkSession(
+          disk: disk, path: path, bytes: bytes, document: installed.document,
+          index: 0, together: shared)
+      }
+      let sample = try InkExperiment.document(InkExperiment.drawing()).pages[0].strokes[0]
+      func draw(_ name: String, in session: InkSession) {
+        var item = sample
+        item.id = name
+        XCTAssertTrue(session.edit { $0.page.strokes.append(item) })
+      }
+      func ids(_ session: InkSession) -> Set<String> {
+        Set(session.current.page.strokes.map(\.id))
+      }
+      let writer = try await session(writerFolder, writerDisk, writerEngine)
+      let peer = try await session(peerFolder, peerDisk, peerEngine)
+
+      // The writer's own save leaves it sure of the head.
+      draw("w1", in: writer)
+      try await writer.exchangeTogether()
+      XCTAssertFalse(writer.dirty)
+
+      // The peer commits without announcing it to the writer.
+      try await peer.exchangeTogether()
+      XCTAssertEqual(ids(peer), ["w1"])
+      draw("p1", in: peer)
+      try await peer.exchangeTogether()
+      XCTAssertFalse(peer.dirty)
+
+      // The writer's next save starts from the old head and is rejected.
+      draw("w2", in: writer)
+      do {
+        try await writer.exchangeTogether()
+        XCTFail("Saved over a commit the writer had not seen")
+      } catch SyncFault.busy {}
+      XCTAssertTrue(writer.dirty)
+
+      // The retry refreshes, rebases and publishes each stroke once.
+      try await writer.exchangeTogether()
+      XCTAssertFalse(writer.dirty)
+      XCTAssertEqual(ids(writer), ["w1", "p1", "w2"])
+      XCTAssertEqual(writer.current.page.strokes.count, 3)
+      try await peer.exchangeTogether()
+      XCTAssertEqual(peer.current.document, writer.current.document)
+      XCTAssertEqual(
+        try Data(contentsOf: writerFolder.appending(path: path)),
+        try Data(contentsOf: peerFolder.appending(path: path)))
+    }
+  #endif
 }

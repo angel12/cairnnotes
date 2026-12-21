@@ -228,6 +228,9 @@ private final class InkCheckpoint: @unchecked Sendable {
   private var redoStack: [State] = []
   let together: InkTogether?
   private var exchanging = false
+  // Local edits and peers' commits wake the Draw together loop early.
+  private var nap: (id: UUID, wake: CheckedContinuation<Void, Never>)?
+  private var kicked = false
   @Published private(set) var closingTogether = false
   var canUndo: Bool { together?.contributions.canUndo ?? !undoStack.isEmpty }
   var canRedo: Bool { together?.contributions.canRedo ?? !redoStack.isEmpty }
@@ -339,10 +342,13 @@ private final class InkCheckpoint: @unchecked Sendable {
       issue = error.localizedDescription
       return false
     }
+    var added: ArraySlice<InkDocument.Stroke> = []
     if let together {
       do {
         try together.contributions.record(
           from: current.document, to: candidate.document, index: current.index)
+        added = candidate.document.pages[current.index].strokes
+          .dropFirst(current.page.strokes.count)
       } catch {
         issue =
           "Draw together supports new pen and marker strokes. Use Undo to remove your own strokes."
@@ -354,6 +360,9 @@ private final class InkCheckpoint: @unchecked Sendable {
     if undoStack.count > 50 { undoStack.removeFirst() }
     redoStack.removeAll()
     current = candidate
+    if let together, !added.isEmpty {
+      together.presence.share(Array(added), page: current.page.id)
+    }
     changed(resetCanvas)
     return true
   }
@@ -441,7 +450,7 @@ private final class InkCheckpoint: @unchecked Sendable {
     revision += 1
   }
 
-  /// Set by the first edit. An untouched session wrote nothing to disk.
+  /// Local edits and incoming drawing installs both invalidate the reader.
   private(set) var edited = false
 
   @Published var previewStatus = ""
@@ -520,6 +529,7 @@ private final class InkCheckpoint: @unchecked Sendable {
     status = "Unsaved"
     if let together {
       previewStatus = together.paused ? "Sharing paused · Local changes" : "Changes pending"
+      kickTogether()
     }
     cancel()
     if protected {
@@ -652,9 +662,66 @@ private final class InkCheckpoint: @unchecked Sendable {
   var awaitingCanvas: VaultSync.Drawing?
   var paused = false
   var contributions = InkContributions()
+  /// Another participant announced a version this device has not installed.
+  var peerCommitted = false
   let generation: UUID
 
   let presence: InkPresence
+
+  enum JoinError: Error { case readerLoading, vaultBusy }
+
+  /// Let an automatic install and its reader reload finish before capturing
+  /// bytes. Reserve the same slot through join so another poll cannot race us.
+  static func join(
+    root: URL, path: String, entry: SavedPair, storage: URL? = nil,
+    timeout: Duration = .seconds(10), loadedBytes: () throws -> Data?
+  ) async throws -> InkTogether {
+    let generation = SavedPair.generation
+    let account = try SyncIdentity.account(root)
+    let deadline = ContinuousClock.now.advanced(by: timeout)
+    while true {
+      try Task.checkCancellation()
+      guard generation == SavedPair.generation else { throw CancellationError() }
+      let waitingForReader: Bool
+      if Library.pollingVaults.contains(account) {
+        waitingForReader = false
+      } else if let bytes = try loadedBytes() {
+        Library.pollingVaults.insert(account)
+        defer { Library.pollingVaults.remove(account) }
+        try entry.checkFolder(root)
+        // A different window may have advanced the cursor while holding sync.lock.
+        // Recreate the engine on retry so it reads the committed cursor.
+        let engine = try VaultSync(
+          root: root, scope: entry.folder, pair: entry.pair, storage: storage,
+          expectedIdentity: entry.folderIdentity)
+        let relative = entry.folder.isEmpty ? path : String(path.dropFirst(entry.folder.count + 1))
+        do {
+          let installed = try await engine.joinDrawing(path: relative, bytes: bytes)
+          try Task.checkCancellation()
+          guard generation == SavedPair.generation else { throw CancellationError() }
+          // The index can reload while the network request is suspended.
+          if let current = try loadedBytes() {
+            guard current == installed.bytes else { throw NoteError.changed }
+            return try InkTogether(
+              engine: engine, installed: installed, generation: generation, pair: entry.pair)
+          }
+          waitingForReader = true
+        } catch {
+          try Task.checkCancellation()
+          guard error as? SyncFault == .busy else { throw error }
+          waitingForReader = false
+        }
+      } else {
+        waitingForReader = true
+      }
+      try Task.checkCancellation()
+      guard ContinuousClock.now < deadline else {
+        if waitingForReader { throw JoinError.readerLoading }
+        throw SyncFault.busy
+      }
+      try await Task.sleep(until: min(deadline, .now.advanced(by: .milliseconds(150))), clock: .continuous)
+    }
+  }
 
   init(engine: VaultSync, installed: VaultSync.Drawing, generation: UUID, pair: SyncPair) throws {
     presence = try InkPresence(
@@ -663,6 +730,8 @@ private final class InkCheckpoint: @unchecked Sendable {
     self.engine = engine
     self.installed = installed
     self.generation = generation
+    presence.reconcile(
+      current: installed.document, installed: installed.document, version: installed.version)
   }
 }
 
@@ -687,6 +756,8 @@ extension InkSession {
       }
       shared.contributions = next
       current = State(document: result, index: index)
+      shared.presence.reconcile(
+        current: result, installed: shared.installed.document, version: shared.installed.version)
       changed(true, protected: protectNow)
     } catch { issue = error.localizedDescription }
   }
@@ -713,11 +784,22 @@ extension InkSession {
         previewStatus = "Sharing changes…"
       }
       try Task.checkCancellation()
-      let next = try await shared.engine.exchangeDrawing(shared.installed, changes: changes) {
-        [queue, checkpointCache, disk, path] next, file, bytes in
-        try queue.sync {
-          try checkpointCache.install(next, file: file, prior: bytes, disk: disk, path: path)
+      let peerCommitted = shared.peerCommitted
+      shared.peerCommitted = false
+      let next: VaultSync.Drawing
+      do {
+        next = try await shared.engine.exchangeDrawing(
+          shared.installed, changes: changes, peerCommitted: peerCommitted
+        ) {
+          [queue, checkpointCache, disk, path] next, file, bytes in
+          try queue.sync {
+            try checkpointCache.install(next, file: file, prior: bytes, disk: disk, path: path)
+          }
         }
+      } catch {
+        // Keep the announcement for the retry, which may otherwise skip its pull.
+        if peerCommitted { shared.peerCommitted = true }
+        throw error
       }
       if next.version == shared.installed.version && changes == nil { return }
       shared.awaitingCanvas = next
@@ -741,11 +823,14 @@ extension InkSession {
     let needsRender = integrated != current.document
     let previousIndex = current.index
     cancel()
+    if received.bytes != original { edited = true }
     original = received.bytes
     base = VaultDisk.digest(original)
     shared.installed = received
     shared.awaitingCanvas = nil
     current = State(document: integrated, index: previousIndex)
+    shared.presence.reconcile(
+      current: integrated, installed: received.document, version: received.version)
     if integrated != received.document {
       changed(needsRender)
     } else {
@@ -759,25 +844,78 @@ extension InkSession {
     }
   }
 
+  /// Wake the Draw together loop now instead of at its next idle poll.
+  func kickTogether() {
+    if let nap {
+      self.nap = nil
+      nap.wake.resume()
+    } else {
+      kicked = true
+    }
+  }
+
+  private func endNap(_ id: UUID) {
+    guard let nap, nap.id == id else { return }
+    self.nap = nil
+    nap.wake.resume()
+  }
+
+  /// Sleep until the idle poll interval passes, a kick arrives or the task ends.
+  private func napTogether(_ duration: Duration) async {
+    if kicked {
+      kicked = false
+      return
+    }
+    // A replaced loop must never be left suspended.
+    if let stale = nap {
+      nap = nil
+      stale.wake.resume()
+    }
+    let id = UUID()
+    let timer = Task { [weak self] in
+      try? await Task.sleep(for: duration)
+      self?.endNap(id)
+    }
+    await withTaskCancellationHandler {
+      await withCheckedContinuation { nap = (id, $0) }
+    } onCancel: {
+      timer.cancel()
+    }
+    timer.cancel()
+  }
+
   func runTogether() async {
     guard let together else { return }
     together.paused = false
     previewStatus = "Drawing together"
+    together.presence.onRemoteCommit = { [weak self, weak together] in
+      together?.peerCommitted = true
+      self?.kickTogether()
+    }
+    var retriedBusy = false
     while !Task.isCancelled {
-      if closingTogether {
-        do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+      // Exchanges wait for the pen to lift. Check often so a short pause
+      // between strokes is enough, without consuming a pending kick.
+      if closingTogether || gestureStart != nil {
+        do { try await Task.sleep(for: .milliseconds(closingTogether ? 100 : 32)) } catch { return }
         continue
       }
       do {
         try await exchangeTogether()
+        retriedBusy = false
         if !dirty { previewStatus = "Drawing together" }
       } catch SyncFault.busy {
-        // A parallel upload won the conditional commit.
+        // A parallel upload won the conditional commit, or another sync holds
+        // the vault lock. Retry once at once: the next exchange refreshes and
+        // rebases these strokes. Later attempts wait for the idle poll.
+        if !retriedBusy { kickTogether() }
+        retriedBusy = true
       } catch is VaultSync.DrawingWriteFailure {
         previewStatus = "Local save failed · Retrying"
         do { try await Task.sleep(for: .seconds(2)) } catch { return }
       } catch is URLError {
         previewStatus = "Offline · Retrying"
+        do { try await Task.sleep(for: .seconds(1)) } catch { return }
       } catch {
         guard !Task.isCancelled else { return }
         together.paused = true
@@ -785,7 +923,7 @@ extension InkSession {
         issue = error.localizedDescription
         return
       }
-      do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+      await napTogether(.milliseconds(450))
     }
   }
 
@@ -802,7 +940,14 @@ extension InkSession {
         return
       }
       if together?.awaitingCanvas != nil { try await exchangeTogether() }
-      if dirty { try await exchangeTogether() }
+      if dirty {
+        do {
+          try await exchangeTogether()
+        } catch SyncFault.busy {
+          // A save from an outdated version is rejected. The retry pulls first.
+          try await exchangeTogether()
+        }
+      }
       guard !dirty else { throw SyncFault.busy }
     } catch {
       closingTogether = false

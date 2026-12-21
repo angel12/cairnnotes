@@ -5,6 +5,13 @@ import XCTest
 @testable import Cairn
 
 final class InkVaultTests: XCTestCase {
+  #if os(macOS)
+    private static let isVirtualMachine: Bool = {
+      var present: Int32 = 0
+      var size = MemoryLayout<Int32>.size
+      return sysctlbyname("kern.hv_vmm_present", &present, &size, nil, 0) == 0 && present == 1
+    }()
+  #endif
   private let drawing = "Field/Creek.cairnink"
   private let summary = "Notes/Summary.md"
 
@@ -644,6 +651,11 @@ final class InkVaultTests: XCTestCase {
     XCTAssertEqual(pdf.page(at: 1)?.bounds(for: .mediaBox), doc.pages[1].bounds)
     XCTAssertTrue(pdf.string?.contains("Slope") == true)
     #if os(macOS)
+      // Vision's text model needs the Neural Engine, which macOS virtual machines such as
+      // GitHub-hosted runners do not expose; the export checks above still run there.
+      if Self.isVirtualMachine {
+        throw XCTSkip("Vision text recognition needs a physical Mac")
+      }
       // Exercise the actual Vision request without assuming a transcription of a diagram.
       _ = try doc.pages[0].recognizeInk()
     #endif

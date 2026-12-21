@@ -30,17 +30,15 @@ env:
 
 jobs:
   apps:
-    # Keep code from forks off the persistent Mac mini.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, macOS, ARM64, Hermes-Mini]
+    # GitHub-hosted macOS 27 image; the Xcode version is pinned below.
+    runs-on: xcode-27
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Locate Homebrew and Rust tools outside interactive shells
-        run: |
-          printf '%s\n' /opt/homebrew/bin /opt/homebrew/opt/rustup/bin "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Select Xcode 27.1
+        run: sudo xcode-select -s /Applications/Xcode_27.1.app
       - name: Install XcodeGen
         run: |
           curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" \
@@ -53,7 +51,7 @@ jobs:
       - name: Prepare bindings, libraries and project
         run: ./scripts/prepare.sh
       - name: Use ad hoc signing for Mac debug builds and tests
-        # Keep the runner's personal signing identity out of both the app and test bundle.
+        # Hosted runners have no signing identity; sign the Mac app and test bundle ad hoc.
         run: |
           cat > "$RUNNER_TEMP/ci-signing.xcconfig" <<'EOF'
           CODE_SIGN_STYLE[sdk=macosx*][config=Debug] = Manual
