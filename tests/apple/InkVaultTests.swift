@@ -1,3 +1,4 @@
+import AVFoundation
 import PDFKit
 import XCTest
 
@@ -26,6 +27,328 @@ final class InkVaultTests: XCTestCase {
       "🏔 [[Creek.cairnink#^diagram|slope]] [gap](../Field/Creek.cairnink#page=p1&x=145&y=100)\r\n[[/Field/Creek.cairnink#^diagram]] \u{60}[[Creek.cairnink]]\u{60}\r\n"
     try disk.create(summary, data: Data(body.utf8))
     return disk
+  }
+
+  private func makeClip(at url: URL) throws {
+    let file = try AVAudioFile(
+      forWriting: url,
+      settings: [
+        AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 44100,
+        AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 64000,
+      ])
+    let buffer = try XCTUnwrap(
+      AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 4410))
+    buffer.frameLength = 4410
+    let samples = try XCTUnwrap(buffer.floatChannelData)
+    samples[0].initialize(repeating: 0, count: 4410)
+    try file.write(from: buffer)
+  }
+
+  @MainActor func testRecordingRollbackKeepsPreviewAndPriorEdits() async throws {
+    for dirty in [false, true] {
+      let disk = try vault()
+      let saved = InkDocument(pages: [.blank()])
+      let bytes = try saved.encoded()
+      let session = InkSession(disk: disk, path: drawing, bytes: bytes, document: saved, index: 0)
+      let channel = try XCTUnwrap(session.startPreview(refreshEvery: 4))
+      let stroke = try XCTUnwrap(
+        InkExperiment.document(InkExperiment.drawing()).pages[0].strokes.first)
+      if dirty { session.edit { $0.page.strokes.append(stroke) } }
+      let before = session.current.document
+      let url = try disk.recordingDraft(drawing, create: true)
+      try makeClip(at: url)
+      let clip = try NoteAttachment(draft: url)
+      let conflict = "Field/" + clip.name
+      XCTAssertThrowsError(
+        try session.installMedia(clip) { embed in
+          // Simulate an external file arriving after staging, so the final rename fails.
+          try disk.create(conflict, data: Data([42]))
+          return .init(
+            id: "audio", text: embed, markdown: true, x: 0, y: 0,
+            width: 210, height: 44, fontSize: 18)
+        })
+      XCTAssertEqual(try disk.file(conflict).read(), Data([42]))
+      XCTAssertEqual(try Data(contentsOf: url), clip.data)
+      XCTAssertEqual(session.current.document, before)
+      XCTAssertEqual(session.dirty, dirty)
+      XCTAssertEqual(session.edited, dirty)
+      XCTAssertEqual(session.canUndo, dirty)
+      XCTAssertFalse(session.canRedo)
+      let drafts = try VaultIndex(disk).drafts
+      if dirty {
+        let draft = try XCTUnwrap(drafts.first)
+        XCTAssertEqual(try InkDocument.read(Data(draft.body.utf8)), before)
+      } else {
+        XCTAssertTrue(drafts.isEmpty)
+      }
+      var next = stroke
+      next.id = UUID().uuidString
+      session.edit { $0.page.strokes.append(next) }
+      session.stopPreview()
+      var projection = try InkPreviewProjection(session: channel.id, bytes: bytes)
+      var last: InkDocument?
+      for await frame in channel.frames {
+        try projection.receive(frame)
+        if let document = projection.document { last = document }
+      }
+      XCTAssertEqual(last, session.current.document)
+      try session.discard()
+    }
+  }
+
+  @MainActor func testRecordingRetryAndMultipleDrafts() throws {
+    let disk = try vault()
+    let url = try disk.recordingDraft(drawing, create: true)
+    try makeClip(at: url)
+    let other = url.deletingLastPathComponent().appending(
+      path:
+        VaultDisk.digest(Data(drawing.utf8)) + "." + UUID().uuidString + ".m4a")
+    try FileManager.default.copyItem(at: url, to: other)
+    let first = try disk.recordingDraft(drawing)
+    XCTAssertEqual(first.lastPathComponent, min(url.lastPathComponent, other.lastPathComponent))
+    let a = NoteRecorder()
+    let b = NoteRecorder()
+    a.observe(disk, path: drawing)
+    b.observe(disk, path: drawing)
+    a.leave()
+    XCTAssertTrue(b.canRetry)
+    b.cancel()
+    XCTAssertThrowsError(try disk.requireNoRecording(drawing))
+    let clip = try NoteAttachment(draft: disk.recordingDraft(drawing))
+    let bytes = try disk.file(drawing).read()
+    let session = InkSession(
+      disk: disk, path: drawing, bytes: bytes,
+      document: try InkDocument.read(bytes), index: 0)
+    let initial = session.current.document
+    let asset = try session.installMedia(clip) { embed in
+      .init(
+        id: "audio", text: embed, markdown: true, x: 0, y: 0, width: 210, height: 44, fontSize: 18)
+    }
+    XCTAssertEqual(try disk.file(asset).read(), clip.data)
+    XCTAssertEqual(try session.installMedia(clip) { _ in throw InkError.invalid }, asset)
+    session.undo()
+    XCTAssertEqual(session.current.document, initial)
+    try session.discard()
+  }
+
+  @MainActor func testFailedRecordingRecoversAcrossWindowsAndRetriesWithoutDuplicates() throws {
+    let disk = try vault()
+    let url = try disk.recordingDraft(summary, create: true)
+    try makeClip(at: url)
+    let first = NoteRecorder()
+    first.recover(disk, path: summary)
+    XCTAssertTrue(first.canRetry)
+    let second = NoteRecorder()
+    second.recover(disk, path: summary)
+    XCTAssertFalse(second.active)
+    var attempted: String?
+    first.finish { clip in
+      _ = try clip.install(in: disk, beside: summary) { embed in
+        attempted = embed
+        throw VaultIssue("Note is busy")
+      }
+    }
+    XCTAssertEqual(first.issue, "Note is busy")
+    XCTAssertTrue(first.canRetry)
+    XCTAssertTrue(try VaultIndex(disk).assets.filter(VaultIndex.isAudio).isEmpty)
+    NoteRecorder.stopForTermination()
+    XCTAssertFalse(first.active)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+    let move = try VaultIndex(disk).plan(from: summary, to: "Notes/Renamed.md")
+    XCTAssertThrowsError(try disk.move(move))
+    XCTAssertThrowsError(try disk.trash(summary))
+    second.recover(disk, path: drawing)
+    XCTAssertFalse(second.active)
+    second.recover(disk, path: summary)
+    XCTAssertTrue(second.active)
+    second.finish { clip in
+      let retried = try clip.install(in: disk, beside: summary) { embed in
+        XCTAssertEqual(embed, attempted)
+      }
+      XCTAssertEqual(try disk.file(retried).read(), clip.data)
+    }
+    XCTAssertNil(second.issue)
+    XCTAssertFalse(second.active)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    XCTAssertNoThrow(try disk.move(move))
+  }
+
+  @MainActor func testRecordingHandoffAndCancellationAfterFailedInsert() throws {
+    let disk = try vault()
+    let url = try disk.recordingDraft(summary, create: true)
+    try makeClip(at: url)
+    #if os(iOS) && targetEnvironment(simulator)
+      // Simulator files have no protection class to read back. Check the actual request.
+      final class RecordingManager: FileManager, @unchecked Sendable {
+        var requested: FileProtectionType?
+        override func setAttributes(
+          _ attributes: [FileAttributeKey: Any], ofItemAtPath path: String
+        ) throws {
+          requested = attributes[.protectionKey] as? FileProtectionType
+          try super.setAttributes(attributes, ofItemAtPath: path)
+        }
+      }
+      let manager = RecordingManager()
+      try VaultDisk.protectRecording(url, using: manager)
+      XCTAssertEqual(manager.requested, .completeUnlessOpen)
+    #else
+      try VaultDisk.protectRecording(url)
+      #if os(iOS)
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        XCTAssertEqual(attributes[.protectionKey] as? FileProtectionType, .completeUnlessOpen)
+      #endif
+    #endif
+    // Read fresh metadata. Some hosted Mac volumes accept the exclusion but
+    // report false even for a file marked directly through Foundation.
+    func excluded(_ file: URL) throws -> Bool {
+      let fresh = URL(fileURLWithPath: file.path)
+      return try XCTUnwrap(fresh.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup)
+    }
+    var expected = true
+    #if os(macOS)
+      if Self.isVirtualMachine {
+        var control = url.deletingLastPathComponent().appending(path: "control.m4a")
+        defer { try? FileManager.default.removeItem(at: control) }
+        try Data([1]).write(to: control)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try control.setResourceValues(values)
+        expected = try excluded(control)
+      }
+    #endif
+    XCTAssertEqual(try excluded(url), expected)
+    let a = NoteRecorder()
+    let b = NoteRecorder()
+    a.observe(disk, path: summary)
+    b.observe(disk, path: summary)
+    XCTAssertTrue(a.active)
+    XCTAssertFalse(b.active)
+    a.close()
+    XCTAssertTrue(b.canRetry)
+    b.finish { clip in
+      _ = try clip.install(in: disk, beside: summary) { _ in throw VaultIssue("No space") }
+    }
+    XCTAssertEqual(b.issue, "No space")
+    b.cancel()
+    XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    let names = try FileManager.default.contentsOfDirectory(
+      atPath: disk.root.appending(path: "Notes").path)
+    XCTAssertEqual(names, ["Summary.md"])
+  }
+
+  @MainActor func testIdenticalTakesRemainSeparateAndRetryPreservesExistingAsset() throws {
+    let disk = try vault()
+    let url = try disk.recordingDraft(drawing, create: true)
+    try makeClip(at: url)
+    let clip = try NoteAttachment(draft: url)
+    let asset = try clip.install(in: disk, beside: drawing) { _ in }
+    XCTAssertThrowsError(
+      try clip.install(in: disk, beside: drawing) { _ in
+        throw VaultIssue("Failed insertion")
+      })
+    let recorder = NoteRecorder()
+    recorder.recover(disk, path: drawing)
+    recorder.cancel()
+    XCTAssertEqual(try disk.file(asset).read(), clip.data)
+    let next = try disk.recordingDraft(drawing, create: true)
+    try clip.data.write(to: next)
+    let other = try NoteAttachment(draft: next)
+    XCTAssertNotEqual(try other.install(in: disk, beside: drawing) { _ in }, asset)
+    XCTAssertEqual(try VaultIndex(disk).assets.filter(VaultIndex.isAudio).count, 2)
+  }
+
+  @MainActor func testInvalidClipStaysRecoverableUntilExplicitCancel() throws {
+    let disk = try vault()
+    let url = try disk.recordingDraft(drawing, create: true)
+    try Data([1, 2]).write(to: url)
+    let recorder = NoteRecorder()
+    recorder.recover(disk, path: drawing)
+    recorder.finish { _ in XCTFail("Invalid audio should not be attached") }
+    XCTAssertNotNil(recorder.issue)
+    XCTAssertTrue(recorder.canRetry)
+    recorder.cancel()
+    XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    XCTAssertFalse(recorder.active)
+  }
+
+  func testAudioLinksFollowUnsavedText() {
+    XCTAssertTrue(VaultIndex.audioLinks(in: "```\n![[First.m4a]]\n```").isEmpty)
+    XCTAssertEqual(VaultIndex.audioLinks(in: "🎙 ![[First.m4a]]").first?.start, 3)
+    XCTAssertEqual(VaultIndex.audioLinks(in: "![[First.m4a]]").map(\.target), ["First.m4a"])
+    XCTAssertTrue(VaultIndex.audioLinks(in: "[[First.m4a]] ![[Image.jpg]]").isEmpty)
+    XCTAssertEqual(
+      VaultIndex.audioLinks(in: "typing ![[Second.M4A]]").map(\.target), ["Second.M4A"])
+  }
+
+  @MainActor func testPDFExportsWithMissingCorruptAndOversizedImages() async throws {
+    let disk = try vault()
+    try disk.create("Field/Bad.jpg", data: Data([1, 2]))
+    try disk.create("Field/Large.jpg", data: Data(count: InkDocument.byteLimit + 1))
+    let index = try VaultIndex(disk)
+    let oversized = await NotePhoto.load(disk, path: "Field/Large.jpg")
+    XCTAssertNil(oversized)
+    var page = InkDocument.Page.blank()
+    for (i, name) in ["Bad.jpg", "Large.jpg", "Missing.jpg"].enumerated() {
+      page.boxes.append(
+        .init(
+          id: UUID().uuidString, text: "![[" + name + "]]", markdown: true,
+          x: 10, y: Double(i * 100), width: 300, height: 80, fontSize: 18))
+    }
+    let pdf = try await InkPDF(
+      document: InkDocument(pages: [page, .blank()]), index: index,
+      path: drawing, disk: disk)
+    XCTAssertEqual(pdf.skippedPhotos, ["Field/Bad.jpg", "Field/Large.jpg", "Missing.jpg"])
+    XCTAssertEqual(PDFDocument(data: pdf.data)?.pageCount, 2)
+  }
+
+  @MainActor func testMediaEmbedsSurviveDrawingAndMarkdownReload() async throws {
+    let disk = try vault()
+    let audio = "Field/Recording.m4a"
+    try disk.create(audio, data: Data([1, 2, 3]))
+    let png = try XCTUnwrap(
+      Data(
+        base64Encoded:
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+      ))
+    let (jpeg, size) = try NotePhoto.prepare(png)
+    XCTAssertEqual(size, CGSize(width: 1, height: 1))
+    let attachment = try NoteAttachment(photo: jpeg)
+    let bytes = try disk.file(drawing).read()
+    let session = InkSession(
+      disk: disk, path: drawing, bytes: bytes, document: try InkDocument.read(bytes), index: 0)
+    XCTAssertThrowsError(try session.installMedia(attachment) { embed in
+      .init(id: "", text: embed, x: 0, y: 0, width: 1, height: 1, fontSize: 18)
+    })
+    XCTAssertFalse(try VaultIndex(disk).assets.contains("Field/" + attachment.name))
+    let photo = try session.installMedia(attachment) { embed in
+      .init(id: "photo", text: embed, markdown: true, x: 0, y: 0, width: 1, height: 1, fontSize: 18)
+    }
+    var page = InkDocument.Page.blank()
+    for asset in [audio, photo] {
+      XCTAssertTrue(asset.hasPrefix("Field/"))
+      page.boxes.append(
+        .init(
+          id: UUID().uuidString,
+          text: "![[" + (asset as NSString).lastPathComponent + "]]", markdown: true,
+          x: 20, y: asset == photo ? 100 : 20, width: 320, height: asset == photo ? 320 : 44,
+          fontSize: 18))
+    }
+    let source = "Field/Media.cairnink"
+    try disk.create(source, data: InkDocument(pages: [page]).encoded())
+    try disk.create("Field/Media.md", data: Data(page.boxes[0].text.utf8))
+    let index = try VaultIndex(disk)
+    let link = try XCTUnwrap(index.links["Field/Media.md"]?.first)
+    XCTAssertEqual(index.target(link, from: "Field/Media.md"), audio)
+    let doc = try InkDocument.read(disk.file(source).read())
+    XCTAssertEqual(
+      doc.pages[0].boxes.compactMap { $0.media(in: index, from: source) }, [audio, photo])
+    var mixed = page.boxes[0]
+    mixed.text += " text " + page.boxes[1].text
+    XCTAssertNil(mixed.media(in: index, from: source))
+    let pdf = try await InkPDF(document: doc, index: index, path: source, disk: disk)
+    XCTAssertEqual(PDFDocument(data: pdf.data)?.pageCount, 1)
+    XCTAssertTrue(pdf.skippedPhotos.isEmpty)
+    XCTAssertThrowsError(try NoteAttachment(photo: Data()))
   }
 
   func testInterruptedDrawingInstallRecognizesOnlyTheTwoExpectedBases() throws {
@@ -182,6 +505,20 @@ final class InkVaultTests: XCTestCase {
     XCTAssertFalse(fm.fileExists(atPath: journal.path))
   }
 
+  func testPendingRecordingBlocksSyncBeforeAnyWrites() throws {
+    let disk = try vault()
+    let folder = try SyncFolder(root: disk.root, folder: "")
+    let current = try folder.scan()
+    let original = current.map { SyncRevision(fileID: UUID(), path: $0.key, bytes: $0.value) }
+    let plan = try SyncPlan.make(
+      base: original, remote: [], local: current, parent: UUID(), deleteMissing: false)
+    let draft = try folder.vault.recordingDraft(summary, create: true)
+    defer { try? FileManager.default.removeItem(at: draft) }
+    try Data([1]).write(to: draft)
+    XCTAssertThrowsError(try folder.install(plan, openPath: drawing) { XCTFail("Started writing") })
+    XCTAssertEqual(try folder.scan(), current)
+  }
+
   func testInterruptedSyncKeepsLateDrawing() throws {
     let disk = try vault()
     let folder = try SyncFolder(root: disk.root, folder: "")
@@ -312,6 +649,9 @@ final class InkVaultTests: XCTestCase {
         [.zero, CGPoint(x: 10, y: 42)], color: .black, marker: false)
       XCTAssertEqual(try stroke.pencilStroke().path.count, 2)
       XCTAssertEqual(stroke.tool, .pen)
+      let thick = try InkDocument.Stroke.pointer(
+        [.zero, CGPoint(x: 5, y: 10)], color: .blue, marker: true, thickness: 24)
+      XCTAssertEqual(thick.points.map(\.width), [24, 24])
       XCTAssertTrue(stroke.hit(CGPoint(x: 5, y: 21)))
       XCTAssertFalse(stroke.hit(CGPoint(x: 0, y: 42)))
     #endif

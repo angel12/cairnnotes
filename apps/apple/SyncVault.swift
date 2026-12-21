@@ -338,6 +338,12 @@ struct SyncFolder: Sendable {
     }
   }
 
+  func checkRecordingDeletions(_ plan: SyncPlan, output: [String: Data]) throws {
+    for path in plan.local.keys where output[path] == nil {
+      try vault.requireNoRecording(folder.isEmpty ? path : folder + "/" + path)
+    }
+  }
+
   @discardableResult
   func install(
     _ plan: SyncPlan, automatic: Bool = false, openPath: String? = nil,
@@ -349,6 +355,7 @@ struct SyncFolder: Sendable {
       throw NoteError.changed
     }
     try checkDestinations(plan.result)
+    try checkRecordingDeletions(plan, output: output)
     try beforeWrite()
     var wroteFiles = false
     var handled: String?
@@ -932,7 +939,8 @@ actor VaultSync {
     let lock = try acquire()
     defer { Darwin.close(lock) }
     try await archive.transport.checkOwnership()
-    let writesFiles = plan.local != plan.output
+    let output = plan.output
+    let writesFiles = plan.local != output
     let transitionURL = state.appending(path: "upload-transition.json")
     let trackActions = canInstallAutomatically != nil && plan.uploads && !writesFiles
     if trackActions {
@@ -962,6 +970,9 @@ actor VaultSync {
     // Refresh rechecks the role, including when the server has no new revisions.
     if plan.uploads, await archive.transport.access == .viewer { throw SyncFault.http(403) }
     try folder.validate()
+    // A restore can publish deletions before local installation. Check again at
+    // installation in case a recording started during the transfer.
+    if writesFiles && !journalAtInstall { try folder.checkRecordingDeletions(plan, output: output) }
     if !journalAtInstall { try record(plan, writesFiles: writesFiles) }
     if plan.uploads {
       var updated = archive

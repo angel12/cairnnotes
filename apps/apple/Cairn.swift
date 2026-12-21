@@ -41,6 +41,7 @@ import UniformTypeIdentifiers
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+      NoteRecorder.stopForTermination()
       Library.autosaveAllWindows()
     }
   }
@@ -83,6 +84,14 @@ struct NoteView: View {
   @State private var properties: Properties?
   @State private var showingTables = false
   @State private var tables: [[[String]]] = []
+  @StateObject private var recorder = NoteRecorder()
+  @State private var editingAudioLinks: [NoteLink] = []
+  private var recordings: [String] {
+    let current = links.isEmpty && dirty ? editingAudioLinks : links
+    var seen = Set<String>()
+    return current.filter(\.embed).compactMap { library.index.target($0, from: path) }
+      .filter { VaultIndex.isAudio($0) && seen.insert($0).inserted }
+  }
   private var images: [String] {
     var seen = Set<String>()
     return links.filter(\.embed).compactMap { library.index.target($0, from: path) }.filter {
@@ -105,8 +114,20 @@ struct NoteView: View {
         editable: !busy && !syncPending && !library.loading && original != nil,
         session: editor, mode: mode
       )
-      if mode == .formatted && !images.isEmpty { attachments }
+      if recorder.active {
+        RecordingBar(recorder: recorder, insert: insertRecording)
+      }
+      if !recordings.isEmpty || (mode == .formatted && !images.isEmpty) { attachments }
       footer
+    }
+    .onChange(of: recorder.active) { _, active in library.recording = active }
+    .alert(
+      "Recording",
+      isPresented: Binding(get: { recorder.issue != nil }, set: { if !$0 { recorder.issue = nil } })
+    ) {
+      Button("OK") {}
+    } message: {
+      Text(recorder.issue ?? "")
     }
     .navigationTitle(title)
     .navigationSubtitleOnMac(folder.isEmpty ? (library.root?.lastPathComponent ?? "") : folder)
@@ -158,9 +179,19 @@ struct NoteView: View {
       }
     }
     .sheet(isPresented: $showingTables) { TableViewer(tables: tables) }
+    .task(id: bodyText) {
+      guard dirty else { editingAudioLinks = links.filter(\.embed); return }
+      guard bodyText.utf8.count > 32_000 else { return }
+      do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+      let updated = await Task.detached(priority: .userInitiated) { [bodyText] in
+        VaultIndex.audioLinks(in: bodyText)
+      }.value
+      if !Task.isCancelled { editingAudioLinks = updated }
+    }
     .task(id: liveTaskID) { await collaborate() }
     .onAppear {
       if original == nil { read() }
+      recorder.observe(disk, path: path)
       library.composer = editor
       editor.view.pasteImage = paste
       editor.view.activate = activate
@@ -183,6 +214,8 @@ struct NoteView: View {
     }
     .onChange(of: scenePhase) { _, phase in if phase != .active { flushAutosave() } }
     .onDisappear {
+      recorder.close()
+      library.recording = false
       library.noteSheetOpen = false
       flushAutosave()
       if library.composer === editor { library.composer = nil }
@@ -469,6 +502,8 @@ struct NoteView: View {
       }.disabled(busy || syncPending || original == nil)
       Button("Rename or move…", systemImage: "folder") { library.action = .move }
         .disabled(dirty || library.locked)
+      Button("Record audio", systemImage: "mic") { recorder.start(disk, path: path) }
+        .disabled(recorder.active || busy || syncPending || library.loading || original == nil)
       Button("Paste image", systemImage: "photo") {
         if let bytes = CairnTextView.clipboardImage() {
           paste(bytes)
@@ -509,7 +544,10 @@ struct NoteView: View {
       Divider()
       ScrollView(.horizontal, showsIndicators: false) {
         HStack(spacing: 10) {
-          ForEach(images, id: \.self) { name in
+          ForEach(recordings, id: \.self) { name in
+            RecordingPlayer(disk: disk, path: name)
+          }
+          ForEach(mode == .formatted ? images : [], id: \.self) { name in
             Button {
               previewImage = name
             } label: {
@@ -678,6 +716,49 @@ struct NoteView: View {
     library.navigate(target, fragment: link.fragment)
   }
 
+  private func insertRecording(_ clip: NoteAttachment) throws {
+    guard library.root == root, library.selection == path, !busy, !syncPending, original != nil
+    else { throw VaultIssue("Wait for the note to finish loading, then retry.") }
+    editor.commitComposition()
+    let selection = editor.liveSelection
+    let previous = bodyText as NSString
+    var added: String?
+    do {
+      let asset = try clip.install(in: disk, beside: path) { embed in
+        if !VaultIndex.audioLinks(in: bodyText).contains(where: { $0.target == clip.name }) {
+          guard selection.location != NSNotFound, NSMaxRange(selection) <= previous.length else {
+            throw VaultIssue("Select an insertion point and retry.")
+          }
+          let proposed = previous.replacingCharacters(in: selection, with: embed)
+          guard VaultIndex.audioLinks(in: proposed).contains(where: {
+            $0.target == clip.name && $0.start == selection.location
+          }) else {
+            throw VaultIssue("Move the cursor to regular Markdown text and retry the recording.")
+          }
+          editor.insert(embed)
+          added = embed
+        }
+        guard VaultIndex.audioLinks(in: bodyText).contains(where: { $0.target == clip.name }),
+          library.autosave()
+        else {
+          throw VaultIssue("Couldn’t save the recording link. Retry insertion or keep it for later.")
+        }
+      }
+      library.index.addAsset(asset)
+    } catch {
+      // Undo only this insertion, preserving a selection it replaced and any merged edits.
+      if let added, selection.location != NSNotFound, NSMaxRange(selection) <= previous.length {
+        let range = NSRange(location: selection.location, length: added.utf16.count)
+        if NSMaxRange(range) <= bodyText.utf16.count, (bodyText as NSString).substring(with: range) == added {
+          editor.insert(previous.substring(with: selection), at: range)
+          editor.liveSelection = selection
+          flushAutosave()
+        }
+      }
+      throw error
+    }
+  }
+
   func paste(_ bytes: Data) {
     guard !busy, !syncPending, original != nil else { return }
     status = "Adding image…"
@@ -712,6 +793,7 @@ struct NoteView: View {
     status = "Saving…"
     // Stale offsets must never activate a link while typing.
     links = []
+    if value.utf8.count <= 32_000 { editingAudioLinks = VaultIndex.audioLinks(in: value) }
     library.stageDraft(
       drafts, disk: disk, path: path, original: original, text: value,
       canRebase: { !editor.liveComposing }
@@ -757,14 +839,14 @@ struct NoteView: View {
     return .note(original: data, body: draft.body, draft: draft)
   }
 
-  func read(discard: Bool = false) {
+  func read(discard: Bool = false, afterRecovery: Bool = false) {
     // Read-only until the text is loaded: a keystroke into an empty or stale
     // buffer would otherwise be saved over the note.
     original = nil
     do {
       if sample { syncPending = SampleStore(file: file, state: stateFile).pending }
       let listed = library.index.drafts.first(where: { $0.path == path })
-      let loaded = try Self.load(file, disk: disk, draft: discard ? nil : listed)
+      let loaded = try Self.load(file, disk: disk, draft: discard || afterRecovery ? nil : listed)
       guard case .note(let data, let body, let draft) = loaded else {
         if case .recovered(let copy) = loaded {
           status = "Your edits are in " + copy
@@ -777,8 +859,8 @@ struct NoteView: View {
       if discard {
         try drafts.clear(disk: disk, path: path)
         if let listed { try disk.clear(path, session: listed.session) }
-        library.saved(path: path, body: text)
       }
+      if discard || afterRecovery { library.saved(path: path, body: text) }
       if let draft, !body.utf8.elementsEqual(data) {
         // This editor now owns the draft; its save or discard removes it.
         try drafts.adopt(draft, disk: disk)
@@ -801,7 +883,7 @@ struct NoteView: View {
   }
 
   func save() {
-    guard dirty, library.root == root, library.selection == path, !library.locked else { return }
+    guard dirty, library.root == root, library.selection == path, !busy, !library.loading else { return }
     if library.installingRename == path {
       library.autosave()
       return
@@ -820,7 +902,13 @@ struct NoteView: View {
         try disk.create(copy, data: Data(bodyText.utf8))
         try drafts.clear(disk: disk, path: path)
         dirty = false
-        library.open(root, select: copy)
+        if recorder.active || library.recording {
+          // Keep the recorder bound to the original, with a fresh base for its embed.
+          library.index.addNote(copy, body: bodyText)
+          read(afterRecovery: true)
+        } else {
+          library.open(root, select: copy)
+        }
         library.error =
           "Another editor changed the original. Your edits were saved separately in " + copy
       } catch { status = error.localizedDescription }

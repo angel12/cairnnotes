@@ -13,9 +13,11 @@
       return false
     }
 
-    static func pointer(_ points: [CGPoint], color: NSColor, marker: Bool) throws -> Self {
+    static func pointer(
+      _ points: [CGPoint], color: NSColor, marker: Bool, thickness: CGFloat? = nil
+    ) throws -> Self {
       guard let first = points.first else { throw InkError.invalid }
-      let width = marker ? 18.0 : 3.0
+      let width = thickness ?? (marker ? 18.0 : 3.0)
       let samples = (points.count == 1 ? [first, first] : points).enumerated().map { i, p in
         PKStrokePoint(
           location: p, timeOffset: Double(i) / 120,
@@ -61,10 +63,11 @@
     @ObservedObject var pointer: InkPointer
     let marker: Bool
     let color: NSColor
+    let thickness: CGFloat
     var body: some View {
       pointer.line.stroke(
         Color(nsColor: color).opacity(marker ? 0.45 : 1),
-        style: StrokeStyle(lineWidth: marker ? 18 : 3, lineCap: .round, lineJoin: .round))
+        style: StrokeStyle(lineWidth: thickness, lineCap: .round, lineJoin: .round))
     }
   }
 
@@ -93,6 +96,8 @@
   struct InkCanvas: View {
     @ObservedObject var session: InkSession
     let mode: InkMode
+    var thickness: CGFloat = 3
+    var index = VaultIndex()
     let color: NSColor
     let finger: Bool
     let revision: UUID
@@ -215,17 +220,28 @@
                 .sRGB, red: stroke.rgba[0], green: stroke.rgba[1], blue: stroke.rgba[2],
                 opacity: stroke.tool == .marker ? 0.45 : 1),
               style: StrokeStyle(
-                lineWidth: stroke.tool == .marker ? 18 : 3, lineCap: .round, lineJoin: .round)
+                lineWidth: stroke.points.first?.width ?? thickness, lineCap: .round,
+                lineJoin: .round)
             )
             .offset(x: -page.editorBounds.minX, y: -page.editorBounds.minY)
           }
         }
         if mode == .pen || mode == .marker {
-          LiveInk(pointer: pointer, marker: mode == .marker, color: color)
+          LiveInk(pointer: pointer, marker: mode == .marker, color: color, thickness: thickness)
             .offset(x: -page.editorBounds.minX, y: -page.editorBounds.minY)
         }
         ForEach(page.boxes, id: \.id) { box in
-          Text(verbatim: box.text).font(.system(size: box.fontSize)).foregroundStyle(.black)
+          Group {
+            if let target = box.media(in: index, from: session.path) {
+              if VaultIndex.isImage(target) {
+                InkPhoto(disk: session.disk, path: target)
+              } else {
+                Label("Recording", systemImage: "waveform")
+              }
+            } else {
+              Text(verbatim: box.text).font(.system(size: box.fontSize))
+            }
+          }.foregroundStyle(.black)
             .frame(width: box.width, height: box.height, alignment: .topLeading)
             .clipped().border(mode == .text ? .teal : .clear).offset(
               x: box.x - page.editorBounds.minX, y: box.y - page.editorBounds.minY)
@@ -274,7 +290,7 @@
       case .pen, .marker:
         do {
           let stroke = try InkDocument.Stroke.pointer(
-            pointer.samples, color: color, marker: mode == .marker)
+            pointer.samples, color: color, marker: mode == .marker, thickness: thickness)
           if session.edit(resetCanvas: true, { $0.page.strokes.append(stroke) }) {
             pending.append(stroke)
           }

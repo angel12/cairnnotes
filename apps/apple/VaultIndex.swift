@@ -138,7 +138,7 @@ struct VaultIndex {
       }
       saved(path: path, body: body)
     }
-    for asset in assets where !Self.isImage(asset) {
+    for asset in assets where !Self.isImage(asset) && !Self.isAudio(asset) {
       if Self.isInk(asset) {
         do {
           let input = try Self.readDrawing(disk.file(asset))
@@ -175,6 +175,16 @@ struct VaultIndex {
     do { trash = try disk.trashed() } catch {
       warnings.append("Trash unavailable · " + error.localizedDescription)
     }
+  }
+
+  // Use the current buffer for playback without exposing stale navigation offsets.
+  static func audioLinks(in body: String) -> [NoteLink] {
+    guard body.contains("!") else { return [] }
+    return noteLinks(source: body).filter { $0.embed && isAudio($0.target.components(separatedBy: "#")[0]) }
+  }
+
+  static func isAudio(_ path: String) -> Bool {
+    path.lowercased().hasSuffix(".m4a")
   }
 
   static func isImage(_ path: String) -> Bool {

@@ -15,6 +15,7 @@ settings:
     "OTHER_LDFLAGS[sdk=macosx*]": "$(SRCROOT)/target/$(CAIRN_RUST_PROFILE)/libcairn.a"
     "OTHER_LDFLAGS[sdk=iphonesimulator*]": "$(SRCROOT)/target/aarch64-apple-ios-sim/$(CAIRN_RUST_PROFILE)/libcairn.a"
     "OTHER_LDFLAGS[sdk=iphoneos*]": "$(SRCROOT)/target/aarch64-apple-ios/$(CAIRN_RUST_PROFILE)/libcairn.a"
+    INFOPLIST_KEY_NSMicrophoneUsageDescription: Record audio to attach to your notes.
     INFOPLIST_KEY_UILaunchScreen_Generation: YES
     INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
     INFOPLIST_KEY_UIRequiresFullScreen: NO

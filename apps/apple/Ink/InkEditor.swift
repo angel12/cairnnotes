@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftUI
 
 #if os(macOS)
@@ -17,6 +18,12 @@ private func copyInkLink(_ text: String) {
 
 struct InkEditor: View {
   @ObservedObject var session: InkSession
+  @ObservedObject var library: Library
+  @StateObject private var recorder = NoteRecorder()
+  @State private var photo: PhotosPickerItem?
+  @State private var pendingPhoto: (Data, CGSize)?
+  @AppStorage("inkPenWidth") private var penWidth = 3.0
+  @AppStorage("inkMarkerWidth") private var markerWidth = 18.0
   let finish: (String) -> Void
   @Environment(\.scenePhase) private var scene
   @State private var mode = InkMode.pen
@@ -36,9 +43,19 @@ struct InkEditor: View {
     NavigationStack {
       VStack(spacing: 0) {
         tools
+        if recorder.active {
+          RecordingBar(recorder: recorder, insert: insertRecording)
+        }
+        if pendingPhoto != nil {
+          HStack {
+            Text("Tap the page to place your photo.").font(.caption)
+            Button("Cancel") { pendingPhoto = nil }
+          }
+        }
         Divider()
         InkCanvas(
-          session: session, mode: mode, color: mode == .marker ? markerColor : penColor,
+          session: session, mode: mode, thickness: mode == .marker ? markerWidth : penWidth,
+          index: library.index, color: mode == .marker ? markerColor : penColor,
           finger: finger, revision: session.canvasRevision, tap: editText, pin: choosePin
         )
         .padding(8).background(Color.secondary.opacity(0.1))
@@ -88,10 +105,11 @@ struct InkEditor: View {
           ToolbarItem(placement: .cancellationAction) {
             Button(session.dirty ? (session.recovered ? "Close" : "Discard") : "Done") {
               if session.dirty { discard = true } else { finish(session.path) }
-            }
+            }.disabled(recorder.active)
           }
           ToolbarItem(placement: .confirmationAction) {
-            Button("Save") { save() }.disabled(!session.dirty).keyboardShortcut("s")
+            Button("Save") { save() }.disabled(!session.dirty || recorder.active).keyboardShortcut(
+              "s")
           }
         }
       }
@@ -142,7 +160,7 @@ struct InkEditor: View {
             guard session.edit({ $0.page.pins.append(item) }) else { return }
           }
           save(pin: item)
-        }
+        }.disabled(recorder.active)
         Button("Copy fixed coordinates") { copyCoordinate(item) }.disabled(coordinate == nil)
       } message: { _ in
         Text(
@@ -170,7 +188,41 @@ struct InkEditor: View {
         Text(session.issue ?? "Try saving again.")
       }
       .sheet(item: $textBox) { box in
-        InkTextEditor(session: session, box: box).presentationDetents([.medium, .large])
+        if let target = box.media(in: library.index, from: session.path) {
+          VStack(spacing: 16) {
+            if VaultIndex.isImage(target) {
+              InkPhoto(disk: session.disk, path: target).frame(maxHeight: 300)
+              HStack {
+                ForEach([160, 320, 480], id: \.self) { length in
+                  Button("\(length) pt") {
+                    let scale = min(
+                      Double(length) / max(box.width, box.height),
+                      page.editorSize.width / box.width, page.editorSize.height / box.height)
+                    session.updateBox(box.id) {
+                      $0.width *= scale
+                      $0.height *= scale
+                      let origin = page.clamped(
+                        CGPoint(x: box.x, y: box.y),
+                        size: CGSize(width: $0.width, height: $0.height))
+                      $0.x = origin.x
+                      $0.y = origin.y
+                    }
+                    textBox = nil
+                  }
+                }
+              }
+            } else {
+              RecordingPlayer(disk: session.disk, path: target)
+            }
+            Button("Remove from page", role: .destructive) {
+              session.removeBox(box.id)
+              textBox = nil
+            }
+            Button("Done") { textBox = nil }
+          }.padding().frame(minWidth: 280, minHeight: 160).presentationDetents([.medium, .large])
+        } else {
+          InkTextEditor(session: session, box: box).presentationDetents([.medium, .large])
+        }
       }
       .alert(
         "Drawing",
@@ -189,7 +241,32 @@ struct InkEditor: View {
     .task(id: scene) {
       if scene == .active { await session.together?.presence.run(session) }
     }
-    .onDisappear { session.stopPreview() }
+    .task(id: photo) {
+      guard let photo else { return }
+      do {
+        guard let data = try await photo.loadTransferable(type: Data.self) else {
+          throw VaultIssue("Couldn’t load this photo.")
+        }
+        let prepared = try await Task.detached { try NotePhoto.prepare(data) }.value
+        guard !Task.isCancelled else { return }
+        mode = .text
+        pendingPhoto = prepared
+      } catch { if !Task.isCancelled { session.issue = error.localizedDescription } }
+      if !Task.isCancelled { self.photo = nil }
+    }
+    .onChange(of: recorder.issue) { _, issue in
+      if let issue {
+        session.issue = issue
+        recorder.issue = nil
+      }
+    }
+    .onAppear {
+      if session.together == nil { recorder.observe(session.disk, path: session.path) }
+    }
+    .onDisappear {
+      recorder.close()
+      session.stopPreview()
+    }
     .interactiveDismissDisabled()
     .disabled(session.saving || session.closingTogether || lookingUp)
     .overlay {
@@ -274,6 +351,7 @@ struct InkEditor: View {
         }
         ForEach(session.together == nil ? InkMode.allCases : [.pen, .marker], id: \.self) { tool in
           Button {
+            pendingPhoto = nil
             mode = tool
           } label: {
             VStack(spacing: 3) {
@@ -287,6 +365,17 @@ struct InkEditor: View {
         }
         Divider()
         if mode == .pen || mode == .marker {
+          Menu {
+            Picker("Line thickness", selection: mode == .pen ? $penWidth : $markerWidth) {
+              ForEach(mode == .pen ? [1, 2, 3, 5, 8] : [6, 12, 18, 24, 32], id: \.self) { width in
+                Text("\(width) pt").tag(Double(width))
+              }
+            }
+          } label: {
+            Label(
+              "\(Int(mode == .pen ? penWidth : markerWidth)) pt",
+              systemImage: "line.3.horizontal.decrease")
+          }.accessibilityLabel("Line thickness").help("Line thickness")
           Menu {
             ForEach(["Black", "Blue", "Red", "Green", "Yellow", "Purple"], id: \.self) { name in
               Button(name) {
@@ -303,6 +392,15 @@ struct InkEditor: View {
               .overlay(Circle().stroke(.gray)).frame(width: 24, height: 24).padding(9)
           }.accessibilityLabel("Ink color")
         }
+        if session.together == nil {
+          PhotosPicker(selection: $photo, matching: .images) {
+            Label("Photo", systemImage: "photo")
+          }
+          Button("Record audio", systemImage: "mic") {
+            recorder.start(session.disk, path: session.path)
+          }
+          .disabled(recorder.active)
+        }
         #if os(iOS)
           Toggle(isOn: $finger) { Label("Finger drawing", systemImage: "hand.draw") }
             .labelStyle(.iconOnly).toggleStyle(.button).help("Draw with a finger")
@@ -311,7 +409,54 @@ struct InkEditor: View {
     }.fixedSize(horizontal: false, vertical: true)
   }
 
+  private func recordingBox(_ embed: String) throws -> InkDocument.Box {
+    let occupied = page.boxes.map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }
+    let size = CGSize(width: 210, height: 44)
+    var point = CGPoint(x: 24, y: 24)
+    while true {
+      let box = mediaBox(embed, size: size, at: point)
+      let frame = CGRect(x: box.x, y: box.y, width: box.width, height: box.height)
+      if !occupied.contains(where: { $0.intersects(frame) }) { return box }
+      if frame.minY < page.editorBounds.maxY - frame.height {
+        point.y = frame.maxY + 8
+      } else if frame.minX < page.editorBounds.maxX - frame.width {
+        point = CGPoint(x: frame.maxX + 8, y: 24)
+      } else {
+        throw VaultIssue("Make room on this page or add a page, then retry the recording.")
+      }
+    }
+  }
+
+  private func insertRecording(_ clip: NoteAttachment) throws {
+    try SavedPair.requireInkAccess(session.disk.root, path: session.path)
+    let asset = try session.installMedia(clip, makeBox: recordingBox)
+    library.index.addAsset(asset)
+    mode = .text
+  }
+
+  private func mediaBox(_ embed: String, size: CGSize, at point: CGPoint) -> InkDocument.Box {
+    let scale = min(1, page.editorSize.width / size.width, page.editorSize.height / size.height)
+    let fitted = CGSize(width: size.width * scale, height: size.height * scale)
+    let origin = page.clamped(point, size: fitted)
+    return InkDocument.Box(
+      id: UUID().uuidString,
+      text: embed, markdown: true,
+      x: origin.x, y: origin.y, width: fitted.width, height: fitted.height, fontSize: 18)
+  }
+
   private func editText(_ p: CGPoint, _ id: String?) {
+    if let (data, size) = pendingPhoto {
+      do {
+        try SavedPair.requireInkAccess(session.disk.root, path: session.path)
+        let asset = try session.installMedia(NoteAttachment(photo: data)) { embed in
+          mediaBox(embed, size: size, at: p)
+        }
+        library.index.addAsset(asset)
+        mode = .text
+        pendingPhoto = nil
+      } catch { session.issue = error.localizedDescription }
+      return
+    }
     if let id {
       textBox = page.boxes.first { $0.id == id }
       return
@@ -477,10 +622,10 @@ private struct InkTextEditor: View {
 }
 
 #if os(iOS)
-  @MainActor private final class DraftBackgroundTime {
+  @MainActor final class DraftBackgroundTime {
     private var identifier: UIBackgroundTaskIdentifier = .invalid
     init() {
-      identifier = UIApplication.shared.beginBackgroundTask(withName: "Save drawing draft") {
+      identifier = UIApplication.shared.beginBackgroundTask(withName: "Save note draft") {
         [weak self] in
         self?.end()
       }

@@ -211,6 +211,7 @@ struct InkReader: View {
       library.selection == path
     else { return }
     do {
+      if together != nil { try VaultDisk(root: root).requireNoRecording(path) }
       try SavedPair.requireInkAccess(root, path: path)
       clearPreview()
       library.noteSheetOpen = true
@@ -240,7 +241,7 @@ struct InkReader: View {
   }
 
   private func editor(_ editing: InkSession) -> some View {
-    InkEditor(session: editing) { saved in
+    InkEditor(session: editing, library: library) { saved in
       nextPath = saved
       untouched = !editing.recovered && !editing.edited && saved == path
       if saved != path {
@@ -289,7 +290,9 @@ struct InkReader: View {
               Task {
                 defer { preparing = false }
                 do {
-                  pdf = try await InkPDF(document: document, index: library.index, path: path)
+                  pdf = try await InkPDF(
+                    document: document, index: library.index, path: path,
+                    disk: VaultDisk(root: root))
                   exporting = true
                 } catch { library.error = error.localizedDescription }
               }
@@ -410,7 +413,12 @@ struct InkReader: View {
       "Draw together and save automatically?", isPresented: $confirmTogether,
       titleVisibility: .visible
     ) {
-      Button("Draw together") { joining = true }
+      Button("Draw together") {
+        do {
+          try VaultDisk(root: root).requireNoRecording(path)
+          joining = true
+        } catch { library.error = error.localizedDescription }
+      }
     } message: {
       Text(
         "Pen and marker strokes are saved to your private vault and its encrypted history as you draw. Other participants see your cursor name, page and live pen movements. The server sees timing and sizes. Undo affects only strokes you add in this session. Closing does not discard shared ink."
@@ -424,8 +432,15 @@ struct InkReader: View {
       isPresented: $exporting, document: pdf, contentType: .pdf,
       defaultFilename: ((path as NSString).lastPathComponent as NSString).deletingPathExtension
     ) { result in
-      pdf = nil
-      if case .failure(let error) = result { library.error = error.localizedDescription }
+      defer { pdf = nil }
+      switch result {
+      case .failure(let error): library.error = error.localizedDescription
+      case .success:
+        if let skipped = pdf?.skippedPhotos, !skipped.isEmpty {
+          library.error =
+            "PDF saved with placeholders for unavailable photos: " + skipped.joined(separator: ", ")
+        }
+      }
     }
     .sheet(isPresented: $recognize) {
       if let document, let original {
@@ -657,19 +672,30 @@ private struct InkPageView<Pages: View>: View {
         let line =
           box.markdown == true
           ? ReadingLine(box.text, index: library.index, path: path, includeNotes: true) : nil
-        Text(line?.text ?? AttributedString(box.text))
-          .environment(
-            \.openURL,
-            OpenURLAction { url in
-              guard let target = line?.drawings[url] else { return .discarded }
-              library.navigate(target.path, fragment: target.fragment)
-              return .handled
+        Group {
+          if let target = box.media(in: library.index, from: path), let root = library.root {
+            if VaultIndex.isImage(target) {
+              InkPhoto(disk: VaultDisk(root: root), path: target)
+            } else {
+              RecordingPlayer(disk: VaultDisk(root: root), path: target).id(target)
+                .buttonStyle(.plain).font(.system(size: box.fontSize * scale))
             }
-          ).font(.system(size: box.fontSize * scale))
-          .foregroundStyle(.black).textSelection(.enabled)
-          .frame(width: box.width * scale, height: box.height * scale, alignment: .topLeading)
-          .clipped().offset(
-            x: (box.x - page.bounds.minX) * scale, y: (box.y - page.bounds.minY) * scale)
+          } else {
+            Text(line?.text ?? AttributedString(box.text))
+              .environment(
+                \.openURL,
+                OpenURLAction { url in
+                  guard let target = line?.drawings[url] else { return .discarded }
+                  library.navigate(target.path, fragment: target.fragment)
+                  return .handled
+                }
+              ).font(.system(size: box.fontSize * scale))
+              .foregroundStyle(.black).textSelection(.enabled)
+          }
+        }
+        .frame(width: box.width * scale, height: box.height * scale, alignment: .topLeading)
+        .clipped().offset(
+          x: (box.x - page.bounds.minX) * scale, y: (box.y - page.bounds.minY) * scale)
       }
       if let point, highlight {
         Circle().fill(.yellow.opacity(0.35)).overlay(Circle().stroke(.orange, lineWidth: 3))
@@ -705,7 +731,9 @@ extension InkDocument.Page {
     #if os(macOS)
       var rendered: NSImage?
       if let light = NSAppearance(named: .aqua) {
-        light.performAsCurrentDrawingAppearance { rendered = drawing.image(from: rect, scale: scale) }
+        light.performAsCurrentDrawingAppearance {
+          rendered = drawing.image(from: rect, scale: scale)
+        }
       }
     #else
       var rendered: UIImage?
