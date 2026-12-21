@@ -510,6 +510,13 @@ actor VaultSync {
   // A remote commit is immutable. If installation fails, finish that exact
   // revision before considering any later edits or issuing another publish.
   private var pendingDrawing: (parent: UUID, drawing: Drawing)?
+  // The drawing version this device's archive was current with after its
+  // last join or exchange. An exchange clears it once it holds the lock, and
+  // a missing value only costs a pull. A save from that version skips its
+  // leading pull. If a peer committed meanwhile, the parts land out of
+  // sequence and flush pulls and rejects the stale parent, or the conditional
+  // publish fails. Either becomes busy, and the retry pulls first.
+  private var drawingCurrent: UUID?
   typealias DrawingInstaller = @Sendable (Drawing, NoteFile, Data) throws -> Void
 
   private func drawingBase(path: String) throws -> (UUID, Data) {
@@ -551,20 +558,26 @@ actor VaultSync {
       file.bytes == bytes, file.document == nil
     else { throw VaultIssue("This drawing has local changes. Open Private sync and choose Preview changes.") }
     _ = try await archive.inkHead(from: installed, file: file.fileID)
+    drawingCurrent = installed
     return Drawing(path: path, file: file.fileID, version: installed, bytes: bytes,
       document: try InkDocument.read(bytes))
   }
 
   /// Commit just this file against the latest compatible encrypted manifest.
   /// Nothing is installed until the server has accepted the conditional write.
+  /// Pass `peerCommitted` when another participant announced a newer version.
   func exchangeDrawing(
-    _ prior: Drawing, changes: InkContributions?,
+    _ prior: Drawing, changes: InkContributions?, peerCommitted: Bool = false,
     install: DrawingInstaller? = nil
   ) async throws -> Drawing {
     let lock = try acquire()
     defer { Darwin.close(lock) }
+    let caughtUp = await archive.isCurrent
+    let known =
+      caughtUp && drawingCurrent == prior.version && !peerCommitted && pendingDrawing == nil
+    drawingCurrent = nil
     try await archive.transport.checkOwnership()
-    try await refresh()
+    if changes == nil || !known { try await refresh() }
     guard await archive.transport.access == .editor else { throw SyncFault.http(403) }
     guard !hasPendingWork else { throw SyncFault.historyChanged }
     if let pending = pendingDrawing {
@@ -585,7 +598,10 @@ actor VaultSync {
       else { throw SyncFault.historyChanged }
       return try installDrawing(next, parent: prior.version, replacing: current, install: install)
     }
-    if changes == nil, archive.history.last?.id == prior.version { return prior }
+    if changes == nil, archive.history.last?.id == prior.version {
+      drawingCurrent = prior.version
+      return prior
+    }
     let (installed, current) = try drawingBase(path: prior.path)
     guard current == prior.bytes else { throw NoteError.changed }
     guard installed == prior.version else { throw SyncFault.historyChanged }
@@ -637,7 +653,10 @@ actor VaultSync {
     if version == head { try Task.checkCancellation() }
     let next = Drawing(
       path: prior.path, file: prior.file, version: version, bytes: bytes, document: document)
-    return try installDrawing(next, parent: prior.version, replacing: prior.bytes, install: install)
+    let result = try installDrawing(
+      next, parent: prior.version, replacing: prior.bytes, install: install)
+    drawingCurrent = result.version
+    return result
   }
 
   private func installDrawing(

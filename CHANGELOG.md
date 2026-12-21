@@ -7,6 +7,7 @@ This file lists changes that matter to people who run or build Cairn. The server
 - The Mac and iOS apps now use `com.spencermcguire.cairnnotes`. Save recovered drafts before switching builds, then reopen your vaults, pair each device and sign in again. See the [migration instructions](docs/private-sync.md#moving-from-the-comcairnnotesphasezero-builds).
 - Cairn is now licensed under the Apache License 2.0.
 - Draw together now shows other participants' finished strokes right away, before their save reaches the server, and picks up new commits as soon as a participant announces them instead of on a fixed poll.
+- Saving in Draw together now usually takes 2 requests to the server instead of 5. A save that conflicts with another participant's, or a large drawing, takes more. The app records its own accepted commit instead of downloading it again, and it skips the check for newer commits when it already has the latest one. The server still rejects a save from an out-of-date drawing, and the app then retries with the newer version.
 - Added a security policy. Follow the [security policy](SECURITY.md) to report vulnerabilities privately.
 
 ## 0.1.0

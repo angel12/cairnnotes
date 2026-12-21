@@ -248,7 +248,7 @@ final class InkTogetherTests: XCTestCase {
     let env = ProcessInfo.processInfo.environment
     let config = (env["CAIRN_TEST_PAIR"] ?? "").components(separatedBy: ":")
     let ink = (env["CAIRN_INK_PAIR"] ?? "").components(separatedBy: ":")
-    guard config.count >= 4, ink.count == 2 else { throw XCTSkip("Use scripts/roundtrip.sh") }
+    guard config.count >= 4, ink.count >= 2 else { throw XCTSkip("Use scripts/roundtrip.sh") }
     let pair = SyncPair(
       server: try XCTUnwrap(URL(string: "http://127.0.0.1:" + config[0])),
       share: ink[0], token: ink[1], key: Data(SHA256.hash(data: Data(config[3].utf8))))
@@ -549,4 +549,90 @@ final class InkTogetherTests: XCTestCase {
     } catch NoteError.changed {}
     XCTAssertEqual(try Data(contentsOf: url), bytes)
   }
+
+  #if os(macOS)
+    /// A save skips its leading pull when this device last confirmed the head.
+    /// A commit it has not heard about must still reject that save, and the
+    /// retry must rebase onto it without losing or duplicating strokes. Mac
+    /// only: it uses its own drawing share so the iOS run cannot interfere.
+    @MainActor func testSaveFromStaleBaseRebases() async throws {
+      let env = ProcessInfo.processInfo.environment
+      let config = (env["CAIRN_TEST_PAIR"] ?? "").components(separatedBy: ":")
+      let ink = (env["CAIRN_INK_PAIR"] ?? "").components(separatedBy: ":")
+      guard config.count >= 4, ink.count >= 4 else { throw XCTSkip("Use scripts/roundtrip.sh") }
+      let pair = SyncPair(
+        server: try XCTUnwrap(URL(string: "http://127.0.0.1:" + config[0])),
+        share: ink[2], token: ink[3], key: Data(SHA256.hash(data: Data(config[3].utf8))))
+      let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+      defer { try? FileManager.default.removeItem(at: root) }
+      let path = "Stale.cairnink"
+      func vault(_ name: String) throws -> (URL, VaultDisk, VaultSync) {
+        let folder = root.appending(path: name).appending(path: "Vault")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let disk = VaultDisk(root: folder, recoveryRoot: root.appending(path: name + "-drafts"))
+        let engine = try VaultSync(
+          root: folder, scope: "", pair: pair, storage: root.appending(path: name + "-sync"))
+        return (folder, disk, engine)
+      }
+      let (writerFolder, writerDisk, writerEngine) = try vault("writer")
+      try writerDisk.createInk(path)
+      try await writerEngine.apply(writerEngine.preview().plan)
+      let (peerFolder, peerDisk, peerEngine) = try vault("peer")
+      try await peerEngine.apply(peerEngine.preview().plan)
+
+      func session(_ folder: URL, _ disk: VaultDisk, _ engine: VaultSync) async throws
+        -> InkSession
+      {
+        let bytes = try Data(contentsOf: folder.appending(path: path))
+        let installed = try await engine.joinDrawing(path: path, bytes: bytes)
+        let shared = try InkTogether(
+          engine: engine, installed: installed, generation: SavedPair.generation, pair: pair)
+        return InkSession(
+          disk: disk, path: path, bytes: bytes, document: installed.document,
+          index: 0, together: shared)
+      }
+      let sample = try InkExperiment.document(InkExperiment.drawing()).pages[0].strokes[0]
+      func draw(_ name: String, in session: InkSession) {
+        var item = sample
+        item.id = name
+        XCTAssertTrue(session.edit { $0.page.strokes.append(item) })
+      }
+      func ids(_ session: InkSession) -> Set<String> {
+        Set(session.current.page.strokes.map(\.id))
+      }
+      let writer = try await session(writerFolder, writerDisk, writerEngine)
+      let peer = try await session(peerFolder, peerDisk, peerEngine)
+
+      // The writer's own save leaves it sure of the head.
+      draw("w1", in: writer)
+      try await writer.exchangeTogether()
+      XCTAssertFalse(writer.dirty)
+
+      // The peer commits without announcing it to the writer.
+      try await peer.exchangeTogether()
+      XCTAssertEqual(ids(peer), ["w1"])
+      draw("p1", in: peer)
+      try await peer.exchangeTogether()
+      XCTAssertFalse(peer.dirty)
+
+      // The writer's next save starts from the old head and is rejected.
+      draw("w2", in: writer)
+      do {
+        try await writer.exchangeTogether()
+        XCTFail("Saved over a commit the writer had not seen")
+      } catch SyncFault.busy {}
+      XCTAssertTrue(writer.dirty)
+
+      // The retry refreshes, rebases and publishes each stroke once.
+      try await writer.exchangeTogether()
+      XCTAssertFalse(writer.dirty)
+      XCTAssertEqual(ids(writer), ["w1", "p1", "w2"])
+      XCTAssertEqual(writer.current.page.strokes.count, 3)
+      try await peer.exchangeTogether()
+      XCTAssertEqual(peer.current.document, writer.current.document)
+      XCTAssertEqual(
+        try Data(contentsOf: writerFolder.appending(path: path)),
+        try Data(contentsOf: peerFolder.appending(path: path)))
+    }
+  #endif
 }

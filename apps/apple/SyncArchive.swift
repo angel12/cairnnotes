@@ -38,7 +38,13 @@ struct SyncArchive: Sendable {
 
   init(_ transport: PrivateSync) { self.transport = transport }
 
-  mutating func refresh() async throws {
+  mutating func refresh() async throws { try await refresh(pulling: true) }
+
+  /// Whether every record in the local log is indexed. A refresh that fails
+  /// partway can leave the log ahead of this index.
+  var isCurrent: Bool { get async { indexed == (await transport.received) } }
+
+  private mutating func refresh(pulling: Bool) async throws {
     let end = await transport.received
     if indexed == 0, end > 0, let data = await transport.loadIndex(at: end),
       let saved = try? JSONDecoder().decode(Index.self, from: data)
@@ -56,7 +62,7 @@ struct SyncArchive: Sendable {
         try index(operation, item, first: first)
       }
     }
-    while true {
+    while pulling {
       let records = try await transport.pullRecords()
       guard !records.isEmpty else { break }
       let first = await transport.firstSequence
@@ -272,6 +278,10 @@ struct SyncArchive: Sendable {
     let hashes = try await upload(encoder.encode(entries), batch: &batch)
     try await flush(&batch)
     guard history.last?.id == parent else { throw SyncFault.historyChanged }
+    // The conditional publish expects the transport's last record. A failed
+    // refresh can leave this index behind it, and the parent would be stale.
+    // An upload catches that in flush; this also covers a save with no new parts.
+    guard await isCurrent else { throw SyncFault.historyChanged }
     try await transport.stagePart(nil)
     var version = SyncVersion(id: id, date: Date(), parent: parent, manifest: hashes)
     version.inkFile = inkFile
@@ -281,7 +291,10 @@ struct SyncArchive: Sendable {
     try await transport.publish(
       SyncRevision(fileID: id, path: ":snapshot", bytes: encoder.encode(version)),
       checkpoint: version.checkpoint?.base)
-    try await refresh()
+    // The transport logged our accepted record, so a drawing save indexes it
+    // without a pull. Other commits still pull: the server records how far a
+    // device has synced only when it pulls, and retention reads that record.
+    try await refresh(pulling: inkFile == nil)
     guard history.last?.id == id else { throw SyncFault.historyChanged }
   }
 }
