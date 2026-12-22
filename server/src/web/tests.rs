@@ -313,3 +313,156 @@ fn saving_envelopes_waits_for_another_writer() {
     writer.join().unwrap();
     assert_eq!(saved, Ok(json!({})));
 }
+
+fn native(c: &mut Console, bearer: &str, body: Value, client: &str) -> Reply {
+    let mut headers = HeaderMap::new();
+    if !bearer.is_empty() {
+        headers.insert("authorization", format!("Bearer {bearer}").parse().unwrap());
+    }
+    c.native(&headers, &body, client)
+}
+
+fn sign_in(c: &mut Console) -> Value {
+    let body = json!({"action": "signin", "email": MEMBER, "password": PASS});
+    native(c, "", body, "192.0.2.1").unwrap()
+}
+
+fn refresh(c: &mut Console, tokens: &Value) -> Reply {
+    let body = json!({"action": "refresh", "refresh": tokens["refresh"]});
+    native(c, "", body, "192.0.2.1")
+}
+
+fn denials(c: &Console) -> i64 {
+    c.db.query_row("SELECT count(*) FROM audit_denials_v1", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn unknown_tokens_are_throttled_without_writing() {
+    let mut f = fixture();
+    let c = &mut f.console;
+    let tokens = sign_in(c);
+    let flood = |c: &mut Console, n: usize, client: &str| -> Vec<Status> {
+        (0..n)
+            .map(|i| {
+                let guess = random().unwrap();
+                if i % 2 == 0 {
+                    native(
+                        c,
+                        "",
+                        json!({"action": "refresh", "refresh": guess}),
+                        client,
+                    )
+                } else {
+                    native(c, &guess, json!({"action": "me"}), client)
+                }
+                .unwrap_err()
+            })
+            .collect()
+    };
+    let first = flood(c, 200, "192.0.2.1");
+    assert_eq!(first[0], Status::UNAUTHORIZED);
+    assert_eq!(first[199], Status::TOO_MANY_REQUESTS);
+    let recorded = denials(c);
+    assert!(recorded <= 30, "{recorded}");
+    flood(c, 100, "192.0.2.1");
+    assert_eq!(denials(c), recorded, "throttled requests write nothing");
+    // Another address has its own budget. Valid tokens always work, even from
+    // the flooding address, which may be a shared network.
+    assert_eq!(flood(c, 1, "192.0.2.2"), [Status::UNAUTHORIZED]);
+    let access = tokens["access"].as_str().unwrap();
+    native(c, access, json!({"action": "me"}), "192.0.2.1").unwrap();
+    refresh(c, &tokens).unwrap();
+    // Password sign-in keeps its separate budget.
+    assert_eq!(sign_in(c)["user"]["email"], MEMBER);
+}
+
+#[test]
+fn replaying_a_revoked_or_expired_session_is_throttled() {
+    for ended in ["revoked=1,refresh=NULL", "refresh_expires=0"] {
+        let mut f = fixture();
+        let c = &mut f.console;
+        let tokens = sign_in(c);
+        let current = refresh(c, &tokens).unwrap();
+        c.db.execute(&format!("UPDATE identity_sessions_v1 SET {ended}"), [])
+            .unwrap();
+        for _ in 0..100 {
+            refresh(c, &current).unwrap_err();
+        }
+        assert_eq!(refresh(c, &current), Err(Status::TOO_MANY_REQUESTS));
+        assert!(denials(c) <= 30, "{ended}");
+    }
+}
+
+fn app(console: Console) -> App {
+    App {
+        origin: "http://127.0.0.1:1".into(),
+        proxies: Arc::default(),
+        console: Arc::new(Mutex::new(console)),
+        waiting: Arc::new(tokio::sync::Semaphore::new(ACCOUNT_WAITERS)),
+    }
+}
+
+#[tokio::test]
+async fn console_requests_wait_briefly_for_account_requests() {
+    let mut f = fixture();
+    let db = Connection::open_in_memory().unwrap();
+    let app = app(Console {
+        db: std::mem::replace(&mut f.console.db, db),
+        path: f.console.path.clone(),
+        grants: f.console.grants.clone(),
+        backups: f.console.backups.clone(),
+        keep: None,
+        setup: None,
+        sessions: HashMap::new(),
+        limits: limits::Limiter::default(),
+    });
+    let headers: HeaderMap = [
+        ("origin", app.origin.as_str()),
+        ("x-cairn-console", "1"),
+        ("x-cairn-account", "1"),
+    ]
+    .into_iter()
+    .map(|(k, v)| {
+        (
+            header::HeaderName::from_static(k),
+            v.parse::<header::HeaderValue>().unwrap(),
+        )
+    })
+    .collect();
+    let held = app.console.clone().lock_owned().await;
+    // A flood of account requests queues only so far.
+    let queued: Vec<_> = (0..ACCOUNT_WAITERS)
+        .map(|_| {
+            tokio::spawn(account(
+                State(app.clone()),
+                headers.clone(),
+                Extensions::new(),
+                Json(json!({"action": "me"})),
+            ))
+        })
+        .collect();
+    while app.waiting.available_permits() > 0 {
+        tokio::task::yield_now().await;
+    }
+    let refused = account(
+        State(app.clone()),
+        headers.clone(),
+        Extensions::new(),
+        Json(json!({"action": "me"})),
+    )
+    .await;
+    assert_eq!(refused.unwrap_err(), Status::SERVICE_UNAVAILABLE);
+    let console = tokio::spawn(api(
+        State(app.clone()),
+        headers,
+        Extensions::new(),
+        Json(json!({"action": "state"})),
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    drop(held);
+    assert_eq!(console.await.unwrap().unwrap().status(), Status::OK);
+    for request in queued {
+        request.await.unwrap().unwrap_err();
+    }
+}

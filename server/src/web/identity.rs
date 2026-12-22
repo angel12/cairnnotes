@@ -225,22 +225,16 @@ impl Console {
         let action = required(v, "action")?;
         match action {
             "signin" => return self.sign_in(v, client),
-            "refresh" => return self.refresh(v),
+            "refresh" => return self.refresh(v, client),
             _ => {}
         }
         let caller = match self.caller(headers) {
             Ok(c) => c,
-            Err(status) => {
-                // The action is client-chosen and unauthenticated: record a fixed label.
-                audit(
-                    &self.db,
-                    "account.unauthenticated",
-                    None,
-                    None,
-                    status.as_u16(),
-                );
-                return Err(status);
+            // The action is client-chosen and unauthenticated: record a fixed label.
+            Err(Status::UNAUTHORIZED) => {
+                return Err(self.refuse("account.unauthenticated", None, client));
             }
+            Err(status) => return Err(status),
         };
         let result = self.authorized(action, v, &caller);
         let share = v["share"].as_str().filter(|s| valid_id(s));
@@ -345,13 +339,41 @@ impl Console {
         Ok(tokens)
     }
 
-    fn refresh(&mut self, v: &Value) -> Reply {
+    /// Answers an unknown or ended token. Only refusals within the address's
+    /// budget are audited, so a flood cannot keep the database writing.
+    fn refuse(&mut self, action: &str, actor: Option<&str>, client: &str) -> Status {
+        if !self.limits.refuse_token(admin::now(), client) {
+            return Status::TOO_MANY_REQUESTS;
+        }
+        audit(&self.db, action, actor, None, 401);
+        Status::UNAUTHORIZED
+    }
+
+    fn refresh(&mut self, v: &Value, client: &str) -> Reply {
         let token = v["refresh"]
             .as_str()
             .filter(|t| valid_hex(t, 64))
             .ok_or(Status::BAD_REQUEST)?;
         let hash = digest(token);
         let now = admin::now();
+        // Turn away unknown and ended tokens before taking the write lock.
+        let (user, usable): (Option<String>, bool) = self
+            .db
+            .query_row(
+                "SELECT max(user),coalesce(max(usable),0) FROM (
+                   SELECT s.user,s.refresh_expires>?1 AND u.revision=s.revision AND u.blocked=0 usable
+                   FROM identity_sessions_v1 s JOIN console_users u ON u.id=s.user
+                   WHERE s.refresh=?2 AND s.revoked IS NULL
+                   UNION ALL
+                   SELECT s.user,1 FROM identity_spent_v1 p JOIN identity_sessions_v1 s ON s.id=p.session
+                   WHERE p.hash=?2 AND s.revoked IS NULL)",
+                params![now, hash],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(internal)?;
+        if !usable {
+            return Err(self.refuse("account.refresh", user.as_deref(), client));
+        }
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)

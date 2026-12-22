@@ -12,6 +12,7 @@ This file lists changes that matter to people who run or build Cairn. The server
 - Each window editing a drawing now keeps its own recovery draft. Saving or discarding in one window no longer deletes another window's unsaved strokes.
 - The server now uses SQLite WAL mode, so a backup no longer blocks sync and health checks while it copies a large database. An existing database switches on the next start. Keep the database on a local disk, and copy a running server's database only with `admin backup create`.
 - Backups from before a live note was compacted can now be pruned. Previously they were kept forever.
+- Requests to `/v1/account` with unknown or ended tokens are now rate limited, and they no longer keep the server's database busy or make the web console answer 503.
 
 ## 0.1.0
 
