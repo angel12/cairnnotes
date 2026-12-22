@@ -177,15 +177,15 @@ rooms are compacted again. In Compose:
 
 ```sh
 backup=cairn-20261215T070000Z.sqlite
-$compose stop cairn
-$compose run --rm --no-deps --entrypoint sh cairn -ec "
+$compose stop cairn && $compose run --rm --no-deps --entrypoint sh cairn -ec "
   for f in /backups/cairn-*.sqlite; do
-    if [ \"\${f%.sqlite}\" \\> /backups/${backup%.sqlite} ]; then touch \"\$f.pin\"; fi
+    if ! [ \"\${f%Z*}\" \\< /backups/${backup%Z*} ]; then touch \"\$f.pin\"; fi
   done
-"
+" && echo pinned
 ```
 
-Then restore, for a backup in the `backups` volume:
+This also pins the restored backup and any other from the same second. Continue only if it
+printed `pinned`. Then restore, for a backup in the `backups` volume:
 
 ```sh
 $compose run --rm --no-deps --entrypoint sh cairn -ec "
