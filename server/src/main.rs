@@ -1061,16 +1061,25 @@ async fn serve(
     }
     // Leave a stopped server's data in the main file. Committed data is safe in the
     // write-ahead log either way, so a failure here only leaves that file behind.
-    if let Err(err) = fold_wal(&db_path) {
-        eprintln!("Could not fold the write-ahead log into the database: {err}");
+    match Connection::open(&db_path).and_then(|db| {
+        db.busy_timeout(std::time::Duration::from_secs(1))?;
+        fold_wal(&db)
+    }) {
+        Ok(true) => {}
+        Ok(false) => eprintln!(
+            "The write-ahead log is still in use. Copy the database together with its -wal file."
+        ),
+        Err(err) => eprintln!("Could not fold the write-ahead log into the database: {err}"),
     }
     Ok(())
 }
 
-fn fold_wal(path: &std::path::Path) -> rusqlite::Result<()> {
-    let db = Connection::open(path)?;
-    db.busy_timeout(std::time::Duration::from_secs(1))?;
-    db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+/// Moves the write-ahead log into the database file. False if a reader held on
+/// to it, which `SQLite` reports as a result rather than an error.
+fn fold_wal(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        r.get::<_, i64>(0).map(|busy| busy == 0)
+    })
 }
 
 /// How long a stopping server waits for open connections to close.

@@ -310,6 +310,9 @@ pub async fn append(
                         "INSERT INTO live_ops_v1(share,room,seq,id,data) VALUES(?1,?2,?3,?4,?5)",
                         params![share, room, head + 1, request.id, data],
                     )?;
+                    if request.checkpoint {
+                        crate::storage::room_compacted(&tx, &share, &room, head + 1)?;
+                    }
                     tx.commit()?;
                     events.events.wake(share, room);
                     head + 1

@@ -449,8 +449,8 @@ pub fn summarize(db: &Connection) -> Result<Summary> {
 /// Snapshot operations are append-only, so a matching prefix chain means the backup
 /// holds exactly what the live database held when the copy was taken. A live room can
 /// also be compacted: a checkpoint replaces every earlier operation with one complete
-/// update at the next sequence. Only that leaves later operations and none from the
-/// backup, so such a room counts as held.
+/// update at the next sequence. The room's record names that checkpoint, so a room
+/// still starting at it counts as held.
 ///
 /// # Errors
 /// Fails if any share or room differs.
@@ -513,12 +513,12 @@ pub fn contained_in(source: &Connection, summary: &Summary) -> Result<()> {
 
 /// Whether a checkpoint has replaced every operation of a room up to `head`.
 fn compacted(db: &Connection, share: &str, room: &str, head: i64) -> rusqlite::Result<bool> {
-    let first: Option<i64> = db.query_row(
-        "SELECT MIN(seq) FROM live_ops_v1 WHERE share=?1 AND room=?2",
-        [share, room],
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM live_rooms_v1 WHERE share=?1 AND room=?2 AND checkpoint>?3
+           AND checkpoint=(SELECT MIN(seq) FROM live_ops_v1 WHERE share=?1 AND room=?2))",
+        rusqlite::params![share, room, head],
         |r| r.get(0),
-    )?;
-    Ok(first.is_some_and(|first| first > head))
+    )
 }
 
 /// SHA-256 over one room's operations, as used in summaries and retention fingerprints.
@@ -687,6 +687,8 @@ mod tests {
         db
     }
 
+    const SHARE: &str = "0123456789abcdef0123456789abcdef";
+
     fn append(db: &Connection, seq: i64) {
         db.execute(
             "INSERT INTO ops(share,id,seq,envelope) VALUES(?1,?2,?3,randomblob(32))",
@@ -792,19 +794,28 @@ mod tests {
         // A checkpoint replaces every earlier operation in one transaction.
         db.execute("DELETE FROM live_ops_v1", []).unwrap();
         append_live(&db, 4);
+        crate::storage::room_compacted(&db, SHARE, &"ab".repeat(32), 4).unwrap();
         create(&db_path, None, &out).unwrap();
         assert_eq!(prune(&out, 1, Mode::DryRun).unwrap().removed, [old]);
     }
 
     #[test]
     fn prune_keeps_backups_of_removed_or_damaged_live_rooms() {
-        for (name, loss) in [("room-removed", "seq<=3"), ("room-damaged", "seq=1")] {
+        // In the last case later operations survive, as they do after a compaction.
+        for (name, loss, later) in [
+            ("room-removed", "seq<=3", false),
+            ("room-damaged", "seq=1", false),
+            ("room-prefix-lost", "seq<=3", true),
+        ] {
             let scratch = Scratch::new(name);
             let db_path = scratch.0.join("log.sqlite");
             let out = scratch.0.join("backups");
             let db = database(&db_path);
             (1..=3).for_each(|seq| append_live(&db, seq));
             let old = create(&db_path, None, &out).unwrap();
+            if later {
+                append_live(&db, 4);
+            }
             db.execute(&format!("DELETE FROM live_ops_v1 WHERE {loss}"), [])
                 .unwrap();
             create(&db_path, None, &out).unwrap();
@@ -830,6 +841,7 @@ mod tests {
         db.busy_timeout(std::time::Duration::ZERO).unwrap();
         append(&db, 2);
         assert_eq!(count(), 1, "the reader keeps its snapshot");
+        assert!(!crate::fold_wal(&db).unwrap(), "a reader holds the log");
         tx.finish().unwrap();
         // Operations still in the write-ahead log are part of the backup, and the
         // copy stands alone: it can be verified on read-only media.
