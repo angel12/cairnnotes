@@ -2,6 +2,7 @@ import Combine
 import CryptoKit
 import Darwin
 import Foundation
+import os
 
 struct VaultIssue: LocalizedError {
   let message: String
@@ -397,9 +398,15 @@ struct VaultDisk: Sendable {
     if fm.fileExists(atPath: url.path) { try fm.removeItem(at: url) }
   }
 
-  /// Remove a resumed draft, unless its editor session has written a newer
-  /// revision since. Another window can still have it open.
+  /// Sessions with an open drawing editor. Only they may remove their own draft,
+  /// which can be the only copy of what they show as protected.
+  static let openSessions = OSAllocatedUnfairLock(initialState: Set<String>())
+
+  /// Remove another session's draft, unless its editor is still open or has
+  /// written a newer revision since `draft` was read.
   func clear(resumed draft: Draft) throws {
+    let id = draft.session ?? ""
+    guard !Self.openSessions.withLock({ $0.contains(id) }) else { return }
     let url = draftURL(draft.path, session: draft.session)
     guard fm.fileExists(atPath: url.path) else { return }
     let kept = try JSONDecoder().decode(Draft.self, from: Data(contentsOf: url))

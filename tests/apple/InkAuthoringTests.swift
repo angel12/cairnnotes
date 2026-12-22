@@ -311,8 +311,22 @@ final class InkAuthoringTests: XCTestCase {
     // A newer revision than the one resumed is never removed.
     let stale = try editor(disk, draft: XCTUnwrap(VaultIndex(disk).drafts.first))
     try addPin("later", to: open)
+    open.close()
     try stale.discard()
     XCTAssertEqual(try keptPins(disk), [["open", "later"]])
+  }
+
+  @MainActor func testIndexKeepsAnOpenWindowsDraftThatMatchesTheSavedDrawing() async throws {
+    let disk = try vault()
+    let open = try editor(disk)
+    try addPin("open", to: open)
+    let draft = try XCTUnwrap(VaultIndex(disk).drafts.first)
+    _ = try await editor(disk, draft: draft).save()
+    XCTAssertTrue(try VaultIndex(disk).drafts.isEmpty)
+    XCTAssertEqual(try keptPins(disk), [["open"]])
+    open.close()
+    _ = try VaultIndex(disk)
+    XCTAssertEqual(try keptPins(disk), [])
   }
 
   @MainActor func testIndexOffersDrawingDraftsOneAtATime() throws {

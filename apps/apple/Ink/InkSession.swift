@@ -1,6 +1,5 @@
 import Foundation
 import PencilKit
-import os
 import SwiftUI
 
 extension SavedPair {
@@ -137,9 +136,6 @@ private final class InkCheckpoint: @unchecked Sendable {
   /// Keys this editor's draft, so another window's save or discard of the
   /// same drawing cannot overwrite or remove it.
   private let session = UUID().uuidString
-  /// Sessions with an open editor. Only they may remove their own draft, which
-  /// can be the only copy of what they show as protected.
-  private static let open = OSAllocatedUnfairLock(initialState: Set<String>())
   /// The draft this editor resumed. Its own checkpoint takes over from it.
   private var resumed: Draft?
   private var cached: (UUID, Data)?
@@ -148,20 +144,19 @@ private final class InkCheckpoint: @unchecked Sendable {
 
   init(resumed: Draft?) {
     self.resumed = resumed
-    Self.open.withLock { [session] in _ = $0.insert(session) }
+    VaultDisk.openSessions.withLock { [session] in _ = $0.insert(session) }
   }
 
   deinit { close() }
 
-  func close() { Self.open.withLock { [session] in _ = $0.remove(session) } }
+  func close() { VaultDisk.openSessions.withLock { [session] in _ = $0.remove(session) } }
 
   // The library can clear or archive this draft while the editor is open.
   func isKept(_ disk: VaultDisk, path: String) -> Bool { disk.hasDraft(path, session: session) }
 
   private func releaseResumed(_ disk: VaultDisk) throws {
     guard let resumed else { return }
-    let inUse = resumed.session.map { id in Self.open.withLock { $0.contains(id) } } ?? false
-    if !inUse { try disk.clear(resumed: resumed) }
+    try disk.clear(resumed: resumed)
     self.resumed = nil
   }
 
