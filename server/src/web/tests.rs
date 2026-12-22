@@ -360,16 +360,17 @@ fn unknown_tokens_are_throttled_without_writing() {
             })
             .collect()
     };
-    let first = flood(c, 200, "192.0.2.1");
-    assert_eq!(first[0], Status::UNAUTHORIZED);
-    assert_eq!(first[199], Status::TOO_MANY_REQUESTS);
+    // Always 401: an app whose access token has expired refreshes only on 401.
+    let refused = flood(c, 200, "192.0.2.1");
+    assert!(refused.iter().all(|s| *s == Status::UNAUTHORIZED));
     let recorded = denials(c);
     assert!(recorded <= 30, "{recorded}");
     flood(c, 100, "192.0.2.1");
     assert_eq!(denials(c), recorded, "throttled requests write nothing");
     // Another address has its own budget. Valid tokens always work, even from
     // the flooding address, which may be a shared network.
-    assert_eq!(flood(c, 1, "192.0.2.2"), [Status::UNAUTHORIZED]);
+    flood(c, 1, "192.0.2.2");
+    assert_eq!(denials(c), recorded + 1);
     let access = tokens["access"].as_str().unwrap();
     native(c, access, json!({"action": "me"}), "192.0.2.1").unwrap();
     refresh(c, &tokens).unwrap();
@@ -387,9 +388,8 @@ fn replaying_a_revoked_or_expired_session_is_throttled() {
         c.db.execute(&format!("UPDATE identity_sessions_v1 SET {ended}"), [])
             .unwrap();
         for _ in 0..100 {
-            refresh(c, &current).unwrap_err();
+            assert_eq!(refresh(c, &current), Err(Status::UNAUTHORIZED));
         }
-        assert_eq!(refresh(c, &current), Err(Status::TOO_MANY_REQUESTS));
         assert!(denials(c) <= 30, "{ended}");
     }
 }
@@ -519,6 +519,37 @@ fn reusing_a_refresh_token_after_its_replacement_was_used_revokes_the_session() 
         assert_eq!(refresh(c, &first), Err(Status::UNAUTHORIZED));
         assert!(revoked(c));
     }
+}
+
+#[test]
+fn a_token_repeated_late_is_still_detected_once_spent() {
+    let mut f = fixture();
+    let c = &mut f.console;
+    let first = sign_in(c);
+    refresh(c, &first).unwrap();
+    // The device was offline for a month before it tried again.
+    c.db.execute("UPDATE identity_spent_v1 SET at=0", [])
+        .unwrap();
+    let second = refresh(c, &first).unwrap();
+    refresh(c, &second).unwrap();
+    assert_eq!(refresh(c, &first), Err(Status::UNAUTHORIZED));
+    assert!(revoked(c));
+}
+
+#[test]
+fn a_rotation_by_an_older_server_spends_the_token_before_it() {
+    let mut f = fixture();
+    let c = &mut f.console;
+    let first = sign_in(c);
+    refresh(c, &first).unwrap();
+    // An older version rotates without knowing about unused replacements.
+    c.db.execute_batch(
+        "INSERT INTO identity_spent_v1 SELECT refresh,id,unixepoch() FROM identity_sessions_v1;
+         UPDATE identity_sessions_v1 SET refresh='rotated'",
+    )
+    .unwrap();
+    assert_eq!(refresh(c, &first), Err(Status::UNAUTHORIZED));
+    assert!(revoked(c));
 }
 
 #[test]

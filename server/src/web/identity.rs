@@ -37,10 +37,12 @@ pub fn initialize(db: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS identity_spent_v1(
             hash TEXT PRIMARY KEY, session TEXT NOT NULL, at INTEGER NOT NULL
         ) STRICT;
-        -- Sessions whose newest token pair has not been used, and the refresh
-        -- token that pair replaced.
+        -- Sessions whose newest refresh token has not been used, and the token it
+        -- replaced. An older server leaves this row behind when it rotates, so it
+        -- counts only while `replacement` is still the session's refresh token.
         CREATE TABLE IF NOT EXISTS identity_unused_v1(
-            session TEXT PRIMARY KEY, previous TEXT UNIQUE NOT NULL
+            session TEXT PRIMARY KEY, previous TEXT UNIQUE NOT NULL,
+            replacement TEXT NOT NULL
         ) STRICT;
         CREATE TABLE IF NOT EXISTS identity_links_v1(
             share TEXT NOT NULL, hash TEXT NOT NULL, session TEXT NOT NULL,
@@ -353,12 +355,12 @@ impl Console {
     }
 
     /// Answers an unknown or ended token. Only refusals within the address's
-    /// budget are audited, so a flood cannot keep the database writing.
+    /// budget are audited, so a flood cannot keep the database writing. The
+    /// answer stays 401, on which an app with an expired access token refreshes.
     fn refuse(&mut self, action: &str, actor: Option<&str>, client: &str) -> Status {
-        if !self.limits.refuse_token(admin::now(), client) {
-            return Status::TOO_MANY_REQUESTS;
+        if self.limits.refuse_token(admin::now(), client) {
+            audit(&self.db, action, actor, None, 401);
         }
-        audit(&self.db, action, actor, None, 401);
         Status::UNAUTHORIZED
     }
 
@@ -377,11 +379,13 @@ impl Console {
                    SELECT s.user,s.refresh_expires>?1 AND u.revision=s.revision AND u.blocked=0 usable
                    FROM identity_sessions_v1 s JOIN console_users u ON u.id=s.user
                    WHERE s.revoked IS NULL AND (s.refresh=?2
-                     OR s.id=(SELECT session FROM identity_unused_v1 WHERE previous=?2))
+                     OR s.refresh=(SELECT replacement FROM identity_unused_v1 WHERE previous=?2))
                    UNION ALL
                    SELECT s.user,1 FROM identity_spent_v1 p JOIN identity_sessions_v1 s ON s.id=p.session
                    WHERE p.hash=?2 AND s.revoked IS NULL
-                     AND NOT EXISTS(SELECT 1 FROM identity_unused_v1 WHERE previous=?2))",
+                     AND NOT EXISTS(SELECT 1 FROM identity_unused_v1
+                                    WHERE previous=?2
+                                      AND (replacement=s.refresh OR s.refresh IS NULL)))",
                 params![now, hash],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -398,7 +402,7 @@ impl Console {
                 "SELECT s.id,s.user,s.refresh_expires>?1 AND u.revision=s.revision AND u.blocked=0
                  FROM identity_sessions_v1 s JOIN console_users u ON u.id=s.user
                  WHERE s.revoked IS NULL AND (s.refresh=?2
-                   OR s.id=(SELECT session FROM identity_unused_v1 WHERE previous=?2))",
+                   OR s.refresh=(SELECT replacement FROM identity_unused_v1 WHERE previous=?2))",
                 params![now, hash],
                 |r| {
                     Ok((
@@ -437,16 +441,12 @@ impl Console {
             return Err(Status::UNAUTHORIZED);
         }
         // When a reply was lost this also spends its never-used refresh token, so
-        // anyone who does hold that reply is still detected.
+        // anyone who does hold that reply is still detected. A repeat restarts the
+        // time its token is remembered.
         tx.execute(
-            "INSERT OR IGNORE INTO identity_spent_v1
+            "INSERT OR REPLACE INTO identity_spent_v1
              SELECT ?1,?2,?3 UNION SELECT refresh,id,?3 FROM identity_sessions_v1 WHERE id=?2",
             params![hash, session, now],
-        )
-        .map_err(internal)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO identity_unused_v1 VALUES(?,?)",
-            params![session, hash],
         )
         .map_err(internal)?;
         // Spent hashes outlive any refresh token they could be confused with.
@@ -456,6 +456,12 @@ impl Console {
         )
         .map_err(internal)?;
         let tokens = issue(&tx, &session)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO identity_unused_v1
+             SELECT id,?,refresh FROM identity_sessions_v1 WHERE id=?",
+            params![hash, session],
+        )
+        .map_err(internal)?;
         audit(&tx, "account.refresh", Some(&user), None, 200);
         tx.commit().map_err(internal)?;
         Ok(tokens)
