@@ -216,11 +216,13 @@ struct InkReader: View {
       if together != nil { try VaultDisk(root: root).requireNoRecording(path) }
       try SavedPair.requireInkAccess(root, path: path)
       clearPreview()
-      library.noteSheetOpen = true
-      library.dirty = true
-      session = InkSession(
+      let editing = InkSession(
         disk: VaultDisk(root: root), path: path, bytes: original, document: document,
         index: location.page, draft: draft, together: together)
+      try editing.adoptDraft()
+      library.noteSheetOpen = true
+      library.dirty = true
+      session = editing
       if together == nil { session?.sharePreview() }
     } catch { library.error = error.localizedDescription }
   }

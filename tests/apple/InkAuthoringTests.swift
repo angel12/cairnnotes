@@ -18,9 +18,11 @@ final class InkAuthoringTests: XCTestCase {
 
   @MainActor private func editor(_ disk: VaultDisk, draft: Draft? = nil) throws -> InkSession {
     let bytes = try draft.map { Data($0.body.utf8) } ?? disk.file(path).read()
-    return InkSession(
+    let session = InkSession(
       disk: disk, path: path, bytes: bytes, document: try InkDocument.read(bytes), index: 0,
       draft: draft)
+    try session.adoptDraft()
+    return session
   }
 
   func testNewHandwrittenNoteUsesSelectedPaperAndCanvas() throws {
@@ -317,11 +319,22 @@ final class InkAuthoringTests: XCTestCase {
     await open.flushOnInactive()
     XCTAssertEqual(try keptPins(disk), [["open"]])
     // A newer revision than the one resumed is never removed.
-    let stale = try editor(disk, draft: XCTUnwrap(VaultIndex(disk).drafts.first))
+    let old = try XCTUnwrap(VaultIndex(disk).drafts.first)
     try addPin("later", to: open)
     open.close()
-    try stale.discard()
+    try editor(disk, draft: old).discard()
     XCTAssertEqual(try keptPins(disk), [["open", "later"]])
+  }
+
+  @MainActor func testResumedDraftOutlivesTheWindowThatWroteIt() throws {
+    let disk = try vault()
+    let writer = try editor(disk)
+    try addPin("open", to: writer)
+    let resumed = try editor(disk, draft: XCTUnwrap(VaultIndex(disk).drafts.first))
+    try writer.discard()
+    XCTAssertEqual(try keptPins(disk), [["open"]])
+    try resumed.discard()
+    XCTAssertEqual(try keptPins(disk), [])
   }
 
   @MainActor func testIndexKeepsAnOpenWindowsDraftThatMatchesTheSavedDrawing() async throws {
@@ -437,8 +450,10 @@ final class InkAuthoringTests: XCTestCase {
       })
     XCTAssertEqual(session.current.document, prior)
     let draft = try XCTUnwrap(VaultIndex(disk).drafts.first)
-    XCTAssertTrue(try editor(disk, draft: draft).recovered)
-    XCTAssertEqual(try editor(disk, draft: draft).current.document, prior)
+    let resumed = try editor(disk, draft: draft)
+    XCTAssertTrue(resumed.recovered)
+    XCTAssertEqual(resumed.current.document, prior)
+    try resumed.discard()
     session.undo()
     XCTAssertTrue(session.current.page.boxes.isEmpty)
     session.redo()

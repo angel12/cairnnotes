@@ -144,21 +144,19 @@ private final class InkCheckpoint: @unchecked Sendable {
 
   init(resumed: Draft?) {
     self.resumed = resumed
-    let keys = [session] + (resumed.map { [VaultDisk.draftKey($0)] } ?? [])
-    VaultDisk.draftEditors.withLock { [session] in
-      for key in keys { $0[key, default: []].insert(session) }
-    }
+    VaultDisk.openSessions.withLock { [session] in _ = $0.insert(session) }
   }
 
   deinit { close() }
 
-  func close() {
-    VaultDisk.draftEditors.withLock { [session] in for key in $0.keys { Self.drop(session, key, &$0) } }
-  }
+  func close() { VaultDisk.openSessions.withLock { [session] in _ = $0.remove(session) } }
 
-  private static func drop(_ session: String, _ key: String, _ editors: inout [String: Set<String>]) {
-    editors[key]?.remove(session)
-    if editors[key]?.isEmpty == true { editors[key] = nil }
+  /// Take a copy of the resumed draft. Its writer, or another editor that
+  /// resumed it, can remove or replace the original at any time.
+  func adopt(_ disk: VaultDisk) throws {
+    guard let resumed else { return }
+    // The stored draft can record a prior base that the index resolved.
+    try write((try? disk.stored(resumed)) ?? resumed, disk: disk)
   }
 
   // The library can clear or archive this draft while the editor is open.
@@ -166,8 +164,6 @@ private final class InkCheckpoint: @unchecked Sendable {
 
   private func releaseResumed(_ disk: VaultDisk) throws {
     guard let resumed else { return }
-    let key = VaultDisk.draftKey(resumed)
-    VaultDisk.draftEditors.withLock { [session] in Self.drop(session, key, &$0) }
     try disk.clear(resumed: resumed)
     self.resumed = nil
   }
@@ -668,6 +664,13 @@ private final class InkCheckpoint: @unchecked Sendable {
       status = "Draft unavailable · " + error.localizedDescription
       throw error
     }
+  }
+
+  /// Call before showing an editor for a resumed draft.
+  func adoptDraft() throws {
+    guard recovered else { return }
+    try queue.sync { try checkpointCache.adopt(disk) }
+    protectedID = contentID
   }
 
   /// Another editor may resume and remove this session's draft from now on.
