@@ -280,6 +280,14 @@ final class InkAuthoringTests: XCTestCase {
     try addPin("second", to: second)
     try first.discard()
     XCTAssertEqual(try keptPins(disk), [["start", "second"]])
+    // Before either has edited, the draft they resumed is the only copy.
+    second.close()
+    let kept = try XCTUnwrap(VaultIndex(disk).drafts.first)
+    let (third, fourth) = (try editor(disk, draft: kept), try editor(disk, draft: kept))
+    try third.discard()
+    XCTAssertEqual(try keptPins(disk), [["start", "second"]])
+    try fourth.discard()
+    XCTAssertEqual(try keptPins(disk), [])
   }
 
   @MainActor func testResumedDraftReplacesItsSource() throws {

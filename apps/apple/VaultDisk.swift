@@ -398,15 +398,17 @@ struct VaultDisk: Sendable {
     if fm.fileExists(atPath: url.path) { try fm.removeItem(at: url) }
   }
 
-  /// Sessions with an open drawing editor. Only they may remove their own draft,
-  /// which can be the only copy of what they show as protected.
-  static let openSessions = OSAllocatedUnfairLock(initialState: Set<String>())
+  /// The open drawing editors relying on each session's draft: its own, and any
+  /// that resumed it. It can be the only copy of what they show as protected.
+  static let draftEditors = OSAllocatedUnfairLock(initialState: [String: Set<String>]())
 
-  /// Remove another session's draft, unless its editor is still open or has
-  /// written a newer revision since `draft` was read.
+  static func draftKey(_ draft: Draft) -> String { draft.session ?? draft.path }
+
+  /// Remove another session's draft, unless an open editor relies on it or a
+  /// newer revision was written since `draft` was read.
   func clear(resumed draft: Draft) throws {
-    let id = draft.session ?? ""
-    guard !Self.openSessions.withLock({ $0.contains(id) }) else { return }
+    let key = Self.draftKey(draft)
+    guard Self.draftEditors.withLock({ $0[key] == nil }) else { return }
     let url = draftURL(draft.path, session: draft.session)
     guard fm.fileExists(atPath: url.path) else { return }
     let kept = try JSONDecoder().decode(Draft.self, from: Data(contentsOf: url))

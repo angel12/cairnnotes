@@ -144,18 +144,30 @@ private final class InkCheckpoint: @unchecked Sendable {
 
   init(resumed: Draft?) {
     self.resumed = resumed
-    VaultDisk.openSessions.withLock { [session] in _ = $0.insert(session) }
+    let keys = [session] + (resumed.map { [VaultDisk.draftKey($0)] } ?? [])
+    VaultDisk.draftEditors.withLock { [session] in
+      for key in keys { $0[key, default: []].insert(session) }
+    }
   }
 
   deinit { close() }
 
-  func close() { VaultDisk.openSessions.withLock { [session] in _ = $0.remove(session) } }
+  func close() {
+    VaultDisk.draftEditors.withLock { [session] in for key in $0.keys { Self.drop(session, key, &$0) } }
+  }
+
+  private static func drop(_ session: String, _ key: String, _ editors: inout [String: Set<String>]) {
+    editors[key]?.remove(session)
+    if editors[key]?.isEmpty == true { editors[key] = nil }
+  }
 
   // The library can clear or archive this draft while the editor is open.
   func isKept(_ disk: VaultDisk, path: String) -> Bool { disk.hasDraft(path, session: session) }
 
   private func releaseResumed(_ disk: VaultDisk) throws {
     guard let resumed else { return }
+    let key = VaultDisk.draftKey(resumed)
+    VaultDisk.draftEditors.withLock { [session] in Self.drop(session, key, &$0) }
     try disk.clear(resumed: resumed)
     self.resumed = nil
   }
