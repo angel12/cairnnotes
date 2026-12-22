@@ -1,5 +1,6 @@
 import Foundation
 import PencilKit
+import os
 import SwiftUI
 
 extension SavedPair {
@@ -136,20 +137,31 @@ private final class InkCheckpoint: @unchecked Sendable {
   /// Keys this editor's draft, so another window's save or discard of the
   /// same drawing cannot overwrite or remove it.
   private let session = UUID().uuidString
+  /// Sessions with an open editor. Only they may remove their own draft, which
+  /// can be the only copy of what they show as protected.
+  private static let open = OSAllocatedUnfairLock(initialState: Set<String>())
   /// The draft this editor resumed. Its own checkpoint takes over from it.
   private var resumed: Draft?
   private var cached: (UUID, Data)?
   private var installed: VaultSync.Drawing?
   private var pendingChanges: InkContributions?
 
-  init(resumed: Draft?) { self.resumed = resumed }
+  init(resumed: Draft?) {
+    self.resumed = resumed
+    Self.open.withLock { [session] in _ = $0.insert(session) }
+  }
 
-  // Another window can resume this session's draft and then delete it.
+  deinit { close() }
+
+  func close() { Self.open.withLock { [session] in _ = $0.remove(session) } }
+
+  // The library can clear or archive this draft while the editor is open.
   func isKept(_ disk: VaultDisk, path: String) -> Bool { disk.hasDraft(path, session: session) }
 
   private func releaseResumed(_ disk: VaultDisk) throws {
     guard let resumed else { return }
-    try disk.clear(resumed: resumed)
+    let inUse = resumed.session.map { id in Self.open.withLock { $0.contains(id) } } ?? false
+    if !inUse { try disk.clear(resumed: resumed) }
     self.resumed = nil
   }
 
@@ -650,6 +662,9 @@ private final class InkCheckpoint: @unchecked Sendable {
       throw error
     }
   }
+
+  /// Another editor may resume and remove this session's draft from now on.
+  func close() { checkpointCache.close() }
 
   func discard() throws {
     guard together == nil else { throw InkError.unsupported }

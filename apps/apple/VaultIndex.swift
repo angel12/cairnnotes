@@ -75,7 +75,7 @@ struct VaultIndex {
         let current = try? disk.file(path).read(limit: ink ? InkDocument.byteLimit : nil)
         if current == Data(draft.body.utf8) {
           // A read-only index must leave checkpoint cleanup to its owner.
-          if recoverDrafts && ink { try disk.clear(path, session: draft.session) }
+          if recoverDrafts && ink { try disk.clear(resumed: draft) }
         } else if ink && separate {
           // Saving a copy needs an explicit decision for drawings. Older drafts
           // stay on disk and are offered once the newest is resolved.

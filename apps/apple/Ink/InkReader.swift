@@ -249,6 +249,7 @@ struct InkReader: View {
       if saved != path {
         library.error = "Original changed. Saved your edits separately in " + saved
       }
+      editing.close()
       session = nil
     }.tint(.teal)
   }

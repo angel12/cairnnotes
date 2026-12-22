@@ -217,6 +217,7 @@ final class InkAuthoringTests: XCTestCase {
     let session = try editor(disk)
     session.edit { $0.page.pins.append(.init(id: "here", x: 70, y: 99)) }
     try session.flush()
+    session.close()
     let external = try InkDocument(pages: [.blank()]).encoded()
     try disk.file(path).replace(external, expecting: original)
     let index = try VaultIndex(disk)
@@ -292,16 +293,19 @@ final class InkAuthoringTests: XCTestCase {
     XCTAssertEqual(try keptPins(disk), [])
   }
 
-  @MainActor func testDiscardingAnotherOpenWindowsDraftIsRepairedWhenThatWindowKeepsIt() async throws {
+  @MainActor func testDiscardingKeepsTheDraftOfAnotherOpenWindow() async throws {
     let disk = try vault()
     let open = try editor(disk)
     try addPin("open", to: open)
     let draft = try XCTUnwrap(VaultIndex(disk).drafts.first)
     try editor(disk, draft: draft).discard()
+    XCTAssertEqual(try keptPins(disk), [["open"]])
+    // A draft removed in any other way is written again.
+    try disk.clear(path, session: draft.session)
     try open.flush()
     XCTAssertEqual(try keptPins(disk), [["open"]])
     // Leaving the app takes the asynchronous route.
-    try editor(disk, draft: XCTUnwrap(VaultIndex(disk).drafts.first)).discard()
+    try disk.clear(path, session: draft.session)
     await open.flushOnInactive()
     XCTAssertEqual(try keptPins(disk), [["open"]])
     // A newer revision than the one resumed is never removed.
