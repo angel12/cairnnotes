@@ -168,11 +168,24 @@ exit means no new verified backup was written.
 ### Restore
 
 Stop the server, verify the backup, move the current database **and its journal
-files** aside together, and install the backup in their place. In Compose, for a backup
-in the `backups` volume:
+files** aside together, and install the backup in their place.
+
+First pin every newer backup by creating an empty file beside it with `.pin` added to its
+name. They can hold the only copy of live-room edits that the restore rolls back, and
+pruning cannot tell once those rooms are compacted again. In Compose:
 
 ```sh
 backup=cairn-20261215T070000Z.sqlite
+$compose run --rm --no-deps --entrypoint sh cairn -ec "
+  for f in /backups/cairn-*.sqlite; do
+    if [ \"\$f\" \\> /backups/$backup ]; then touch \"\$f.pin\"; fi
+  done
+"
+```
+
+Then restore, for a backup in the `backups` volume:
+
+```sh
 $compose stop cairn
 $compose run --rm --no-deps --entrypoint sh cairn -ec "
   cairn-server admin backup verify /backups/$backup
@@ -186,10 +199,6 @@ $compose run --rm --no-deps --entrypoint sh cairn -ec "
 $compose start cairn
 $compose exec -T cairn cairn-server admin stats --db /data/log.sqlite --grants /run/cairn/grants.json
 ```
-
-Before `start`, pin every backup newer than the restored one: create an empty file named
-after it with `.pin` added, such as `cairn-20261216T070000Z.sqlite.pin`. Pruning cannot tell
-that live-room edits in those backups were rolled back, and could remove the only copy.
 
 For a backup kept off the host, copy its `.sqlite`, `.sqlite.json` and `.grants.json`
 into a host directory owned by UID 10001 (`sudo install -d -m 700 -o 10001 restore`, then

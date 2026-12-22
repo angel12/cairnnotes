@@ -218,11 +218,10 @@ Without `--apply` it only reports, including why applying would be refused.
 
 Every removal leaves a verified backup taken immediately before it. To recover:
 
-1. Run `cairn-server admin backup verify <backup>.sqlite`.
+1. Run `cairn-server admin backup verify <backup>.sqlite`. Pin every newer backup by creating an empty `….sqlite.pin` file beside it. They can hold the only copy of live-room edits that the restore rolls back, and pruning cannot tell once those rooms are compacted again.
 2. Stop the server. In Compose, run `docker compose -f deploy/compose.yaml stop cairn`. The server finishes open requests and exits on SIGTERM.
 3. Move the current database aside together with any `-journal`, `-wal` and `-shm` file beside it, for example `log.sqlite-journal`. **Do not** delete them, and do not leave them next to the restored file, where SQLite could apply a leftover journal to it. Copy the backup to the database path with the service user's ownership and mode 0600. Restore `…grants.json` too if grants were changed.
-4. Pin every backup newer than the restored one by creating an empty `….sqlite.pin` file beside it. They can hold the only copy of live-room edits that the restore rolled back, and pruning cannot tell once those rooms are compacted again.
-5. Start the server and run `admin stats`.
+4. Start the server and run `admin stats`.
 
 [Operations](operations.md#restore) gives the exact commands for Compose, where the database is `/data/log.sqlite` in the `data` volume.
 
