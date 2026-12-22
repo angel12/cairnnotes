@@ -135,7 +135,7 @@ Member devices of a shared folder cannot be revoked server-side. Revocation must
 
 - runs `PRAGMA integrity_check` on the copy;
 - records a SHA-256 chain over every stored operation and live-room operation;
-- checks that the live database still holds exactly that prefix of every share and room;
+- checks that the live database still holds exactly that prefix of every share and room, or a later checkpoint that replaced a room's operations;
 - copies the validated grants file.
 
 It writes `cairn-<UTC time>.sqlite`, `….sqlite.json` (the manifest) and `….grants.json`. Files are created with mode 0600 in a directory with mode 0700. Existing files are never overwritten. If any step fails, the files of that attempt are removed again.
@@ -154,7 +154,7 @@ After each console backup the server prunes the backup directory, keeping the ne
 cairn-server admin backup prune --dir /backups --keep 14
 ```
 
-An older backup is removed only if the newest backup, verified first, still holds every snapshot-log and live-room operation the older one recorded. Accounts, memberships and invitations are not compared, so an account or invitation deleted since then is gone once its last backup is pruned; copy a backup off the server first if you may need one back. Nothing is removed if the newest backup fails verification. Two kinds of backup are always kept:
+An older backup is removed only if the newest backup, verified first, still holds every snapshot-log and live-room operation the older one recorded. When an editor compacts a live room, its checkpoint replaces the earlier operations and counts as holding them. Accounts, memberships and invitations are not compared, so an account or invitation deleted since then is gone once its last backup is pruned; copy a backup off the server first if you may need one back. Nothing is removed if the newest backup fails verification. Two kinds of backup are always kept:
 
 - **Pinned backups.** `retention apply` and `purge-share` pin the backup they take with a `….sqlite.pin` file, because it may be the only copy of what they delete.
 - **Backups holding data the newest backup lacks**, for example history removed by retention before pinning existed, or data removed by hand.

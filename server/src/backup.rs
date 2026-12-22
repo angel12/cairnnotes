@@ -446,8 +446,11 @@ pub fn summarize(db: &Connection) -> Result<Summary> {
 
 /// Proves that `source` still holds every operation and live-room prefix in `summary`.
 ///
-/// Operations are append-only, so a matching prefix chain means the backup holds
-/// exactly what the live database held when the copy was taken.
+/// Snapshot operations are append-only, so a matching prefix chain means the backup
+/// holds exactly what the live database held when the copy was taken. A live room can
+/// also be compacted: a checkpoint replaces every earlier operation with one complete
+/// update at the next sequence. Only that leaves later operations and none from the
+/// backup, so such a room counts as held.
 ///
 /// # Errors
 /// Fails if any share or room differs.
@@ -500,12 +503,22 @@ pub fn contained_in(source: &Connection, summary: &Summary) -> Result<()> {
                 row.get_ref(2)?.as_blob()?,
             );
         }
-        if finish_room(room.head, hasher) != *room {
+        if finish_room(room.head, hasher) != *room && !compacted(&tx, share, name, room.head)? {
             bail!("live room {key} differs between the backup and the live database");
         }
     }
     tx.finish()?;
     Ok(())
+}
+
+/// Whether a checkpoint has replaced every operation of a room up to `head`.
+fn compacted(db: &Connection, share: &str, room: &str, head: i64) -> rusqlite::Result<bool> {
+    let first: Option<i64> = db.query_row(
+        "SELECT MIN(seq) FROM live_ops_v1 WHERE share=?1 AND room=?2",
+        [share, room],
+        |r| r.get(0),
+    )?;
+    Ok(first.is_some_and(|first| first > head))
 }
 
 /// SHA-256 over one room's operations, as used in summaries and retention fingerprints.
@@ -753,6 +766,52 @@ mod tests {
             verify(path).unwrap();
         }
         assert!(prune(&out, 0, Mode::Apply).is_err());
+    }
+
+    fn append_live(db: &Connection, seq: i64) {
+        db.execute(
+            "INSERT INTO live_ops_v1(share,room,seq,id,data) VALUES(?1,?2,?3,?4,randomblob(32))",
+            rusqlite::params![
+                "0123456789abcdef0123456789abcdef",
+                "ab".repeat(32),
+                seq,
+                format!("{seq:032x}")
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn prune_removes_backups_from_before_a_live_room_was_compacted() {
+        let scratch = Scratch::new("compacted");
+        let db_path = scratch.0.join("log.sqlite");
+        let out = scratch.0.join("backups");
+        let db = database(&db_path);
+        (1..=3).for_each(|seq| append_live(&db, seq));
+        let old = create(&db_path, None, &out).unwrap();
+        // A checkpoint replaces every earlier operation in one transaction.
+        db.execute("DELETE FROM live_ops_v1", []).unwrap();
+        append_live(&db, 4);
+        create(&db_path, None, &out).unwrap();
+        assert_eq!(prune(&out, 1, Mode::DryRun).unwrap().removed, [old]);
+    }
+
+    #[test]
+    fn prune_keeps_backups_of_removed_or_damaged_live_rooms() {
+        for (name, loss) in [("room-removed", "seq<=3"), ("room-damaged", "seq=1")] {
+            let scratch = Scratch::new(name);
+            let db_path = scratch.0.join("log.sqlite");
+            let out = scratch.0.join("backups");
+            let db = database(&db_path);
+            (1..=3).for_each(|seq| append_live(&db, seq));
+            let old = create(&db_path, None, &out).unwrap();
+            db.execute(&format!("DELETE FROM live_ops_v1 WHERE {loss}"), [])
+                .unwrap();
+            create(&db_path, None, &out).unwrap();
+            let pruned = prune(&out, 1, Mode::DryRun).unwrap();
+            assert!(pruned.removed.is_empty(), "{name}");
+            assert_eq!(pruned.kept[0].0, old);
+        }
     }
 
     #[test]
