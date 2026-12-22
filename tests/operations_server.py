@@ -159,6 +159,10 @@ def run(root):
         assert op(url, small, token, 600) == 507
         before = {small: replay(url, small, token), large: replay(url, large, token2)}
 
+    # A stopped server leaves everything in the main database file.
+    log = root / "db-wal"
+    assert not log.exists() or log.stat().st_size == 0
+
     # Disaster recovery: drill, then lose the store and restore from the backup.
     env = dict(os.environ, CAIRN_SERVER=str(Path(BINARY).resolve()))
     script = ROOT / "scripts" / "disaster-recovery.sh"

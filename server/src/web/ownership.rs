@@ -158,7 +158,11 @@ impl Console {
         let share = required(v, "share")?;
         let original = root(&self.grants, share)?;
         let hash = crate::backup::hex(&Sha256::digest(required(v, "token")?.as_bytes()));
-        let tx = self.db.transaction().map_err(internal)?;
+        // Reading first and then upgrading fails at once if another writer commits.
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(internal)?;
         if effective(&tx, share, &original).map_err(internal)? != hash {
             return Err(Status::FORBIDDEN);
         }

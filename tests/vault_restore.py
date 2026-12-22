@@ -14,6 +14,8 @@ import tempfile
 import time
 import unicodedata
 
+from admin_retention import copy_database
+
 
 def pair(admin, action, device, url):
     return subprocess.check_output(["python3", "deploy/pair.py", action, device,
@@ -94,7 +96,7 @@ with tempfile.TemporaryDirectory() as tmp:
         run(source, code_for(url, first))
         assert "versions 1 changes 0" in run(source, code_for(url, first), "preview")
     backup = root/"restored.sqlite"
-    shutil.copyfile(db, backup)
+    copy_database(db, backup)
     recovered = pair(admin, "issue", "recovered", "http://127.0.0.1:47392")
     with host(backup, admin) as url:
         assert "versions 1" in run(fresh, code_for(url, recovered))

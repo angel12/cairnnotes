@@ -756,6 +756,32 @@ mod tests {
     }
 
     #[test]
+    fn a_long_read_such_as_a_backup_does_not_block_writes() {
+        let scratch = Scratch::new("wal");
+        let db_path = scratch.0.join("log.sqlite");
+        let db = crate::open_database(&db_path).unwrap();
+        append(&db, 1);
+        let reader = open_read_only(&db_path).unwrap();
+        let tx = reader.unchecked_transaction().unwrap();
+        let count = || -> i64 {
+            tx.query_row("SELECT count(*) FROM ops", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(count(), 1);
+        db.busy_timeout(std::time::Duration::ZERO).unwrap();
+        append(&db, 2);
+        assert_eq!(count(), 1, "the reader keeps its snapshot");
+        tx.finish().unwrap();
+        // Operations still in the write-ahead log are part of the backup, and the
+        // copy stands alone: it can be verified on read-only media.
+        let backup = create(&db_path, None, &scratch.0.join("backups")).unwrap();
+        let manifest = verify(&backup).unwrap();
+        assert_eq!(manifest.summary.shares.values().next().unwrap().head, 2);
+        assert_eq!(fs::read(&backup).unwrap()[18..20], [1, 1]);
+        assert_eq!(backups(&scratch.0.join("backups")).len(), 2);
+    }
+
+    #[test]
     fn prune_refuses_when_the_newest_backup_is_damaged() {
         let scratch = Scratch::new("damaged");
         let db_path = scratch.0.join("log.sqlite");

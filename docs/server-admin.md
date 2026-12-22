@@ -93,7 +93,7 @@ docker compose -f deploy/compose.yaml exec cairn \
   cairn-server admin stats --db /data/log.sqlite --grants /run/cairn/grants.json
 ```
 
-The server keeps running during admin commands. Requests wait up to 5 seconds for an admin transaction, and admin commands wait up to 30 seconds for the server. `compact` is the exception: run it in a quiet period or with the server stopped.
+The server keeps running during admin commands. Requests wait up to 5 seconds for an admin transaction, and admin commands wait up to 30 seconds for the server. `compact` is the exception: it blocks writes while it runs, so run it in a quiet period or with the server stopped.
 
 Admin commands never create a database. A wrong `--db` path is an error. They apply the same additive schema migration as server startup (see [Upgrading](#upgrading)).
 
@@ -131,7 +131,7 @@ Member devices of a shared folder cannot be revoked server-side. Revocation must
 
 ### Backups
 
-`backup create` uses SQLite `VACUUM INTO`, which copies a single read transaction. The copy is therefore consistent even while clients write. The command then:
+`backup create` uses SQLite `VACUUM INTO`, which copies a single read transaction. The copy is therefore consistent even while clients write. The server keeps its database in SQLite WAL mode, so clients can keep syncing while a backup runs. WAL needs a local filesystem. On a network share that cannot support it, the server logs a warning and a backup delays writes. The command then:
 
 - runs `PRAGMA integrity_check` on the copy;
 - records a SHA-256 chain over every stored operation and live-room operation;
@@ -252,7 +252,7 @@ An older binary still runs against an upgraded database, but it ignores tombston
 - The server cannot verify a client's claim that a checkpoint or retirement is complete. A malicious editor could already publish an empty snapshot, and the backup taken before each removal is the safeguard.
 - `access_v1` tracks credentials by token digest. A device that never connects after the upgrade blocks snapshot pruning until it does or is revoked. This is intended.
 - There is no automatic schedule. Run `retention plan` and `apply` deliberately, for example monthly, after checking `stats`.
-- `compact` rewrites the whole file and needs free disk space equal to the database size.
+- `compact` rewrites the whole file. It needs free space of up to twice the database size on the database's disk, and as much as the database size in SQLite's temporary directory.
 - A pruned cursor answers 409, like an unknown cursor. The device must reconnect from the checkpoint into a review.
 - The tool was tested on macOS. Linux behavior is the same apart from file ownership, which `access revoke` preserves.
 

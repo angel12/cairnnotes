@@ -53,7 +53,7 @@ scrape_configs:
 * `cairn_http_denied_total` (401/403), `cairn_quota_rejections_total` (507),
   `cairn_audit_dropped_total` (denials not audited because the audit queue was full).
 * `cairn_storage_payload_bytes`, `cairn_database_file_bytes` (the database file plus its
-  `-wal` file when WAL mode is on; a rollback journal is not counted),
+  `-wal` file, which the server folds in when it stops; a rollback journal is not counted),
   `cairn_shares_with_data`, `cairn_shares_near_quota` (≥90%), `cairn_shares_over_quota`,
   `cairn_quota_default_bytes`, `cairn_audit_rows`, `cairn_up`, `cairn_uptime_seconds`.
 

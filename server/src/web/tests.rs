@@ -1,5 +1,7 @@
 //! Console sign-in, session and password-change behaviour.
 use super::*;
+use base64::Engine as _;
+use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const ADMIN: &str = "ops@example.org";
@@ -281,4 +283,33 @@ fn wrong_current_passwords_are_throttled() {
             .execute("password", &guess, &mut token, "192.0.2.1"),
         Err(Status::TOO_MANY_REQUESTS)
     );
+}
+
+#[test]
+fn saving_envelopes_waits_for_another_writer() {
+    let mut f = fixture();
+    let (share, token) = ("a".repeat(32), "b".repeat(64));
+    let hash = crate::backup::hex(&Sha256::digest(token.as_bytes()));
+    std::fs::write(
+        &f.console.grants,
+        json!([{"share": share, "token_hash": hash, "write": true,
+            "folder_only": true, "owner": true}])
+        .to_string(),
+    )
+    .unwrap();
+    f.console.db = crate::open_database(&f.console.path).unwrap();
+    let other = crate::open_database(&f.console.path).unwrap();
+    other
+        .execute_batch("BEGIN IMMEDIATE; INSERT INTO console_names VALUES('c','other')")
+        .unwrap();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        other.execute_batch("COMMIT").unwrap();
+    });
+    let sealed = base64::engine::general_purpose::STANDARD.encode([7; 384]);
+    let saved = f
+        .console
+        .protect(&json!({"share": share, "token": token, "boxes": {"d".repeat(64): sealed}}));
+    writer.join().unwrap();
+    assert_eq!(saved, Ok(json!({})));
 }
