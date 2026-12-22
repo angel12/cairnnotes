@@ -8,7 +8,7 @@ COPY server server
 COPY agent agent
 RUN cargo build --locked --release -p cairn-server
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 COPY --from=build /src/target/release/cairn-server /usr/local/bin/cairn-server
 RUN mkdir /data /backups && chown 10001:10001 /data /backups && chmod 700 /backups
 USER 10001:10001
