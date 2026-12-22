@@ -108,7 +108,12 @@ def run(root):
 
         # Rotation replaces both tokens. Replaying a rotated refresh token
         # revokes the session and its linked credential immediately.
+        lost = native(url, "refresh", refresh=first["refresh"])
+        # The reply never arrived, so the device presents its old token again.
         second = native(url, "refresh", refresh=first["refresh"])
+        secrets_seen += [lost["access"], lost["refresh"]]
+        native(url, "me", lost["access"], 401)
+        assert call(url, snapshot, private)[0] in (200, 204)
         secrets_seen += [second["access"], second["refresh"]]
         assert second["session"] == first["session"] and second["refresh"] != first["refresh"]
         native(url, "me", first["access"], 401)

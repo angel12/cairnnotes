@@ -4,7 +4,8 @@
 //! short-lived access token plus a rotating refresh token. Only SHA-256 digests
 //! of either token are stored. Presenting a refresh token that was already
 //! rotated revokes its whole session, because two holders of one refresh token
-//! means it leaked.
+//! means it leaked. The one exception is a device whose reply was lost: until
+//! the replacement pair is used, the token it replaced can be presented again.
 //!
 //! A session never authorizes the sync protocol. Sync still uses per-device
 //! share credentials. A device proves possession of such a credential to link
@@ -35,6 +36,11 @@ pub fn initialize(db: &Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS identity_sessions_user ON identity_sessions_v1(user);
         CREATE TABLE IF NOT EXISTS identity_spent_v1(
             hash TEXT PRIMARY KEY, session TEXT NOT NULL, at INTEGER NOT NULL
+        ) STRICT;
+        -- Sessions whose newest token pair has not been used, and the refresh
+        -- token that pair replaced.
+        CREATE TABLE IF NOT EXISTS identity_unused_v1(
+            session TEXT PRIMARY KEY, previous TEXT UNIQUE NOT NULL
         ) STRICT;
         CREATE TABLE IF NOT EXISTS identity_links_v1(
             share TEXT NOT NULL, hash TEXT NOT NULL, session TEXT NOT NULL,
@@ -253,6 +259,13 @@ impl Console {
 
     fn authorized(&mut self, action: &str, v: &Value, c: &Caller) -> Reply {
         let now = admin::now();
+        // The device has its new pair, so the token before it is now spent.
+        self.db
+            .execute(
+                "DELETE FROM identity_unused_v1 WHERE session=?",
+                [&c.session],
+            )
+            .map_err(internal)?;
         self.db
             .execute(
                 "UPDATE identity_sessions_v1 SET seen=? WHERE id=?",
@@ -363,10 +376,12 @@ impl Console {
                 "SELECT max(user),coalesce(max(usable),0) FROM (
                    SELECT s.user,s.refresh_expires>?1 AND u.revision=s.revision AND u.blocked=0 usable
                    FROM identity_sessions_v1 s JOIN console_users u ON u.id=s.user
-                   WHERE s.refresh=?2 AND s.revoked IS NULL
+                   WHERE s.revoked IS NULL AND (s.refresh=?2
+                     OR s.id=(SELECT session FROM identity_unused_v1 WHERE previous=?2))
                    UNION ALL
                    SELECT s.user,1 FROM identity_spent_v1 p JOIN identity_sessions_v1 s ON s.id=p.session
-                   WHERE p.hash=?2 AND s.revoked IS NULL)",
+                   WHERE p.hash=?2 AND s.revoked IS NULL
+                     AND NOT EXISTS(SELECT 1 FROM identity_unused_v1 WHERE previous=?2))",
                 params![now, hash],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -380,9 +395,10 @@ impl Console {
             .map_err(internal)?;
         let row = tx
             .query_row(
-                "SELECT s.id,s.user,s.refresh_expires>? AND u.revision=s.revision AND u.blocked=0
+                "SELECT s.id,s.user,s.refresh_expires>?1 AND u.revision=s.revision AND u.blocked=0
                  FROM identity_sessions_v1 s JOIN console_users u ON u.id=s.user
-                 WHERE s.refresh=? AND s.revoked IS NULL",
+                 WHERE s.revoked IS NULL AND (s.refresh=?2
+                   OR s.id=(SELECT session FROM identity_unused_v1 WHERE previous=?2))",
                 params![now, hash],
                 |r| {
                     Ok((
@@ -420,9 +436,17 @@ impl Console {
             tx.commit().map_err(internal)?;
             return Err(Status::UNAUTHORIZED);
         }
+        // When a reply was lost this also spends its never-used refresh token, so
+        // anyone who does hold that reply is still detected.
         tx.execute(
-            "INSERT OR IGNORE INTO identity_spent_v1 VALUES(?,?,?)",
+            "INSERT OR IGNORE INTO identity_spent_v1
+             SELECT ?1,?2,?3 UNION SELECT refresh,id,?3 FROM identity_sessions_v1 WHERE id=?2",
             params![hash, session, now],
+        )
+        .map_err(internal)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO identity_unused_v1 VALUES(?,?)",
+            params![session, hash],
         )
         .map_err(internal)?;
         // Spent hashes outlive any refresh token they could be confused with.

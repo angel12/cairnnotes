@@ -466,3 +466,80 @@ async fn console_requests_wait_briefly_for_account_requests() {
         request.await.unwrap().unwrap_err();
     }
 }
+
+fn access(tokens: &Value) -> &str {
+    tokens["access"].as_str().unwrap()
+}
+
+fn revoked(c: &Console) -> bool {
+    c.db.query_row(
+        "SELECT revoked IS NOT NULL FROM identity_sessions_v1",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_refresh_can_be_repeated_until_its_reply_is_used() {
+    let mut f = fixture();
+    let c = &mut f.console;
+    let first = sign_in(c);
+    // Two replies in a row never reach the device.
+    let lost = refresh(c, &first).unwrap();
+    refresh(c, &first).unwrap();
+    let third = refresh(c, &first).unwrap();
+    assert_eq!(third["session"], first["session"]);
+    let me =
+        |c: &mut Console, t: &Value| native(c, access(t), json!({"action": "me"}), "192.0.2.1");
+    assert_eq!(me(c, &lost).unwrap_err(), Status::UNAUTHORIZED);
+    me(c, &third).unwrap();
+    assert!(!revoked(c));
+    // The next rotation can lose its reply as well.
+    refresh(c, &third).unwrap();
+    refresh(c, &third).unwrap();
+    assert!(!revoked(c));
+}
+
+#[test]
+fn reusing_a_refresh_token_after_its_replacement_was_used_revokes_the_session() {
+    type Use = fn(&mut Console, &Value);
+    let by_access: Use = |c, t| {
+        native(c, access(t), json!({"action": "me"}), "192.0.2.1").unwrap();
+    };
+    let by_refresh: Use = |c, t| {
+        refresh(c, t).unwrap();
+    };
+    for used in [by_access, by_refresh] {
+        let mut f = fixture();
+        let c = &mut f.console;
+        let first = sign_in(c);
+        let second = refresh(c, &first).unwrap();
+        used(c, &second);
+        assert_eq!(refresh(c, &first), Err(Status::UNAUTHORIZED));
+        assert!(revoked(c));
+    }
+}
+
+#[test]
+fn two_holders_of_one_refresh_token_are_still_detected() {
+    let mut f = fixture();
+    let c = &mut f.console;
+    let first = sign_in(c);
+    // A thief repeats the owner's refresh before the owner uses the reply.
+    let owner = refresh(c, &first).unwrap();
+    refresh(c, &first).unwrap();
+    assert_eq!(refresh(c, &owner), Err(Status::UNAUTHORIZED));
+    assert!(revoked(c));
+}
+
+#[test]
+fn repeating_a_refresh_after_a_password_change_only_signs_out() {
+    let mut f = fixture();
+    let c = &mut f.console;
+    let first = sign_in(c);
+    refresh(c, &first).unwrap();
+    identity::expire_user(&c.db, &f.member).unwrap();
+    assert_eq!(refresh(c, &first), Err(Status::UNAUTHORIZED));
+    assert!(!revoked(c), "linked devices keep syncing");
+}
