@@ -463,7 +463,8 @@ async fn console_requests_wait_briefly_for_account_requests() {
     drop(held);
     assert_eq!(console.await.unwrap().unwrap().status(), Status::OK);
     for request in queued {
-        request.await.unwrap().unwrap_err();
+        let refused = request.await.unwrap().unwrap();
+        assert_eq!(refused.status(), Status::UNAUTHORIZED);
     }
 }
 

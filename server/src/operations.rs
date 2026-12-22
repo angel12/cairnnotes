@@ -129,6 +129,10 @@ pub fn routes(path: PathBuf) -> Result<Router, Box<dyn std::error::Error>> {
         .with_state(ops))
 }
 
+/// Marks a response whose handler already decided whether to audit the refusal.
+#[derive(Clone, Copy)]
+pub struct Audited;
+
 /// Middleware counting every request and auditing denials and quota refusals.
 pub async fn observe(request: Request, next: Next) -> Response {
     let started = Instant::now();
@@ -142,6 +146,7 @@ pub async fn observe(request: Request, next: Next) -> Response {
     let status = response.status().as_u16();
     metrics::record(route, status, started.elapsed());
     if matches!(status, 401 | 403 | 507)
+        && response.extensions().get::<Audited>().is_none()
         && let Some(ops) = OPS.get().cloned()
     {
         let action = format!("http.{}.{method}", metrics::ROUTES[route]);

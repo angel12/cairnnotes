@@ -105,7 +105,8 @@ send never evict the record of what members and administrators did. `GET /ops/v1
 * Triggers: `checkpoint.create`, `live.room.prune`, `live.room.retire`, `member.add`,
   `member.role`, `member.remove`, `pairing.create`, `pairing.claim`, `pairing.remove`,
   `quota.set`, `quota.clear` (actor empty).
-* The request middleware: every 401, 403 and 507, as `http.<route>.<method>`. `actor` is
+* The request middleware: every 401, 403 and 507, as `http.<route>.<method>`, except a 401
+  from `/v1/account`, which the console records within [its limits](identity.md#tokens). `actor` is
   the first 16 hex digits of the bearer token's SHA-256 — match it against the
   `token_hash` prefixes in `grants.json` or `admin access list`. Never a usable secret.
   At most 32 of these writes wait for the database at once; beyond that a denial is
@@ -185,6 +186,10 @@ $compose run --rm --no-deps --entrypoint sh cairn -ec "
 $compose start cairn
 $compose exec -T cairn cairn-server admin stats --db /data/log.sqlite --grants /run/cairn/grants.json
 ```
+
+Before `start`, pin every backup newer than the restored one: create an empty file named
+after it with `.pin` added, such as `cairn-20261216T070000Z.sqlite.pin`. Pruning cannot tell
+that live-room edits in those backups were rolled back, and could remove the only copy.
 
 For a backup kept off the host, copy its `.sqlite`, `.sqlite.json` and `.grants.json`
 into a host directory owned by UID 10001 (`sudo install -d -m 700 -o 10001 restore`, then

@@ -11,6 +11,7 @@ import socket
 import sqlite3
 import subprocess
 import tempfile
+import time
 
 from admin_retention import BINARY, call, digest, grant
 from admin_web import Client
@@ -174,6 +175,16 @@ def run(root):
         native(url, "me", fifth["access"], 401)
         native(url, "refresh", expected=401, refresh=fifth["refresh"])
         assert call(url, f"/v1/shares/{spare}/next/start", other)[0] in (200, 204)
+
+        # A flood of unknown tokens stops writing, including the request middleware.
+        def denials():
+            with sqlite3.connect(root / "db") as db:
+                return db.execute("SELECT count(*) FROM audit_denials_v1").fetchone()[0]
+        before = denials()
+        for _ in range(100):
+            native(url, "me", secrets.token_hex(32), 401)
+        time.sleep(0.5)
+        assert denials() - before <= 30, denials() - before
 
     with sqlite3.connect(root / "db") as db:
         events = db.execute("SELECT action,actor,share,status FROM audit_v1 UNION ALL "

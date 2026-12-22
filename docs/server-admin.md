@@ -221,7 +221,8 @@ Every removal leaves a verified backup taken immediately before it. To recover:
 1. Run `cairn-server admin backup verify <backup>.sqlite`.
 2. Stop the server. In Compose, run `docker compose -f deploy/compose.yaml stop cairn`. The server finishes open requests and exits on SIGTERM.
 3. Move the current database aside together with any `-journal`, `-wal` and `-shm` file beside it, for example `log.sqlite-journal`. **Do not** delete them, and do not leave them next to the restored file, where SQLite could apply a leftover journal to it. Copy the backup to the database path with the service user's ownership and mode 0600. Restore `…grants.json` too if grants were changed.
-4. Start the server and run `admin stats`.
+4. Pin every backup newer than the restored one by creating an empty `….sqlite.pin` file beside it. They can hold the only copy of live-room edits that the restore rolled back, and pruning cannot tell once those rooms are compacted again.
+5. Start the server and run `admin stats`.
 
 [Operations](operations.md#restore) gives the exact commands for Compose, where the database is `/data/log.sqlite` in the `data` volume.
 
@@ -231,12 +232,12 @@ Recovering an unreachable room's text needs the earlier folder key. Current apps
 
 ## Upgrading
 
-Server startup and admin commands add these tables. Existing tables are unchanged.
+Server startup and admin commands add these tables. Existing tables only gain columns.
 
 | Table | Contents |
 | --- | --- |
 | `op_times_v1` | Arrival time per snapshot-log operation, filled by a trigger |
-| `live_rooms_v1` | First and last edit, key generation and retirement per room, filled by a trigger |
+| `live_rooms_v1` | First and last edit, key generation, retirement and latest compaction checkpoint per room |
 | `live_tombstones_v1` | Rooms removed by retention |
 | `console_users`, `console_devices`, `console_names` | Accounts, device assignments and share labels |
 | `console_browsers`, `console_envelopes`, `console_owners` | Recovery public keys, encrypted folder keys and transferred owner grants |

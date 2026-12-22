@@ -7,7 +7,7 @@ use crate::{Status, access, admin, backup, retention, stats, valid_hex, valid_id
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, DefaultBodyLimit, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Extension, State},
     http::{Extensions, HeaderMap, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -378,9 +378,15 @@ async fn account(
         .try_acquire()
         .map_err(|_| Status::SERVICE_UNAVAILABLE)?;
     let mut console = app.console.clone().lock_owned().await;
-    let data = tokio::task::spawn_blocking(move || console.native(&headers, &body, &client))
+    let reply = tokio::task::spawn_blocking(move || console.native(&headers, &body, &client))
         .await
-        .map_err(internal)??;
+        .map_err(internal)?;
+    if reply == Err(Status::UNAUTHORIZED) {
+        // The console audits these within a budget. A second row for each from
+        // the request middleware would let a flood keep the database writing.
+        return Ok((Status::UNAUTHORIZED, Extension(crate::operations::Audited)).into_response());
+    }
+    let data = reply?;
     let mut response = Json(data).into_response();
     response
         .headers_mut()
