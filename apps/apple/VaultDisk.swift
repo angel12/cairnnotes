@@ -20,7 +20,7 @@ struct Draft: Codable, Equatable {
   let body: String
   /// The editor session that wrote this draft. Each session owns its own
   /// file, so one window's save cannot remove another window's kept draft.
-  /// Nil for drawings and for drafts written before sessions existed.
+  /// Nil for drafts written before sessions existed.
   var session: String? = nil
   // During a collaborative file swap the checkpoint can outlive either side.
   var priorInkBase: String? = nil
@@ -397,8 +397,22 @@ struct VaultDisk: Sendable {
     if fm.fileExists(atPath: url.path) { try fm.removeItem(at: url) }
   }
 
-  func draftDigest(_ path: String) throws -> String {
-    Self.digest(try Data(contentsOf: draftURL(path)))
+  /// Remove a resumed draft, unless its editor session has written a newer
+  /// revision since. Another window can still have it open.
+  func clear(resumed draft: Draft) throws {
+    let url = draftURL(draft.path, session: draft.session)
+    guard fm.fileExists(atPath: url.path) else { return }
+    let kept = try JSONDecoder().decode(Draft.self, from: Data(contentsOf: url))
+    guard kept.body.utf8.elementsEqual(draft.body.utf8) else { return }
+    try fm.removeItem(at: url)
+  }
+
+  func hasDraft(_ path: String, session: String) -> Bool {
+    fm.fileExists(atPath: draftURL(path, session: session).path)
+  }
+
+  func draftDigest(_ path: String, session: String? = nil) throws -> String {
+    Self.digest(try Data(contentsOf: draftURL(path, session: session)))
   }
 
   // Quarantine only the exact revision the user reviewed. Never overwrite a
@@ -406,16 +420,24 @@ struct VaultDisk: Sendable {
   @discardableResult func archiveDrawingDraft(_ path: String, expecting digest: String) throws
     -> URL
   {
-    guard path.lowercased().hasSuffix(".cairnink"), try draftDigest(path) == digest else {
-      throw NoteError.changed
-    }
+    let key = Self.digest(Data(path.utf8)) + "."
+    guard path.lowercased().hasSuffix(".cairnink"),
+      let source = try fm.contentsOfDirectory(at: recovery, includingPropertiesForKeys: nil)
+        .first(where: {
+          $0.lastPathComponent.hasPrefix(key) && $0.pathExtension == "draft"
+            && (try? Data(contentsOf: $0)).map(Self.digest) == digest
+        })
+    else { throw NoteError.changed }
     let target = recovery.appending(path: UUID().uuidString + ".archived-draft")
-    try fm.moveItem(at: draftURL(path), to: target)
+    try fm.moveItem(at: source, to: target)
     return target
   }
 
   /// Newest first, so the latest of several sessions' drafts for one note is recovered in place.
-  func drafts(warnings: inout [String], unreadable: (String) -> Void = { _ in }) -> [Draft] {
+  /// `unreadable` receives the digest of the draft's path and, if readable, of its bytes.
+  func drafts(warnings: inout [String], unreadable: (String, String?) -> Void = { _, _ in })
+    -> [Draft]
+  {
     adoptLegacyRecovery()
     for leftover in legacyLeftovers() where leftover.hasSuffix(".draft") {
       warnings.append("Draft from an earlier version retained at " + leftover)
@@ -439,7 +461,9 @@ struct VaultDisk: Sendable {
             .contentModificationDate ?? .distantPast
           drafts.append((draft, modified))
         } catch {
-          unreadable(String(url.lastPathComponent.prefix { $0 != "." }))
+          unreadable(
+            String(url.lastPathComponent.prefix { $0 != "." }),
+            (try? Data(contentsOf: url)).map(Self.digest))
           warnings.append(
             "Unreadable draft retained at \(url.path) · \(error.localizedDescription)")
         }

@@ -208,7 +208,9 @@ struct InkReader: View {
 
   private func startEditing(together: InkTogether? = nil) {
     guard !protected || draft != nil, let document, let original, !reference,
-      library.selection == path
+      library.selection == path,
+      // Several windows can keep drafts. Resume only the one on screen.
+      draft.map({ $0.body.utf8.elementsEqual(original) }) ?? true
     else { return }
     do {
       if together != nil { try VaultDisk(root: root).requireNoRecording(path) }

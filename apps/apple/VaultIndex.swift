@@ -61,8 +61,8 @@ struct VaultIndex {
   init(_ disk: VaultDisk, recoverDrafts: Bool = true) throws {
     drawingDisk = disk
     if recoverDrafts { disk.finishMove(warnings: &warnings) }
-    var unreadable = Set<String>()
-    for draft in disk.drafts(warnings: &warnings, unreadable: { unreadable.insert($0) }) {
+    var unreadable: [String: String] = [:]
+    for draft in disk.drafts(warnings: &warnings, unreadable: { unreadable[$0] = $1 }) {
       do {
         // Keep one visible draft per path in read-only indexes. During recovery,
         // reopen the newest session in place and save the rest as separate copies.
@@ -76,6 +76,10 @@ struct VaultIndex {
         if current == Data(draft.body.utf8) {
           // A read-only index must leave checkpoint cleanup to its owner.
           if recoverDrafts && ink { try disk.clear(path, session: draft.session) }
+        } else if ink && separate {
+          // Saving a copy needs an explicit decision for drawings. Older drafts
+          // stay on disk and are offered once the newest is resolved.
+          continue
         } else if ink, let prior = draft.priorInkBase, let current,
           VaultDisk.digest(current) == prior
         {
@@ -87,7 +91,8 @@ struct VaultIndex {
         }
       } catch {
         if Self.isInk(draft.path) {
-          incompatibleDrawings[draft.path] = try? disk.draftDigest(draft.path)
+          incompatibleDrawings[draft.path] = try? disk.draftDigest(
+            draft.path, session: draft.session)
         }
         warnings.append("Draft retained for " + draft.path + " · " + error.localizedDescription)
       }
@@ -121,9 +126,10 @@ struct VaultIndex {
     }
     let pending = drafts.map(\.path).filter(Self.isInk)
     if !unreadable.isEmpty {
-      for asset in assets
-      where Self.isInk(asset) && unreadable.contains(VaultDisk.digest(Data(asset.utf8))) {
-        incompatibleDrawings[asset] = try? disk.draftDigest(asset)
+      for asset in assets where Self.isInk(asset) {
+        if let digest = unreadable[VaultDisk.digest(Data(asset.utf8))] {
+          incompatibleDrawings[asset] = digest
+        }
       }
     }
     drawings = Set(assets.filter(Self.isInk)).union(pending).union(incompatibleDrawings.keys)

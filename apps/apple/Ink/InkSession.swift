@@ -130,12 +130,42 @@ enum InkLink {
   }
 }
 
-// Accessed only on the session's serial checkpoint queue. A flush or Save
+// Accessed only on the session's serial checkpoint queue, except `isKept`. A flush or Save
 // queued behind an in-flight checkpoint reuses that exact revision.
 private final class InkCheckpoint: @unchecked Sendable {
+  /// Keys this editor's draft, so another window's save or discard of the
+  /// same drawing cannot overwrite or remove it.
+  private let session = UUID().uuidString
+  /// The draft this editor resumed. Its own checkpoint takes over from it.
+  private var resumed: Draft?
   private var cached: (UUID, Data)?
   private var installed: VaultSync.Drawing?
   private var pendingChanges: InkContributions?
+
+  init(resumed: Draft?) { self.resumed = resumed }
+
+  // Another window can resume this session's draft and then delete it.
+  func isKept(_ disk: VaultDisk, path: String) -> Bool { disk.hasDraft(path, session: session) }
+
+  private func releaseResumed(_ disk: VaultDisk) throws {
+    guard let resumed else { return }
+    try disk.clear(resumed: resumed)
+    self.resumed = nil
+  }
+
+  private func write(_ draft: Draft, disk: VaultDisk) throws {
+    var draft = draft
+    draft.session = session
+    try disk.checkpoint(draft)
+    // The edits are safe either way. A leftover is offered again later.
+    try? releaseResumed(disk)
+  }
+
+  func clear(_ disk: VaultDisk, path: String) throws {
+    cached = nil
+    try disk.clear(path, session: session)
+    try releaseResumed(disk)
+  }
 
   // The canvas may still show an older revision during a gesture. Always
   // checkpoint local edits over the latest file, including other writers' ink.
@@ -146,7 +176,7 @@ private final class InkCheckpoint: @unchecked Sendable {
     let drawing = installed ?? initial
     let merged = try changes.applying(to: drawing.document)
     if merged == drawing.document {
-      try disk.clear(path)
+      try clear(disk, path: path)
     } else {
       try writeDraft(merged, over: drawing, disk: disk, path: path)
     }
@@ -162,10 +192,11 @@ private final class InkCheckpoint: @unchecked Sendable {
     let data =
       document == drawing.document
       ? drawing.bytes : try writeInk(original: drawing.bytes, edited: document.encoded())
-    try disk.checkpoint(
+    try write(
       Draft(
         path: path, base: VaultDisk.digest(drawing.bytes),
-        body: String(decoding: data, as: UTF8.self), priorInkBase: prior.map(VaultDisk.digest)))
+        body: String(decoding: data, as: UTF8.self), priorInkBase: prior.map(VaultDisk.digest)),
+      disk: disk)
   }
 
   // Serialize the file swap with autosaves. Stage a matching checkpoint first
@@ -181,7 +212,7 @@ private final class InkCheckpoint: @unchecked Sendable {
     try file.replace(next.bytes, expecting: prior)
     installed = next
     if merged == next.document {
-      try disk.clear(path)
+      try clear(disk, path: path)
       pendingChanges = nil
     }
   }
@@ -189,9 +220,10 @@ private final class InkCheckpoint: @unchecked Sendable {
   func protect(
     _ id: UUID, disk: VaultDisk, path: String, base: String, original: Data, document: InkDocument
   ) throws -> Data {
-    if let cached, cached.0 == id { return cached.1 }
+    if let cached, cached.0 == id, isKept(disk, path: path) { return cached.1 }
     let data = try writeInk(original: original, edited: document.encoded())
-    try disk.checkpoint(Draft(path: path, base: base, body: String(decoding: data, as: UTF8.self)))
+    try write(
+      Draft(path: path, base: base, body: String(decoding: data, as: UTF8.self)), disk: disk)
     cached = (id, data)
     return data
   }
@@ -213,7 +245,7 @@ private final class InkCheckpoint: @unchecked Sendable {
   let recovered: Bool
   var prepareCanvas: (() throws -> Void)?
   var resumeCanvas: (() -> Void)?
-  private let checkpointCache = InkCheckpoint()
+  private let checkpointCache: InkCheckpoint
   private var contentID = UUID()
   private var protectedID: UUID?
   private var original: Data
@@ -246,6 +278,7 @@ private final class InkCheckpoint: @unchecked Sendable {
     self.disk = disk
     self.path = path
     recovered = draft != nil
+    checkpointCache = InkCheckpoint(resumed: draft)
     self.original = bytes
     self.base = draft?.base ?? VaultDisk.digest(bytes)
     current = State(document: document, index: index)
@@ -315,7 +348,7 @@ private final class InkCheckpoint: @unchecked Sendable {
           protectedID = nil
           try flush()
         } else {
-          try queue.sync { try disk.clear(path) }
+          try queue.sync { try checkpointCache.clear(disk, path: path) }
         }
       }
       throw error
@@ -580,7 +613,8 @@ private final class InkCheckpoint: @unchecked Sendable {
   // Enqueue immediately on the same serial queue as save and discard.
   // A later edit wins over stale status updates from this snapshot.
   func flushOnInactive() async {
-    guard dirty, !saving, protectedID != contentID else { return }
+    guard dirty, !saving, protectedID != contentID || !checkpointCache.isKept(disk, path: path)
+    else { return }
     cancel()
     let token = revision
     let work = checkpoint()
@@ -603,7 +637,8 @@ private final class InkCheckpoint: @unchecked Sendable {
   }
 
   func flush() throws {
-    guard dirty, !saving, protectedID != contentID else { return }
+    guard dirty, !saving, protectedID != contentID || !checkpointCache.isKept(disk, path: path)
+    else { return }
     cancel()
     let work = checkpoint()
     do {
@@ -620,7 +655,7 @@ private final class InkCheckpoint: @unchecked Sendable {
     guard together == nil else { throw InkError.unsupported }
     stopPreview()
     cancel()
-    try queue.sync { try disk.clear(path) }
+    try queue.sync { try checkpointCache.clear(disk, path: path) }
     dirty = false
   }
 
@@ -643,7 +678,7 @@ private final class InkCheckpoint: @unchecked Sendable {
             let data = try checkpointCache.protect(
               contentID, disk: disk, path: path, base: base, original: original, document: document)
             let target = try disk.saveInk(path: path, base: base, bytes: data)
-            try disk.clear(path)
+            try checkpointCache.clear(disk, path: path)
             return (target, VaultDisk.digest(data))
           })
       }
@@ -837,7 +872,7 @@ extension InkSession {
       if needsRender { canvasRevision = UUID() }
       contentID = UUID()
       protectedID = nil
-      if dirty { try queue.sync { try disk.clear(path) } }
+      if dirty { try queue.sync { try checkpointCache.clear(disk, path: path) } }
       dirty = false
       status = "Saved and synced"
       previewStatus = "Drawing together"
