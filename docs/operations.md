@@ -216,7 +216,8 @@ database. Then confirm `/healthz`, `/ops/v1/status` storage totals and a client 
 
 On a native install, `scripts/disaster-recovery.sh restore` does the copying with a
 built server (`CAIRN_SERVER`, else `target/debug/cairn-server`, else `cairn-server` on
-`PATH`), after stopping the service:
+`PATH`), after stopping the service. Before running it, pin every backup from the restored
+backup's timestamp or later, as above:
 
 ```sh
 scripts/disaster-recovery.sh restore /backups/cairn-20261215T070000Z.sqlite /srv/cairn-restored
