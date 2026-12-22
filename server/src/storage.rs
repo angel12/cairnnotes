@@ -55,7 +55,26 @@ pub fn initialize(db: &Connection) -> rusqlite::Result<()> {
           capable_at INTEGER, cursor INTEGER NOT NULL DEFAULT 0,
           PRIMARY KEY(share,credential)
         ) STRICT;",
-    )
+    )?;
+    let migrated: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('live_rooms_v1') WHERE name='checkpoint')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !migrated {
+        db.execute_batch("ALTER TABLE live_rooms_v1 ADD COLUMN checkpoint INTEGER")?;
+    }
+    Ok(())
+}
+
+/// Records that the operation at `seq` replaced every earlier one in its room, so
+/// a backup can tell compaction from lost operations.
+pub fn room_compacted(db: &Connection, share: &str, room: &str, seq: i64) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE live_rooms_v1 SET checkpoint=?3 WHERE share=?1 AND room=?2",
+        params![share, room, seq],
+    )?;
+    Ok(())
 }
 
 /// Whether the client advertised the retention contract with `X-Cairn-Retention: 1`.

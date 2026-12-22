@@ -4,7 +4,8 @@
 //! short-lived access token plus a rotating refresh token. Only SHA-256 digests
 //! of either token are stored. Presenting a refresh token that was already
 //! rotated revokes its whole session, because two holders of one refresh token
-//! means it leaked.
+//! means it leaked. The one exception is a device whose reply was lost: until
+//! the replacement pair is used, the token it replaced can be presented again.
 //!
 //! A session never authorizes the sync protocol. Sync still uses per-device
 //! share credentials. A device proves possession of such a credential to link
@@ -35,6 +36,13 @@ pub fn initialize(db: &Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS identity_sessions_user ON identity_sessions_v1(user);
         CREATE TABLE IF NOT EXISTS identity_spent_v1(
             hash TEXT PRIMARY KEY, session TEXT NOT NULL, at INTEGER NOT NULL
+        ) STRICT;
+        -- Sessions whose newest refresh token has not been used, and the token it
+        -- replaced. An older server leaves this row behind when it rotates, so it
+        -- counts only while `replacement` is still the session's refresh token.
+        CREATE TABLE IF NOT EXISTS identity_unused_v1(
+            session TEXT PRIMARY KEY, previous TEXT UNIQUE NOT NULL,
+            replacement TEXT NOT NULL
         ) STRICT;
         CREATE TABLE IF NOT EXISTS identity_links_v1(
             share TEXT NOT NULL, hash TEXT NOT NULL, session TEXT NOT NULL,
@@ -225,22 +233,16 @@ impl Console {
         let action = required(v, "action")?;
         match action {
             "signin" => return self.sign_in(v, client),
-            "refresh" => return self.refresh(v),
+            "refresh" => return self.refresh(v, client),
             _ => {}
         }
         let caller = match self.caller(headers) {
             Ok(c) => c,
-            Err(status) => {
-                // The action is client-chosen and unauthenticated: record a fixed label.
-                audit(
-                    &self.db,
-                    "account.unauthenticated",
-                    None,
-                    None,
-                    status.as_u16(),
-                );
-                return Err(status);
+            // The action is client-chosen and unauthenticated: record a fixed label.
+            Err(Status::UNAUTHORIZED) => {
+                return Err(self.refuse("account.unauthenticated", None, client));
             }
+            Err(status) => return Err(status),
         };
         let result = self.authorized(action, v, &caller);
         let share = v["share"].as_str().filter(|s| valid_id(s));
@@ -259,6 +261,13 @@ impl Console {
 
     fn authorized(&mut self, action: &str, v: &Value, c: &Caller) -> Reply {
         let now = admin::now();
+        // The device has its new pair, so the token before it is now spent.
+        self.db
+            .execute(
+                "DELETE FROM identity_unused_v1 WHERE session=?",
+                [&c.session],
+            )
+            .map_err(internal)?;
         self.db
             .execute(
                 "UPDATE identity_sessions_v1 SET seen=? WHERE id=?",
@@ -345,22 +354,55 @@ impl Console {
         Ok(tokens)
     }
 
-    fn refresh(&mut self, v: &Value) -> Reply {
+    /// Answers an unknown or ended token. Only refusals within the address's
+    /// budget are audited, so a flood cannot keep the database writing. The
+    /// answer stays 401, on which an app with an expired access token refreshes.
+    fn refuse(&mut self, action: &str, actor: Option<&str>, client: &str) -> Status {
+        if self.limits.refuse_token(admin::now(), client) {
+            audit(&self.db, action, actor, None, 401);
+        }
+        Status::UNAUTHORIZED
+    }
+
+    fn refresh(&mut self, v: &Value, client: &str) -> Reply {
         let token = v["refresh"]
             .as_str()
             .filter(|t| valid_hex(t, 64))
             .ok_or(Status::BAD_REQUEST)?;
         let hash = digest(token);
         let now = admin::now();
+        // Turn away unknown and ended tokens before taking the write lock.
+        let (user, usable): (Option<String>, bool) = self
+            .db
+            .query_row(
+                "SELECT max(user),coalesce(max(usable),0) FROM (
+                   SELECT s.user,s.refresh_expires>?1 AND u.revision=s.revision AND u.blocked=0 usable
+                   FROM identity_sessions_v1 s JOIN console_users u ON u.id=s.user
+                   WHERE s.revoked IS NULL AND (s.refresh=?2
+                     OR s.refresh=(SELECT replacement FROM identity_unused_v1 WHERE previous=?2))
+                   UNION ALL
+                   SELECT s.user,1 FROM identity_spent_v1 p JOIN identity_sessions_v1 s ON s.id=p.session
+                   WHERE p.hash=?2 AND s.revoked IS NULL
+                     AND NOT EXISTS(SELECT 1 FROM identity_unused_v1
+                                    WHERE previous=?2
+                                      AND (replacement=s.refresh OR s.refresh IS NULL)))",
+                params![now, hash],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(internal)?;
+        if !usable {
+            return Err(self.refuse("account.refresh", user.as_deref(), client));
+        }
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(internal)?;
         let row = tx
             .query_row(
-                "SELECT s.id,s.user,s.refresh_expires>? AND u.revision=s.revision AND u.blocked=0
+                "SELECT s.id,s.user,s.refresh_expires>?1 AND u.revision=s.revision AND u.blocked=0
                  FROM identity_sessions_v1 s JOIN console_users u ON u.id=s.user
-                 WHERE s.refresh=? AND s.revoked IS NULL",
+                 WHERE s.revoked IS NULL AND (s.refresh=?2
+                   OR s.refresh=(SELECT replacement FROM identity_unused_v1 WHERE previous=?2))",
                 params![now, hash],
                 |r| {
                     Ok((
@@ -398,8 +440,12 @@ impl Console {
             tx.commit().map_err(internal)?;
             return Err(Status::UNAUTHORIZED);
         }
+        // When a reply was lost this also spends its never-used refresh token, so
+        // anyone who does hold that reply is still detected. A repeat restarts the
+        // time its token is remembered.
         tx.execute(
-            "INSERT OR IGNORE INTO identity_spent_v1 VALUES(?,?,?)",
+            "INSERT OR REPLACE INTO identity_spent_v1
+             SELECT ?1,?2,?3 UNION SELECT refresh,id,?3 FROM identity_sessions_v1 WHERE id=?2",
             params![hash, session, now],
         )
         .map_err(internal)?;
@@ -410,6 +456,12 @@ impl Console {
         )
         .map_err(internal)?;
         let tokens = issue(&tx, &session)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO identity_unused_v1
+             SELECT id,?,refresh FROM identity_sessions_v1 WHERE id=?",
+            params![hash, session],
+        )
+        .map_err(internal)?;
         audit(&tx, "account.refresh", Some(&user), None, 200);
         tx.commit().map_err(internal)?;
         Ok(tokens)

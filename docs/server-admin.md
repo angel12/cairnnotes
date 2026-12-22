@@ -93,7 +93,7 @@ docker compose -f deploy/compose.yaml exec cairn \
   cairn-server admin stats --db /data/log.sqlite --grants /run/cairn/grants.json
 ```
 
-The server keeps running during admin commands. Requests wait up to 5 seconds for an admin transaction, and admin commands wait up to 30 seconds for the server. `compact` is the exception: run it in a quiet period or with the server stopped.
+The server keeps running during admin commands. Requests wait up to 5 seconds for an admin transaction, and admin commands wait up to 30 seconds for the server. `compact` is the exception: it blocks writes while it runs, so run it in a quiet period or with the server stopped.
 
 Admin commands never create a database. A wrong `--db` path is an error. They apply the same additive schema migration as server startup (see [Upgrading](#upgrading)).
 
@@ -131,11 +131,11 @@ Member devices of a shared folder cannot be revoked server-side. Revocation must
 
 ### Backups
 
-`backup create` uses SQLite `VACUUM INTO`, which copies a single read transaction. The copy is therefore consistent even while clients write. The command then:
+`backup create` uses SQLite `VACUUM INTO`, which copies a single read transaction. The copy is therefore consistent even while clients write. The server keeps its database in SQLite WAL mode, so clients can keep syncing while a backup runs. WAL needs a local filesystem. On a network share that cannot support it, the server logs a warning and a backup delays writes. The command then:
 
 - runs `PRAGMA integrity_check` on the copy;
 - records a SHA-256 chain over every stored operation and live-room operation;
-- checks that the live database still holds exactly that prefix of every share and room;
+- checks that the live database still holds exactly that prefix of every share and room, or a later checkpoint that replaced a room's operations;
 - copies the validated grants file.
 
 It writes `cairn-<UTC time>.sqlite`, `….sqlite.json` (the manifest) and `….grants.json`. Files are created with mode 0600 in a directory with mode 0700. Existing files are never overwritten. If any step fails, the files of that attempt are removed again.
@@ -154,7 +154,7 @@ After each console backup the server prunes the backup directory, keeping the ne
 cairn-server admin backup prune --dir /backups --keep 14
 ```
 
-An older backup is removed only if the newest backup, verified first, still holds every snapshot-log and live-room operation the older one recorded. Accounts, memberships and invitations are not compared, so an account or invitation deleted since then is gone once its last backup is pruned; copy a backup off the server first if you may need one back. Nothing is removed if the newest backup fails verification. Two kinds of backup are always kept:
+An older backup is removed only if the newest backup, verified first, still holds every snapshot-log and live-room operation the older one recorded. When an editor compacts a live room, its checkpoint replaces the earlier operations and counts as holding them. A room compacted before the server recorded checkpoints keeps its older backups until it is compacted again. Accounts, memberships and invitations are not compared, so an account or invitation deleted since then is gone once its last backup is pruned; copy a backup off the server first if you may need one back. Nothing is removed if the newest backup fails verification. Two kinds of backup are always kept:
 
 - **Pinned backups.** `retention apply` and `purge-share` pin the backup they take with a `….sqlite.pin` file, because it may be the only copy of what they delete.
 - **Backups holding data the newest backup lacks**, for example history removed by retention before pinning existed, or data removed by hand.
@@ -220,8 +220,9 @@ Every removal leaves a verified backup taken immediately before it. To recover:
 
 1. Run `cairn-server admin backup verify <backup>.sqlite`.
 2. Stop the server. In Compose, run `docker compose -f deploy/compose.yaml stop cairn`. The server finishes open requests and exits on SIGTERM.
-3. Move the current database aside together with any `-journal`, `-wal` and `-shm` file beside it, for example `log.sqlite-journal`. **Do not** delete them, and do not leave them next to the restored file, where SQLite could apply a leftover journal to it. Copy the backup to the database path with the service user's ownership and mode 0600. Restore `…grants.json` too if grants were changed.
-4. Start the server and run `admin stats`.
+3. Pin every newer backup by creating an empty `….sqlite.pin` file beside it. They can hold the only copy of live-room edits that the restore rolls back, and pruning cannot tell once those rooms are compacted again.
+4. Move the current database aside together with any `-journal`, `-wal` and `-shm` file beside it, for example `log.sqlite-journal`. **Do not** delete them, and do not leave them next to the restored file, where SQLite could apply a leftover journal to it. Copy the backup to the database path with the service user's ownership and mode 0600. Restore `…grants.json` too if grants were changed.
+5. Start the server and run `admin stats`.
 
 [Operations](operations.md#restore) gives the exact commands for Compose, where the database is `/data/log.sqlite` in the `data` volume.
 
@@ -231,12 +232,12 @@ Recovering an unreachable room's text needs the earlier folder key. Current apps
 
 ## Upgrading
 
-Server startup and admin commands add these tables. Existing tables are unchanged.
+Server startup and admin commands add these tables. Existing tables only gain columns.
 
 | Table | Contents |
 | --- | --- |
 | `op_times_v1` | Arrival time per snapshot-log operation, filled by a trigger |
-| `live_rooms_v1` | First and last edit, key generation and retirement per room, filled by a trigger |
+| `live_rooms_v1` | First and last edit, key generation, retirement and latest compaction checkpoint per room |
 | `live_tombstones_v1` | Rooms removed by retention |
 | `console_users`, `console_devices`, `console_names` | Accounts, device assignments and share labels |
 | `console_browsers`, `console_envelopes`, `console_owners` | Recovery public keys, encrypted folder keys and transferred owner grants |
@@ -252,7 +253,7 @@ An older binary still runs against an upgraded database, but it ignores tombston
 - The server cannot verify a client's claim that a checkpoint or retirement is complete. A malicious editor could already publish an empty snapshot, and the backup taken before each removal is the safeguard.
 - `access_v1` tracks credentials by token digest. A device that never connects after the upgrade blocks snapshot pruning until it does or is revoked. This is intended.
 - There is no automatic schedule. Run `retention plan` and `apply` deliberately, for example monthly, after checking `stats`.
-- `compact` rewrites the whole file and needs free disk space equal to the database size.
+- `compact` rewrites the whole file. It needs free space of up to twice the database size on the database's disk, and as much as the database size in SQLite's temporary directory.
 - A pruned cursor answers 409, like an unknown cursor. The device must reconnect from the checkpoint into a review.
 - The tool was tested on macOS. Linux behavior is the same apart from file ownership, which `access revoke` preserves.
 

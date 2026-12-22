@@ -937,6 +937,7 @@ fn private_grants(config: &std::path::Path) -> Result<(), Box<dyn std::error::Er
 fn initialize(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(
         "PRAGMA synchronous=FULL;
+        PRAGMA journal_size_limit=67108864;
         CREATE TABLE IF NOT EXISTS checkpoints_v1 (
           share TEXT NOT NULL, base TEXT NOT NULL, snapshot TEXT NOT NULL, created INTEGER NOT NULL,
           PRIMARY KEY(share,snapshot)
@@ -956,6 +957,23 @@ fn initialize(db: &Connection) -> rusqlite::Result<()> {
 
 /// How long a request waits for an administrator's transaction before failing.
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Opens the server's database, creating it on first use, in WAL mode.
+///
+/// WAL lets a backup or another long read run without blocking writers. The mode
+/// is stored in the file, so admin commands use it too.
+fn open_database(path: &std::path::Path) -> rusqlite::Result<Connection> {
+    let db = Connection::open(path)?;
+    db.busy_timeout(BUSY_TIMEOUT)?;
+    // Some network and shared filesystems cannot support WAL. Serve without it.
+    match db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0)) {
+        Ok(mode) if mode == "wal" => {}
+        Ok(mode) => eprintln!("WAL mode is unavailable (using {mode}); backups will delay writes"),
+        Err(err) => eprintln!("WAL mode is unavailable ({err}); backups will delay writes"),
+    }
+    initialize(&db)?;
+    Ok(db)
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
@@ -988,11 +1006,9 @@ async fn serve(
 ) -> Result<(), Box<dyn std::error::Error>> {
     private_grants(&config)?;
     load_grants(&config)?;
-    let db = Connection::open(&db_path)?;
-    db.busy_timeout(BUSY_TIMEOUT)?;
-    initialize(&db)?;
+    let db = open_database(&db_path)?;
     let monitoring = operations::routes(db_path.clone())?;
-    let console = web::routes(db_path, config.clone())?;
+    let console = web::routes(db_path.clone(), config.clone())?;
     let server = Arc::new(Server::new(config, db));
     let sweep = Arc::downgrade(&server);
     tokio::spawn(async move {
@@ -1043,7 +1059,27 @@ async fn serve(
             tokio::time::sleep(SHUTDOWN_GRACE).await;
         } => eprintln!("Stopping with connections still open after {SHUTDOWN_GRACE:?}"),
     }
+    // Leave a stopped server's data in the main file. Committed data is safe in the
+    // write-ahead log either way, so a failure here only leaves that file behind.
+    match Connection::open(&db_path).and_then(|db| {
+        db.busy_timeout(std::time::Duration::from_secs(1))?;
+        fold_wal(&db)
+    }) {
+        Ok(true) => {}
+        Ok(false) => eprintln!(
+            "The write-ahead log is still in use. Copy the database together with its -wal file."
+        ),
+        Err(err) => eprintln!("Could not fold the write-ahead log into the database: {err}"),
+    }
     Ok(())
+}
+
+/// Moves the write-ahead log into the database file. False if a reader held on
+/// to it, which `SQLite` reports as a result rather than an error.
+fn fold_wal(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        r.get::<_, i64>(0).map(|busy| busy == 0)
+    })
 }
 
 /// How long a stopping server waits for open connections to close.

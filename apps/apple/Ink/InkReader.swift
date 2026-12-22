@@ -208,17 +208,21 @@ struct InkReader: View {
 
   private func startEditing(together: InkTogether? = nil) {
     guard !protected || draft != nil, let document, let original, !reference,
-      library.selection == path
+      library.selection == path,
+      // Several windows can keep drafts. Resume only the one on screen.
+      draft.map({ $0.body.utf8.elementsEqual(original) }) ?? true
     else { return }
     do {
       if together != nil { try VaultDisk(root: root).requireNoRecording(path) }
       try SavedPair.requireInkAccess(root, path: path)
       clearPreview()
-      library.noteSheetOpen = true
-      library.dirty = true
-      session = InkSession(
+      let editing = InkSession(
         disk: VaultDisk(root: root), path: path, bytes: original, document: document,
         index: location.page, draft: draft, together: together)
+      try editing.adoptDraft()
+      library.noteSheetOpen = true
+      library.dirty = true
+      session = editing
       if together == nil { session?.sharePreview() }
     } catch { library.error = error.localizedDescription }
   }
@@ -247,6 +251,7 @@ struct InkReader: View {
       if saved != path {
         library.error = "Original changed. Saved your edits separately in " + saved
       }
+      editing.close()
       session = nil
     }.tint(.teal)
   }

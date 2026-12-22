@@ -185,7 +185,7 @@ impl QuotaConfig {
 /// Replaces every configured quota atomically. Existing data above a new quota is
 /// kept; only further growth is refused.
 pub fn apply_quotas(db: &Connection, config: &QuotaConfig) -> rusqlite::Result<()> {
-    let tx = db.unchecked_transaction()?;
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
     let mut wanted: BTreeMap<&str, i64> = config
         .shares
         .iter()

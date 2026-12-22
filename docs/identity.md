@@ -41,8 +41,10 @@ Account changes affect sessions as follows:
 ## Tokens
 
 - Access tokens last 15 minutes. Refresh tokens last 30 days and **rotate on every use**.
-- If a spent refresh token is presented again, the server revokes the whole session and its linked credentials. Two holders of one refresh token means the token leaked. The app serializes refreshes per server so it never replays a token by itself.
+- If a spent refresh token is presented again, the server revokes the whole session and its linked credentials. Two holders of one refresh token means the token leaked. The app serializes refreshes per server.
+- If the reply to a refresh is lost, the app presents the same token again. The server accepts this, and replaces the lost pair, only until the lost pair is used. Once either of its tokens has been used, the earlier refresh token counts as spent.
 - The server stores only SHA-256 digests of either token. Spent digests are discarded after 30 days.
+- Unknown, expired and revoked tokens are refused with 401. After 30 such refusals per minute from one client address, or 300 across the instance, further ones are not audited and write nothing. Valid tokens are not counted or limited.
 - One account can have up to 50 live sessions. Sign-in shares the console's [sign-in limits](server-admin.md#manage-access): per client address, per email address and across the instance.
 
 ## API
@@ -52,7 +54,7 @@ Account changes affect sessions as follows:
 | Action | Fields | Result |
 |---|---|---|
 | `signin` | `email`, `password`, `label`, `platform` | `session`, `access`, `refresh`, `access_expires`, `refresh_expires`, `user` |
-| `refresh` | `refresh` | A new token pair. A replayed token returns 401 and revokes the session |
+| `refresh` | `refresh` | A new token pair. A replayed token returns 401 and revokes the session, unless the pair that replaced it was never used |
 | `me` | | `user`, `session` |
 | `sessions` | | This account's sessions, plus those revoked in the last 7 days |
 | `revoke` | `id` | `sessions`, `denied`, `retained` share lists |
@@ -73,4 +75,4 @@ cargo build -p cairn-server
 python3 tests/identity_server.py
 ```
 
-The server test covers browser rejection, sign-in failures, linking, rotation, reuse detection, remote and console revocation, the owner exception, administrator restoration, password resets, audit rows, and a scan for leaked secrets in logs and storage. `AccountTests` in the Apple test targets cover origin handling, request headers, single-flight refresh and sign-out after a rejected refresh.
+The server test covers browser rejection, sign-in failures, linking, rotation, lost replies, reuse detection, remote and console revocation, the owner exception, administrator restoration, password resets, audit rows, and a scan for leaked secrets in logs and storage. `AccountTests` in the Apple test targets cover origin handling, request headers, single-flight refresh and sign-out after a rejected refresh.

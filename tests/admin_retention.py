@@ -59,6 +59,12 @@ def call(url, path, token, body=None, method=None, headers=None):
         return error.code, error.read(), error.headers
 
 
+def copy_database(source, target):
+    """Copy through SQLite: a killed server leaves commits in its write-ahead log."""
+    with closing(sqlite3.connect(source)) as old, closing(sqlite3.connect(target)) as new:
+        old.backup(new)
+
+
 def admin(*args, ok=True):
     result = subprocess.run([BINARY, "admin", *map(str, args)], capture_output=True, text=True)
     if ok:
@@ -381,7 +387,12 @@ def main():
             assert call(url, f"/v1/shares/{private}/next/start", writer)[0] == 200
             assert call(url, f"/v1/shares/{private}/next/start", tablet)[0] == 403
 
-        admin("compact", "--db", db)
+            # Compaction returns the space even while the server has the database open.
+            sql(db, "CREATE TABLE filler AS SELECT randomblob(4000000) AS data")
+            sql(db, "DROP TABLE filler")
+            admin("compact", "--db", db)
+            assert db.stat().st_size < 4_000_000, db.stat().st_size
+
         assert "No grant" not in admin("stats", "--db", db, "--grants", grants).stdout
     print("admin retention: ok")
 

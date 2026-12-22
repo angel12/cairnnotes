@@ -345,6 +345,10 @@ pub fn main(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<()> {
             let before = std::fs::metadata(&path)?.len();
             db.execute_batch("VACUUM")
                 .context("VACUUM needs a moment without server writes; retry or stop the server")?;
+            // In WAL mode the rewritten pages reach the file only at a checkpoint.
+            if !crate::fold_wal(&db)? {
+                eprintln!("The database is being read, so the file shrinks later.");
+            }
             let after = std::fs::metadata(&path)?.len();
             println!(
                 "Compacted {}: {} -> {}",

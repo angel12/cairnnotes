@@ -53,7 +53,7 @@ scrape_configs:
 * `cairn_http_denied_total` (401/403), `cairn_quota_rejections_total` (507),
   `cairn_audit_dropped_total` (denials not audited because the audit queue was full).
 * `cairn_storage_payload_bytes`, `cairn_database_file_bytes` (the database file plus its
-  `-wal` file when WAL mode is on; a rollback journal is not counted),
+  `-wal` file, which the server folds in when it stops; a rollback journal is not counted),
   `cairn_shares_with_data`, `cairn_shares_near_quota` (≥90%), `cairn_shares_over_quota`,
   `cairn_quota_default_bytes`, `cairn_audit_rows`, `cairn_up`, `cairn_uptime_seconds`.
 
@@ -105,7 +105,8 @@ send never evict the record of what members and administrators did. `GET /ops/v1
 * Triggers: `checkpoint.create`, `live.room.prune`, `live.room.retire`, `member.add`,
   `member.role`, `member.remove`, `pairing.create`, `pairing.claim`, `pairing.remove`,
   `quota.set`, `quota.clear` (actor empty).
-* The request middleware: every 401, 403 and 507, as `http.<route>.<method>`. `actor` is
+* The request middleware: every 401, 403 and 507, as `http.<route>.<method>`, except a 401
+  from `/v1/account`, which the console records within [its limits](identity.md#tokens). `actor` is
   the first 16 hex digits of the bearer token's SHA-256 — match it against the
   `token_hash` prefixes in `grants.json` or `admin access list`. Never a usable secret.
   At most 32 of these writes wait for the database at once; beyond that a denial is
@@ -167,12 +168,26 @@ exit means no new verified backup was written.
 ### Restore
 
 Stop the server, verify the backup, move the current database **and its journal
-files** aside together, and install the backup in their place. In Compose, for a backup
-in the `backups` volume:
+files** aside together, and install the backup in their place.
+
+First stop the server, so no backup is still running. Then pin every newer backup by
+creating an empty file beside it with `.pin` added to its name. They can hold the only
+copy of live-room edits that the restore rolls back, and pruning cannot tell once those
+rooms are compacted again. In Compose:
 
 ```sh
 backup=cairn-20261215T070000Z.sqlite
-$compose stop cairn
+$compose stop cairn && $compose run --rm --no-deps --entrypoint sh cairn -ec "
+  for f in /backups/cairn-*.sqlite; do
+    if ! [ \"\${f%Z*}\" \\< /backups/${backup%Z*} ]; then touch \"\$f.pin\"; fi
+  done
+" && echo pinned
+```
+
+This also pins the restored backup and any other from the same second. Continue only if it
+printed `pinned`. Then restore, for a backup in the `backups` volume:
+
+```sh
 $compose run --rm --no-deps --entrypoint sh cairn -ec "
   cairn-server admin backup verify /backups/$backup
   aside=/data/replaced-\$(date -u +%Y%m%dT%H%M%SZ)
@@ -189,7 +204,7 @@ $compose exec -T cairn cairn-server admin stats --db /data/log.sqlite --grants /
 For a backup kept off the host, copy its `.sqlite`, `.sqlite.json` and `.grants.json`
 into a host directory owned by UID 10001 (`sudo install -d -m 700 -o 10001 restore`, then
 `sudo install -m 600 -o 10001 cairn-20261215T070000Z.* restore/`) and add
-`-v "$PWD/restore:/backups:ro"` after `--no-deps` in the `run` command.
+`-v "$PWD/restore:/backups:ro"` after `--no-deps` in this second `run` command only.
 
 `docker compose stop` sends SIGTERM; the server finishes open requests and exits (see
 `init: true` in the Compose file). Moving a leftover journal together with its database
@@ -201,7 +216,8 @@ database. Then confirm `/healthz`, `/ops/v1/status` storage totals and a client 
 
 On a native install, `scripts/disaster-recovery.sh restore` does the copying with a
 built server (`CAIRN_SERVER`, else `target/debug/cairn-server`, else `cairn-server` on
-`PATH`), after stopping the service:
+`PATH`), after stopping the service. Before running it, pin every backup from the restored
+backup's timestamp or later, as above:
 
 ```sh
 scripts/disaster-recovery.sh restore /backups/cairn-20261215T070000Z.sqlite /srv/cairn-restored

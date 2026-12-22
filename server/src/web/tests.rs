@@ -1,5 +1,7 @@
 //! Console sign-in, session and password-change behaviour.
 use super::*;
+use base64::Engine as _;
+use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const ADMIN: &str = "ops@example.org";
@@ -281,4 +283,295 @@ fn wrong_current_passwords_are_throttled() {
             .execute("password", &guess, &mut token, "192.0.2.1"),
         Err(Status::TOO_MANY_REQUESTS)
     );
+}
+
+#[test]
+fn saving_envelopes_waits_for_another_writer() {
+    let mut f = fixture();
+    let (share, token) = ("a".repeat(32), "b".repeat(64));
+    let hash = crate::backup::hex(&Sha256::digest(token.as_bytes()));
+    std::fs::write(
+        &f.console.grants,
+        json!([{"share": share, "token_hash": hash, "write": true,
+            "folder_only": true, "owner": true}])
+        .to_string(),
+    )
+    .unwrap();
+    f.console.db = crate::open_database(&f.console.path).unwrap();
+    let other = crate::open_database(&f.console.path).unwrap();
+    other
+        .execute_batch("BEGIN IMMEDIATE; INSERT INTO console_names VALUES('c','other')")
+        .unwrap();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        other.execute_batch("COMMIT").unwrap();
+    });
+    let sealed = base64::engine::general_purpose::STANDARD.encode([7; 384]);
+    let saved = f
+        .console
+        .protect(&json!({"share": share, "token": token, "boxes": {"d".repeat(64): sealed}}));
+    writer.join().unwrap();
+    assert_eq!(saved, Ok(json!({})));
+}
+
+fn native(c: &mut Console, bearer: &str, body: Value, client: &str) -> Reply {
+    let mut headers = HeaderMap::new();
+    if !bearer.is_empty() {
+        headers.insert("authorization", format!("Bearer {bearer}").parse().unwrap());
+    }
+    c.native(&headers, &body, client)
+}
+
+fn sign_in(c: &mut Console) -> Value {
+    let body = json!({"action": "signin", "email": MEMBER, "password": PASS});
+    native(c, "", body, "192.0.2.1").unwrap()
+}
+
+fn refresh(c: &mut Console, tokens: &Value) -> Reply {
+    let body = json!({"action": "refresh", "refresh": tokens["refresh"]});
+    native(c, "", body, "192.0.2.1")
+}
+
+fn denials(c: &Console) -> i64 {
+    c.db.query_row("SELECT count(*) FROM audit_denials_v1", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn unknown_tokens_are_throttled_without_writing() {
+    let mut f = fixture();
+    let c = &mut f.console;
+    let tokens = sign_in(c);
+    let flood = |c: &mut Console, n: usize, client: &str| -> Vec<Status> {
+        (0..n)
+            .map(|i| {
+                let guess = random().unwrap();
+                if i % 2 == 0 {
+                    native(
+                        c,
+                        "",
+                        json!({"action": "refresh", "refresh": guess}),
+                        client,
+                    )
+                } else {
+                    native(c, &guess, json!({"action": "me"}), client)
+                }
+                .unwrap_err()
+            })
+            .collect()
+    };
+    // Always 401: an app whose access token has expired refreshes only on 401.
+    let refused = flood(c, 200, "192.0.2.1");
+    assert!(refused.iter().all(|s| *s == Status::UNAUTHORIZED));
+    let recorded = denials(c);
+    assert!(recorded <= 30, "{recorded}");
+    flood(c, 100, "192.0.2.1");
+    assert_eq!(denials(c), recorded, "throttled requests write nothing");
+    // Another address has its own budget. Valid tokens always work, even from
+    // the flooding address, which may be a shared network.
+    flood(c, 1, "192.0.2.2");
+    assert_eq!(denials(c), recorded + 1);
+    let access = tokens["access"].as_str().unwrap();
+    native(c, access, json!({"action": "me"}), "192.0.2.1").unwrap();
+    refresh(c, &tokens).unwrap();
+    // Password sign-in keeps its separate budget.
+    assert_eq!(sign_in(c)["user"]["email"], MEMBER);
+}
+
+#[test]
+fn replaying_a_revoked_or_expired_session_is_throttled() {
+    for ended in ["revoked=1,refresh=NULL", "refresh_expires=0"] {
+        let mut f = fixture();
+        let c = &mut f.console;
+        let tokens = sign_in(c);
+        let current = refresh(c, &tokens).unwrap();
+        c.db.execute(&format!("UPDATE identity_sessions_v1 SET {ended}"), [])
+            .unwrap();
+        for _ in 0..100 {
+            assert_eq!(refresh(c, &current), Err(Status::UNAUTHORIZED));
+        }
+        assert!(denials(c) <= 30, "{ended}");
+    }
+}
+
+fn app(console: Console) -> App {
+    App {
+        origin: "http://127.0.0.1:1".into(),
+        proxies: Arc::default(),
+        console: Arc::new(Mutex::new(console)),
+        waiting: Arc::new(tokio::sync::Semaphore::new(ACCOUNT_WAITERS)),
+    }
+}
+
+#[tokio::test]
+async fn console_requests_wait_briefly_for_account_requests() {
+    let mut f = fixture();
+    let db = Connection::open_in_memory().unwrap();
+    let app = app(Console {
+        db: std::mem::replace(&mut f.console.db, db),
+        path: f.console.path.clone(),
+        grants: f.console.grants.clone(),
+        backups: f.console.backups.clone(),
+        keep: None,
+        setup: None,
+        sessions: HashMap::new(),
+        limits: limits::Limiter::default(),
+    });
+    let headers: HeaderMap = [
+        ("origin", app.origin.as_str()),
+        ("x-cairn-console", "1"),
+        ("x-cairn-account", "1"),
+    ]
+    .into_iter()
+    .map(|(k, v)| {
+        (
+            header::HeaderName::from_static(k),
+            v.parse::<header::HeaderValue>().unwrap(),
+        )
+    })
+    .collect();
+    let held = app.console.clone().lock_owned().await;
+    // A flood of account requests queues only so far.
+    let queued: Vec<_> = (0..ACCOUNT_WAITERS)
+        .map(|_| {
+            tokio::spawn(account(
+                State(app.clone()),
+                headers.clone(),
+                Extensions::new(),
+                Json(json!({"action": "me"})),
+            ))
+        })
+        .collect();
+    while app.waiting.available_permits() > 0 {
+        tokio::task::yield_now().await;
+    }
+    let refused = account(
+        State(app.clone()),
+        headers.clone(),
+        Extensions::new(),
+        Json(json!({"action": "me"})),
+    )
+    .await;
+    assert_eq!(refused.unwrap_err(), Status::SERVICE_UNAVAILABLE);
+    let console = tokio::spawn(api(
+        State(app.clone()),
+        headers,
+        Extensions::new(),
+        Json(json!({"action": "state"})),
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    drop(held);
+    assert_eq!(console.await.unwrap().unwrap().status(), Status::OK);
+    for request in queued {
+        let refused = request.await.unwrap().unwrap();
+        assert_eq!(refused.status(), Status::UNAUTHORIZED);
+    }
+}
+
+fn access(tokens: &Value) -> &str {
+    tokens["access"].as_str().unwrap()
+}
+
+fn revoked(c: &Console) -> bool {
+    c.db.query_row(
+        "SELECT revoked IS NOT NULL FROM identity_sessions_v1",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_refresh_can_be_repeated_until_its_reply_is_used() {
+    let mut f = fixture();
+    let c = &mut f.console;
+    let first = sign_in(c);
+    // Two replies in a row never reach the device.
+    let lost = refresh(c, &first).unwrap();
+    refresh(c, &first).unwrap();
+    let third = refresh(c, &first).unwrap();
+    assert_eq!(third["session"], first["session"]);
+    let me =
+        |c: &mut Console, t: &Value| native(c, access(t), json!({"action": "me"}), "192.0.2.1");
+    assert_eq!(me(c, &lost).unwrap_err(), Status::UNAUTHORIZED);
+    me(c, &third).unwrap();
+    assert!(!revoked(c));
+    // The next rotation can lose its reply as well.
+    refresh(c, &third).unwrap();
+    refresh(c, &third).unwrap();
+    assert!(!revoked(c));
+}
+
+#[test]
+fn reusing_a_refresh_token_after_its_replacement_was_used_revokes_the_session() {
+    type Use = fn(&mut Console, &Value);
+    let by_access: Use = |c, t| {
+        native(c, access(t), json!({"action": "me"}), "192.0.2.1").unwrap();
+    };
+    let by_refresh: Use = |c, t| {
+        refresh(c, t).unwrap();
+    };
+    for used in [by_access, by_refresh] {
+        let mut f = fixture();
+        let c = &mut f.console;
+        let first = sign_in(c);
+        let second = refresh(c, &first).unwrap();
+        used(c, &second);
+        assert_eq!(refresh(c, &first), Err(Status::UNAUTHORIZED));
+        assert!(revoked(c));
+    }
+}
+
+#[test]
+fn a_token_repeated_late_is_still_detected_once_spent() {
+    let mut f = fixture();
+    let c = &mut f.console;
+    let first = sign_in(c);
+    refresh(c, &first).unwrap();
+    // The device was offline for a month before it tried again.
+    c.db.execute("UPDATE identity_spent_v1 SET at=0", [])
+        .unwrap();
+    let second = refresh(c, &first).unwrap();
+    refresh(c, &second).unwrap();
+    assert_eq!(refresh(c, &first), Err(Status::UNAUTHORIZED));
+    assert!(revoked(c));
+}
+
+#[test]
+fn a_rotation_by_an_older_server_spends_the_token_before_it() {
+    let mut f = fixture();
+    let c = &mut f.console;
+    let first = sign_in(c);
+    refresh(c, &first).unwrap();
+    // An older version rotates without knowing about unused replacements.
+    c.db.execute_batch(
+        "INSERT INTO identity_spent_v1 SELECT refresh,id,unixepoch() FROM identity_sessions_v1;
+         UPDATE identity_sessions_v1 SET refresh='rotated'",
+    )
+    .unwrap();
+    assert_eq!(refresh(c, &first), Err(Status::UNAUTHORIZED));
+    assert!(revoked(c));
+}
+
+#[test]
+fn two_holders_of_one_refresh_token_are_still_detected() {
+    let mut f = fixture();
+    let c = &mut f.console;
+    let first = sign_in(c);
+    // A thief repeats the owner's refresh before the owner uses the reply.
+    let owner = refresh(c, &first).unwrap();
+    refresh(c, &first).unwrap();
+    assert_eq!(refresh(c, &owner), Err(Status::UNAUTHORIZED));
+    assert!(revoked(c));
+}
+
+#[test]
+fn repeating_a_refresh_after_a_password_change_only_signs_out() {
+    let mut f = fixture();
+    let c = &mut f.console;
+    let first = sign_in(c);
+    refresh(c, &first).unwrap();
+    identity::expire_user(&c.db, &f.member).unwrap();
+    assert_eq!(refresh(c, &first), Err(Status::UNAUTHORIZED));
+    assert!(!revoked(c), "linked devices keep syncing");
 }

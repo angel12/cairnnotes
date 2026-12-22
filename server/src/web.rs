@@ -7,7 +7,7 @@ use crate::{Status, access, admin, backup, retention, stats, valid_hex, valid_id
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, DefaultBodyLimit, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Extension, State},
     http::{Extensions, HeaderMap, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -73,7 +73,14 @@ struct App {
     origin: String,
     proxies: Arc<limits::Proxies>,
     console: Arc<Mutex<Console>>,
+    /// Bounds the account requests queued for `console`.
+    waiting: Arc<tokio::sync::Semaphore>,
 }
+/// Account requests waiting for the console at once. More are answered 503.
+const ACCOUNT_WAITERS: usize = 64;
+/// How long a console request waits for the one before it. A long one, such as a
+/// backup, still answers 503.
+const CONSOLE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 type Reply = Result<Value, Status>;
 const COOKIE: &str = "cairn_console";
 const TTL: i64 = 8 * 3600;
@@ -154,6 +161,7 @@ pub fn routes(path: PathBuf, grants: PathBuf) -> Result<Router, Box<dyn std::err
             sessions: HashMap::new(),
             limits: limits::Limiter::default(),
         })),
+        waiting: Arc::new(tokio::sync::Semaphore::new(ACCOUNT_WAITERS)),
     };
     Ok(Router::new()
         .route(
@@ -285,9 +293,8 @@ async fn api(
     let client = app.proxies.client(&headers, peer(&extensions));
     let action = required(&body, "action")?.to_owned();
     let set_cookie = matches!(action.as_str(), "login" | "setup" | "logout");
-    let mut console = app
-        .console
-        .try_lock_owned()
+    let mut console = tokio::time::timeout(CONSOLE_WAIT, app.console.lock_owned())
+        .await
         .map_err(|_| Status::SERVICE_UNAVAILABLE)?;
     let (data, token) = tokio::task::spawn_blocking(move || {
         let before = console.sessions.get(&token).map(|s| s.user.clone());
@@ -366,10 +373,20 @@ async fn account(
         return Err(Status::FORBIDDEN);
     }
     let client = app.proxies.client(&headers, peer(&extensions));
+    let _waiting = app
+        .waiting
+        .try_acquire()
+        .map_err(|_| Status::SERVICE_UNAVAILABLE)?;
     let mut console = app.console.clone().lock_owned().await;
-    let data = tokio::task::spawn_blocking(move || console.native(&headers, &body, &client))
+    let reply = tokio::task::spawn_blocking(move || console.native(&headers, &body, &client))
         .await
-        .map_err(internal)??;
+        .map_err(internal)?;
+    if reply == Err(Status::UNAUTHORIZED) {
+        // The console audits these within a budget. A second row for each from
+        // the request middleware would let a flood keep the database writing.
+        return Ok((Status::UNAUTHORIZED, Extension(crate::operations::Audited)).into_response());
+    }
+    let data = reply?;
     let mut response = Json(data).into_response();
     response
         .headers_mut()

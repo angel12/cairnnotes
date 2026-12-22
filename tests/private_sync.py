@@ -10,11 +10,12 @@ import struct
 import os
 from pathlib import Path
 import secrets
-import shutil
 import subprocess
 import tempfile
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+
+from admin_retention import copy_database
 
 
 share, other = secrets.token_hex(16), secrets.token_hex(16)
@@ -158,7 +159,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert request(url, "next/start", second, room=other)[0] == 204
         assert request(url, op, second, body, other) == (200, b"1")
     old = root / "old.sqlite"
-    shutil.copyfile(db, old)
+    copy_database(db, old)
     with server(db, grants) as url:
         client(url, a, "push", writer)
         client(url, root / "batched", "batch")
@@ -187,9 +188,9 @@ with tempfile.TemporaryDirectory() as tmp:
         client(url, a, "pull", writer)
     for marker in [b"Secret trail", b"Field journal.md", b"Flag.png", b"Renamed.md",
                    b"\x89PNG\r\n\x1a\n", writer.encode(), key.encode()]:
-        assert marker not in db.read_bytes()
+        assert not any(marker in path.read_bytes() for path in root.glob("log.sqlite*"))
     restored = root / "restored.sqlite"
-    shutil.copyfile(db, restored)
+    copy_database(db, restored)
     with server(restored, grants) as url:
         client(url, b, "pull")
         client(url, root / "clean", "pull")

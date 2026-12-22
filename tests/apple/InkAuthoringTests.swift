@@ -18,9 +18,11 @@ final class InkAuthoringTests: XCTestCase {
 
   @MainActor private func editor(_ disk: VaultDisk, draft: Draft? = nil) throws -> InkSession {
     let bytes = try draft.map { Data($0.body.utf8) } ?? disk.file(path).read()
-    return InkSession(
+    let session = InkSession(
       disk: disk, path: path, bytes: bytes, document: try InkDocument.read(bytes), index: 0,
       draft: draft)
+    try session.adoptDraft()
+    return session
   }
 
   func testNewHandwrittenNoteUsesSelectedPaperAndCanvas() throws {
@@ -217,6 +219,7 @@ final class InkAuthoringTests: XCTestCase {
     let session = try editor(disk)
     session.edit { $0.page.pins.append(.init(id: "here", x: 70, y: 99)) }
     try session.flush()
+    session.close()
     let external = try InkDocument(pages: [.blank()]).encoded()
     try disk.file(path).replace(external, expecting: original)
     let index = try VaultIndex(disk)
@@ -242,6 +245,128 @@ final class InkAuthoringTests: XCTestCase {
     try await Task.sleep(for: .milliseconds(450))
     XCTAssertTrue(try VaultIndex(disk).drafts.isEmpty)
     XCTAssertTrue(try editor(disk).current.page.pins.isEmpty)
+  }
+
+  private func keptPins(_ disk: VaultDisk) throws -> [[String]] {
+    var warnings: [String] = []
+    let kept = try disk.drafts(warnings: &warnings).map {
+      try InkDocument.read(Data($0.body.utf8)).pages[0].pins.map(\.id)
+    }
+    XCTAssertEqual(warnings, [])
+    return kept.sorted { $0.lexicographicallyPrecedes($1) }
+  }
+
+  @MainActor private func addPin(_ id: String, to session: InkSession) throws {
+    XCTAssertTrue(session.edit { $0.page.pins.append(.init(id: id, x: 10, y: 20)) })
+    try session.flush()
+  }
+
+  @MainActor func testSavingOrDiscardingKeepsAnotherWindowsDrawingDraft() async throws {
+    let disk = try vault()
+    let (saving, discarding, open) = (try editor(disk), try editor(disk), try editor(disk))
+    try addPin("saving", to: saving)
+    try addPin("discarding", to: discarding)
+    try addPin("open", to: open)
+    XCTAssertEqual(try keptPins(disk), [["discarding"], ["open"], ["saving"]])
+    _ = try await saving.save()
+    XCTAssertEqual(try keptPins(disk), [["discarding"], ["open"]])
+    try discarding.discard()
+    XCTAssertEqual(try keptPins(disk), [["open"]])
+  }
+
+  @MainActor func testTwoWindowsResumingOneDraftKeepSeparateEdits() throws {
+    let disk = try vault()
+    try addPin("start", to: editor(disk))
+    let draft = try XCTUnwrap(VaultIndex(disk).drafts.first)
+    let (first, second) = (try editor(disk, draft: draft), try editor(disk, draft: draft))
+    try addPin("second", to: second)
+    try first.discard()
+    XCTAssertEqual(try keptPins(disk), [["start", "second"]])
+    // Each has its own copy before it has edited anything.
+    second.close()
+    let kept = try XCTUnwrap(VaultIndex(disk).drafts.first)
+    let (third, fourth) = (try editor(disk, draft: kept), try editor(disk, draft: kept))
+    try third.discard()
+    XCTAssertEqual(try keptPins(disk), [["start", "second"]])
+    try fourth.discard()
+    XCTAssertEqual(try keptPins(disk), [])
+  }
+
+  @MainActor func testDiscardingKeepsTheDraftOfAnotherOpenWindow() async throws {
+    let disk = try vault()
+    let open = try editor(disk)
+    try addPin("open", to: open)
+    let draft = try XCTUnwrap(VaultIndex(disk).drafts.first)
+    try editor(disk, draft: draft).discard()
+    XCTAssertEqual(try keptPins(disk), [["open"]])
+    // A draft removed in any other way is written again.
+    try disk.clear(path, session: draft.session)
+    try open.flush()
+    XCTAssertEqual(try keptPins(disk), [["open"]])
+    // Leaving the app takes the asynchronous route.
+    try disk.clear(path, session: draft.session)
+    await open.flushOnInactive()
+    XCTAssertEqual(try keptPins(disk), [["open"]])
+    // A newer revision than the one resumed is never removed.
+    let old = try XCTUnwrap(VaultIndex(disk).drafts.first)
+    try addPin("later", to: open)
+    open.close()
+    try editor(disk, draft: old).discard()
+    XCTAssertEqual(try keptPins(disk), [["open", "later"]])
+  }
+
+  @MainActor func testResumedDraftOutlivesTheWindowThatWroteIt() throws {
+    let disk = try vault()
+    let writer = try editor(disk)
+    try addPin("open", to: writer)
+    let resumed = try editor(disk, draft: XCTUnwrap(VaultIndex(disk).drafts.first))
+    try writer.discard()
+    XCTAssertEqual(try keptPins(disk), [["open"]])
+    try resumed.discard()
+    XCTAssertEqual(try keptPins(disk), [])
+  }
+
+  @MainActor func testIndexKeepsAnOpenWindowsDraftThatMatchesTheSavedDrawing() async throws {
+    let disk = try vault()
+    let open = try editor(disk)
+    try addPin("open", to: open)
+    let draft = try XCTUnwrap(VaultIndex(disk).drafts.first)
+    _ = try await editor(disk, draft: draft).save()
+    XCTAssertTrue(try VaultIndex(disk).drafts.isEmpty)
+    XCTAssertEqual(try keptPins(disk), [["open"]])
+    open.close()
+    _ = try VaultIndex(disk)
+    XCTAssertEqual(try keptPins(disk), [])
+  }
+
+  @MainActor func testIndexOffersDrawingDraftsOneAtATime() throws {
+    let disk = try vault()
+    try addPin("one", to: editor(disk))
+    try addPin("two", to: editor(disk))
+    let index = try VaultIndex(disk)
+    XCTAssertEqual(index.drafts.map(\.path), [path])
+    XCTAssertEqual(try keptPins(disk), [["one"], ["two"]])
+    try editor(disk, draft: index.drafts[0]).discard()
+    let next = try XCTUnwrap(VaultIndex(disk).drafts.first)
+    XCTAssertNotEqual(next.body, index.drafts[0].body)
+    try editor(disk, draft: next).discard()
+    XCTAssertTrue(try VaultIndex(disk).drafts.isEmpty)
+  }
+
+  func testUnreadableSessionDrawingDraftsCanBeArchived() throws {
+    let disk = try vault()
+    let saved = try disk.file(path).read()
+    try disk.checkpoint("incompatible", path: path, original: saved, session: UUID().uuidString)
+    let digest = try XCTUnwrap(VaultIndex(disk).incompatibleDrawings[path])
+    try disk.archiveDrawingDraft(path, expecting: digest)
+    XCTAssertFalse(disk.hasDraft(path))
+    // A draft that is not valid JSON at all.
+    let key = VaultDisk.digest(Data(path.utf8))
+    try Data("damaged".utf8).write(
+      to: disk.recovery.appending(path: key + "." + UUID().uuidString + ".draft"))
+    let damaged = try XCTUnwrap(VaultIndex(disk).incompatibleDrawings[path])
+    try disk.archiveDrawingDraft(path, expecting: damaged)
+    XCTAssertTrue(try VaultIndex(disk).incompatibleDrawings.isEmpty)
   }
 
   func testMarkerOpacityRange() throws {
@@ -314,8 +439,10 @@ final class InkAuthoringTests: XCTestCase {
       })
     XCTAssertEqual(session.current.document, prior)
     let draft = try XCTUnwrap(VaultIndex(disk).drafts.first)
-    XCTAssertTrue(try editor(disk, draft: draft).recovered)
-    XCTAssertEqual(try editor(disk, draft: draft).current.document, prior)
+    let resumed = try editor(disk, draft: draft)
+    XCTAssertTrue(resumed.recovered)
+    XCTAssertEqual(resumed.current.document, prior)
+    try resumed.discard()
     session.undo()
     XCTAssertTrue(session.current.page.boxes.isEmpty)
     session.redo()

@@ -45,7 +45,7 @@ These are the design rules the apps are held to. The [user guide](../README.md) 
 
 ## Cairn server
 
-`cairn-server` is a separately deployable Rust service built on Axum. All server state is in one SQLite database (`rusqlite`, bundled SQLite, `PRAGMA synchronous=FULL`): the append-only log of encrypted envelopes per share, checkpoints, live coediting rooms and their tombstones, memberships, device pairings, access records, quotas, the audit log and web-console accounts and sessions. Attachments travel as encrypted chunk records in the same log; there is no separate blob directory. Grants (token hashes) are read from a JSON file that must not be readable by group or others.
+`cairn-server` is a separately deployable Rust service built on Axum. All server state is in one SQLite database (`rusqlite`, bundled SQLite, WAL mode with `PRAGMA synchronous=FULL`): the append-only log of encrypted envelopes per share, checkpoints, live coediting rooms and their tombstones, memberships, device pairings, access records, quotas, the audit log and web-console accounts and sessions. Attachments travel as encrypted chunk records in the same log; there is no separate blob directory. Grants (token hashes) are read from a JSON file that must not be readable by group or others.
 
 The HTTP API is versioned under `/v1/shares/{share}/…` for appends, cursor reads, membership, device pairing, live rooms, presence and retirement, with a WebSocket for live rooms. `/healthz` sits outside the load-shedding limit. The same binary provides `cairn-server admin …` for local administration and `--healthcheck` for container probes. See [server administration](server-admin.md) and [operations](operations.md).
 

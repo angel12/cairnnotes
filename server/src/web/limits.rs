@@ -20,6 +20,12 @@ pub(super) const ACCOUNT_WINDOW: i64 = 15 * 60;
 /// Failures across the instance per window.
 pub(super) const GLOBAL_FAILURES: usize = 300;
 pub(super) const GLOBAL_WINDOW: i64 = 60;
+/// Unknown or ended account tokens one address may present per window. Stale
+/// tokens are normal after a rotation, so this is roomier than for passwords.
+const ADDRESS_TOKENS: usize = 30;
+/// Unknown or ended account tokens across the instance per window.
+const GLOBAL_TOKENS: usize = 300;
+const TOKEN_WINDOW: i64 = 60;
 /// How long a successful sign-in vouches for its address, and how many
 /// addresses each account remembers.
 const KNOWN_TTL: i64 = 30 * 24 * 3600;
@@ -33,6 +39,10 @@ pub(super) struct Limiter {
     /// Failures by a known address against its account, keyed by both.
     vouched: HashMap<String, Vec<i64>>,
     known: HashMap<String, Vec<(String, i64)>>,
+    /// Refused account tokens. Kept apart from passwords, so neither kind of
+    /// failure can use up the other's budget.
+    tokens: Vec<i64>,
+    token_addresses: HashMap<String, Vec<i64>>,
 }
 
 fn pair(account: &str, address: &str) -> String {
@@ -99,6 +109,23 @@ impl Limiter {
             };
             map.entry(key).or_default().push(now);
         }
+    }
+
+    /// Counts a refused account token. Returns false once `address` or the
+    /// instance is over budget; the refusal is then not worth recording. Valid
+    /// tokens are never checked here, so a flood cannot lock out their holders.
+    pub(super) fn refuse_token(&mut self, now: i64, address: &str) -> bool {
+        if recent(&mut self.tokens, now, TOKEN_WINDOW) >= GLOBAL_TOKENS
+            || count(&mut self.token_addresses, address, now, TOKEN_WINDOW) >= ADDRESS_TOKENS
+        {
+            return false;
+        }
+        self.tokens.push(now);
+        self.token_addresses
+            .entry(address.to_owned())
+            .or_default()
+            .push(now);
+        true
     }
 
     /// Forgets which addresses vouch for `account`, after its password changed.
