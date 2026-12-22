@@ -170,15 +170,17 @@ exit means no new verified backup was written.
 Stop the server, verify the backup, move the current database **and its journal
 files** aside together, and install the backup in their place.
 
-First pin every newer backup by creating an empty file beside it with `.pin` added to its
-name. They can hold the only copy of live-room edits that the restore rolls back, and
-pruning cannot tell once those rooms are compacted again. In Compose:
+First stop the server, so no backup is still running. Then pin every newer backup by
+creating an empty file beside it with `.pin` added to its name. They can hold the only
+copy of live-room edits that the restore rolls back, and pruning cannot tell once those
+rooms are compacted again. In Compose:
 
 ```sh
 backup=cairn-20261215T070000Z.sqlite
+$compose stop cairn
 $compose run --rm --no-deps --entrypoint sh cairn -ec "
   for f in /backups/cairn-*.sqlite; do
-    if [ \"\$f\" \\> /backups/$backup ]; then touch \"\$f.pin\"; fi
+    if [ \"\${f%.sqlite}\" \\> /backups/${backup%.sqlite} ]; then touch \"\$f.pin\"; fi
   done
 "
 ```
@@ -186,7 +188,6 @@ $compose run --rm --no-deps --entrypoint sh cairn -ec "
 Then restore, for a backup in the `backups` volume:
 
 ```sh
-$compose stop cairn
 $compose run --rm --no-deps --entrypoint sh cairn -ec "
   cairn-server admin backup verify /backups/$backup
   aside=/data/replaced-\$(date -u +%Y%m%dT%H%M%SZ)
@@ -203,7 +204,7 @@ $compose exec -T cairn cairn-server admin stats --db /data/log.sqlite --grants /
 For a backup kept off the host, copy its `.sqlite`, `.sqlite.json` and `.grants.json`
 into a host directory owned by UID 10001 (`sudo install -d -m 700 -o 10001 restore`, then
 `sudo install -m 600 -o 10001 cairn-20261215T070000Z.* restore/`) and add
-`-v "$PWD/restore:/backups:ro"` after `--no-deps` in the `run` command.
+`-v "$PWD/restore:/backups:ro"` after `--no-deps` in this second `run` command only.
 
 `docker compose stop` sends SIGTERM; the server finishes open requests and exits (see
 `init: true` in the Compose file). Moving a leftover journal together with its database
