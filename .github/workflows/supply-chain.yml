@@ -29,7 +29,14 @@ jobs:
           persist-credentials: false
       - name: Install the pinned toolchain
         run: rustup toolchain install
+      - name: Restore cargo-audit
+        id: tool
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: ubuntu-24.04-${{ runner.arch }}-cargo-audit-${{ env.CARGO_AUDIT_VERSION }}-${{ hashFiles('rust-toolchain.toml') }}
       - name: Install cargo-audit
+        if: steps.tool.outputs.cache-hit != 'true'
         run: cargo install cargo-audit --version "$CARGO_AUDIT_VERSION" --locked
       # Fails on any vulnerability; unmaintained-crate warnings are reported only.
       - name: Audit Cargo.lock
@@ -43,7 +50,14 @@ jobs:
           persist-credentials: false
       - name: Install the pinned toolchain
         run: rustup toolchain install
+      - name: Restore cargo-cyclonedx
+        id: tool
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-cyclonedx
+          key: ubuntu-24.04-${{ runner.arch }}-cargo-cyclonedx-${{ env.CARGO_CYCLONEDX_VERSION }}-${{ hashFiles('rust-toolchain.toml') }}
       - name: Install cargo-cyclonedx
+        if: steps.tool.outputs.cache-hit != 'true'
         run: cargo install cargo-cyclonedx --version "$CARGO_CYCLONEDX_VERSION" --locked
       - name: Generate SBOM
         run: cargo cyclonedx --format json --all
