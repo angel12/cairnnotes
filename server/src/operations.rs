@@ -31,7 +31,10 @@ use subtle::ConstantTimeEq;
 
 #[cfg(test)]
 use schema::{AUDIT_KEEP, DENIALS_KEEP, recount};
-pub use schema::{DEFAULT_SHARE, QuotaConfig, apply_quotas, audit, default_quota, quota_for};
+pub use schema::{
+    DEFAULT_SHARE, QuotaConfig, apply_quotas, audit, default_quota, initialize, quota_for,
+    sqlite_status,
+};
 
 /// Minimum length of `CAIRN_METRICS_TOKEN`.
 const MIN_TOKEN: usize = 32;
@@ -78,16 +81,6 @@ struct Ops {
 /// Set by `routes`; lets `observe` write denial audit rows.
 static OPS: OnceLock<Arc<Ops>> = OnceLock::new();
 
-/// Creates the audit, quota and usage tables and their triggers.
-pub fn initialize(db: &Connection) -> rusqlite::Result<()> {
-    schema::initialize(db)
-}
-
-/// Maps a storage error to the HTTP status for clients; quota refusals become 507.
-pub fn sqlite_status(e: rusqlite::Error) -> StatusCode {
-    schema::sqlite_status(e)
-}
-
 /// Builds the monitoring routes and applies `CAIRN_QUOTAS`.
 ///
 /// # Errors
@@ -133,6 +126,15 @@ pub fn routes(path: PathBuf) -> Result<Router, Box<dyn std::error::Error>> {
 #[derive(Clone, Copy)]
 pub struct Audited;
 
+/// Dropping a pending response future must also release its gauge entry.
+struct InFlight;
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        metrics::IN_FLIGHT.fetch_sub(1, Relaxed);
+    }
+}
+
 /// Middleware counting every request and auditing denials and quota refusals.
 pub async fn observe(request: Request, next: Next) -> Response {
     let started = Instant::now();
@@ -141,8 +143,9 @@ pub async fn observe(request: Request, next: Next) -> Response {
     let method = request.method().as_str().to_ascii_lowercase();
     let actor = actor(request.headers());
     metrics::IN_FLIGHT.fetch_add(1, Relaxed);
+    let in_flight = InFlight;
     let response = next.run(request).await;
-    metrics::IN_FLIGHT.fetch_sub(1, Relaxed);
+    drop(in_flight);
     let status = response.status().as_u16();
     metrics::record(route, status, started.elapsed());
     if matches!(status, 401 | 403 | 507)
@@ -408,7 +411,7 @@ async fn status(State(ops): State<Arc<Ops>>, headers: HeaderMap) -> Response {
                 "denied": metrics::DENIED.load(Relaxed),
                 "quota_rejections": metrics::QUOTA_REJECTIONS.load(Relaxed),
                 "in_flight": metrics::IN_FLIGHT.load(Relaxed),
-                "latency_seconds": {"p50_le": metrics::quantile(0.5), "p95_le": metrics::quantile(0.95), "p99_le": metrics::quantile(0.99)},
+                "latency_seconds": metrics::latency(),
                 "storage": {
                     "payload_bytes": s.bytes,
                     "database_file_bytes": ops.file_bytes(),

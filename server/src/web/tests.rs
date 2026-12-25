@@ -35,7 +35,7 @@ fn fixture() -> Fixture {
     std::fs::write(&grants, "[]").unwrap();
     let db = Connection::open(&path).unwrap();
     crate::initialize(&db).unwrap();
-    let mut console = Console {
+    let console = Console {
         db,
         path,
         grants,
@@ -56,7 +56,6 @@ fn fixture() -> Fixture {
             .unwrap();
         ids.push(created["id"].as_str().unwrap().to_owned());
     }
-    console.sessions.clear();
     let member = ids.pop().unwrap();
     let admin = ids.pop().unwrap();
     Fixture {
@@ -69,8 +68,6 @@ fn fixture() -> Fixture {
 
 fn login(c: &mut Console, body: Value, client: &str) -> Result<String, Status> {
     let mut token = String::new();
-    let mut body = body;
-    body["action"] = json!("login");
     c.execute("login", &body, &mut token, client)?;
     Ok(token)
 }
@@ -298,6 +295,14 @@ fn saving_envelopes_waits_for_another_writer() {
     )
     .unwrap();
     f.console.db = crate::open_database(&f.console.path).unwrap();
+    let browser = "d".repeat(64);
+    f.console
+        .db
+        .execute(
+            "INSERT INTO console_browsers VALUES(?,?,?)",
+            params![browser, f.admin, "public"],
+        )
+        .unwrap();
     let other = crate::open_database(&f.console.path).unwrap();
     other
         .execute_batch("BEGIN IMMEDIATE; INSERT INTO console_names VALUES('c','other')")
@@ -305,13 +310,22 @@ fn saving_envelopes_waits_for_another_writer() {
     let writer = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(200));
         other.execute_batch("COMMIT").unwrap();
+        other
     });
     let sealed = base64::engine::general_purpose::STANDARD.encode([7; 384]);
     let saved = f
         .console
-        .protect(&json!({"share": share, "token": token, "boxes": {"d".repeat(64): sealed}}));
-    writer.join().unwrap();
+        .protect(&json!({"share": share, "token": token, "boxes": {(browser.clone()): sealed}}));
+    let other = writer.join().unwrap();
     assert_eq!(saved, Ok(json!({})));
+    let stored: String = other
+        .query_row(
+            "SELECT sealed FROM console_envelopes WHERE share=? AND original=? AND browser=?",
+            params![share, hash, browser],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, sealed);
 }
 
 fn native(c: &mut Console, bearer: &str, body: Value, client: &str) -> Reply {

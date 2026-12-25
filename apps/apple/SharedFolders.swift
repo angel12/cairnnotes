@@ -268,11 +268,7 @@ extension Library {
               if let rename, root == vault, selection == rename.from {
                 renamedNote = rename
               }
-              let prefix = entry.folder.isEmpty ? "" : entry.folder + "/"
-              let moves = Dictionary(uniqueKeysWithValues: preview.moves.map {
-                (prefix + $0.key, prefix + $0.value)
-              })
-              didInstallSync(vault, moves: moves)
+              didInstallSync(vault, folder: entry.folder, preview: preview, applied: preview.plan)
             }
             guard root == vault else { return }
             guard SavedPair.generation == snapshot else {

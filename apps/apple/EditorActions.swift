@@ -16,16 +16,25 @@ private let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0
         textContainerInset = NSSize(width: side, height: 28)
       }
     }
+    var imagePasteboard: NSPasteboard = .general
+
+    var canPasteImage: Bool {
+      isEditable && pasteImage != nil && imagePasteboard.availableType(from: [.png, .tiff]) != nil
+    }
+
+    override func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+      (menuItem.action == #selector(paste(_:)) && canPasteImage) || super.validateMenuItem(menuItem)
+    }
     override func paste(_ sender: Any?) {
-      if let pasteImage, let bytes = Self.clipboardImage() {
+      guard isEditable else { return }
+      if let pasteImage, let bytes = Self.clipboardImage(from: imagePasteboard) {
         pasteImage(bytes)
         return
       }
       super.paste(sender)
     }
     /// PNG or TIFF bytes. `pngData` converts them off the main actor (#121).
-    static func clipboardImage() -> Data? {
-      let board = NSPasteboard.general
+    static func clipboardImage(from board: NSPasteboard = .general) -> Data? {
       return board.data(forType: .png) ?? board.data(forType: .tiff)
     }
     nonisolated static func pngData(_ bytes: Data) -> Data? {

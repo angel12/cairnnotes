@@ -1,6 +1,6 @@
 # Phase 0 experiment log
 
-This log records the original prototype. Phase 1 replaced the separate preview with two editable modes. See the [current editor guide](../README.md#editing-markdown).
+This log records the original prototype. Phase 1 replaced the separate preview with two editable modes. See the [current editor guide](../README.md#editing-and-navigation).
 
 ## Run on an Apple Silicon Mac
 

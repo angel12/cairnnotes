@@ -19,6 +19,12 @@ struct NoteFile {
   let root: URL
   let url: URL
 
+  static func coordinated<T>(_ result: Result<T, Error>?, error: NSError?) throws -> T {
+    if let error { throw error }
+    guard let result else { throw NoteError.unavailable }
+    return try result.get()
+  }
+
   static func check(readable: Bool, download: URLUbiquitousItemDownloadingStatus?) throws {
     guard readable, download != .notDownloaded else { throw NoteError.unavailable }
   }
@@ -59,9 +65,7 @@ struct NoteFile {
         return try Data(contentsOf: file)
       }
     }
-    if let error { throw error }
-    guard let result else { throw NoteError.unavailable }
-    return try result.get()
+    return try NoteFile.coordinated(result, error: error)
   }
 
   func replace(_ data: Data, expecting original: Data) throws {
@@ -76,9 +80,7 @@ struct NoteFile {
         try data.write(to: file, options: .atomic)
       }
     }
-    if let error { throw error }
-    guard let result else { throw NoteError.unavailable }
-    try result.get()
+    try NoteFile.coordinated(result, error: error)
   }
 }
 

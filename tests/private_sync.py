@@ -1,6 +1,5 @@
 """Disposable credentials, two Swift clients and a real SQLite server."""
 import base64
-from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 import json
 import hashlib
@@ -12,28 +11,14 @@ from pathlib import Path
 import secrets
 import subprocess
 import tempfile
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
 
-from admin_retention import copy_database
+from admin_retention import call, copy_database, grant, server
 
+os.umask(0o077)
 
 share, other = secrets.token_hex(16), secrets.token_hex(16)
 writer, reader, second = (secrets.token_hex(32) for _ in range(3))
 key = base64.b64encode(secrets.token_bytes(32)).decode()
-
-
-@contextmanager
-def server(db, grants):
-    with subprocess.Popen(["target/debug/cairn-server", db, grants], text=True,
-                          env=dict(os.environ, CAIRN_PORT="0"), stdout=subprocess.PIPE) as proc:
-        try:
-            url = proc.stdout.readline().strip()
-            assert url.startswith("http://127.0.0.1:")
-            yield url
-        finally:
-            if proc.poll() is None:
-                proc.kill()
 
 
 def client(url, directory, command, token=reader, secret=key):
@@ -42,20 +27,9 @@ def client(url, directory, command, token=reader, secret=key):
                                                    TEST_TOKEN=token, TEST_KEY=secret))
 
 
-def grant(share, token, write):
-    return dict(share=share, token_hash=hashlib.sha256(token.encode()).hexdigest(), write=write)
-
-
 def request(url, path, token, data=None, room=share, expected=None):
-    req = Request(f"{url}/v1/shares/{room}/{path}", method="GET" if data is None else "PUT",
-                  data=data, headers={"Authorization": f"Bearer {token}"} if token else {})
-    if expected is not None:
-        req.add_header("X-Cairn-Expected", expected)
-    try:
-        with urlopen(req, timeout=5) as response:
-            return response.status, response.read()
-    except HTTPError as error:
-        return error.code, error.read()
+    headers = {"X-Cairn-Expected": expected} if expected is not None else {}
+    return call(url, f"/v1/shares/{room}/{path}", token, data, headers=headers, timeout=5)[:2]
 
 
 def cached_record(path):

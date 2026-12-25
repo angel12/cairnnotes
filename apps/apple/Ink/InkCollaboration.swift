@@ -28,7 +28,10 @@ struct InkContributions: Sendable {
   var canUndo: Bool { !groups.isEmpty }
   var canRedo: Bool { !undone.isEmpty }
 
-  mutating func record(from old: InkDocument, to new: InkDocument, index: Int) throws {
+  @discardableResult
+  mutating func record(from old: InkDocument, to new: InkDocument, index: Int) throws
+    -> [InkDocument.Stroke]
+  {
     guard new.pages.indices.contains(index) else { throw InkError.unsupported }
     let before = old.pages[index].strokes
     let after = new.pages[index].strokes
@@ -45,19 +48,20 @@ struct InkContributions: Sendable {
     groups.append(
       Group(page: old.pages[index].id, bounds: new.pages[index].bounds, strokes: strokes))
     undone.removeAll()
+    return strokes
   }
 
-  mutating func step(redo: Bool) -> String? {
+  mutating func step(redo: Bool) -> Group? {
     if redo {
       guard let group = undone.popLast() else { return nil }
       for stroke in group.strokes { removed[stroke.id] = nil }
       groups.append(group)
-      return group.page
+      return group
     }
     guard let group = groups.popLast() else { return nil }
     for stroke in group.strokes { removed[stroke.id] = stroke }
     undone.append(group)
-    return group.page
+    return group
   }
 
   /// Replay is idempotent even after losing an acknowledgement. Never use an

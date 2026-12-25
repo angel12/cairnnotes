@@ -6,6 +6,20 @@ const { chromium } = require("playwright-core"),
   cp = require("node:child_process"),
   assert = require("node:assert/strict"),
   crypto = require("node:crypto");
+// Decode Chromium's actual pixels with the macOS barcode reader.
+function scanQR(png) {
+  return cp.execFileSync("swift", ["-e", `
+    import Foundation
+    import Vision
+    let request = VNDetectBarcodesRequest()
+    request.symbologies = [.qr]
+    let image = FileHandle.standardInput.readDataToEndOfFile()
+    try VNImageRequestHandler(data: image, options: [:]).perform([request])
+    for result in request.results ?? [] {
+      print(result.payloadStringValue ?? "")
+    }
+  `], { input: png, encoding: "utf8", timeout: 60000 }).trim();
+}
 async function run() {
   const listener = net.createServer().listen(0, "127.0.0.1");
   await once(listener, "listening");
@@ -61,19 +75,40 @@ async function run() {
     assert.equal(String(message).trim(), origin);
     const browser = await chromium.launch();
     let p = await browser.newPage();
+    const errors = [];
     function observe() {
       p.setDefaultTimeout(10000);
-      p.on("pageerror", (e) => console.log(e));
+      p.on("pageerror", (e) => errors.push(e.stack || e.message));
       p.on("console", (m) => {
-        if (m.type() === "error") console.log(m.text());
+        if (m.type() === "error" && m.location().url !== origin + "/favicon.ico")
+          errors.push(m.text());
       });
     }
+    async function press(button) {
+      await button.click();
+      await p.locator("body[aria-busy=true]").waitFor({ state: "detached" });
+      assert.deepEqual(errors, []);
+      assert.deepEqual(await p.locator(".error:visible").allTextContents(), []);
+    }
     const fill = (k, v) => p.locator("[name=" + k + "]").fill(v),
-      click = (name) =>
-        p.getByRole("button", { name, exact: true }).first().click(),
-      submit = () => p.locator("form button").click(),
+      click = (name, scope = p) =>
+        press(scope.getByRole("button", { name, exact: true })),
+      submit = () => press(p.locator("form button")),
       code = () => p.locator("#code").inputValue(),
-      close = () => click("Close");
+      close = () => click("Close"),
+      row = (section, name) => p.locator("section")
+        .filter({ has: p.getByRole("heading", { name: section }) })
+        .getByRole("row")
+        .filter({ has: p.getByRole("cell", { name, exact: true }) }),
+      memberRow = (name) => row(/^Folder members/, name);
+    async function checkMember(name, role) {
+      const member = memberRow(name);
+      assert.equal(await member.count(), 1);
+      assert.deepEqual(
+        (await member.getByRole("cell").allTextContents()).slice(0, 3),
+        [name, "Joined", role],
+      );
+    }
     async function creds(email) {
       await fill("email", email + "@example.net");
       await fill("password", "smoke");
@@ -98,8 +133,19 @@ async function run() {
       await click("Pair another device");
       await fill("code", Buffer.from(JSON.stringify(privatePair)).toString("base64"));
       await submit();
-      await p.locator(".pairing-qr svg").waitFor();
-      const paired = JSON.parse(Buffer.from(await code(), "base64").toString());
+      const pairing = await code();
+      const qr = p.locator(".pairing-qr svg");
+      const desktop = p.viewportSize();
+      for (const viewport of [desktop, { width: 344, height: 720 }]) {
+        await p.setViewportSize(viewport);
+        const box = await qr.boundingBox();
+        assert.ok(box.width >= 240 && Math.abs(box.width - box.height) < 1);
+        assert.ok(box.x >= 0 && box.x + box.width <= viewport.width);
+        assert.ok(scanQR(await qr.screenshot()) === "cairn-pair:" + pairing,
+          "Rendered QR must recover the displayed pairing code");
+      }
+      await p.setViewportSize(desktop);
+      const paired = JSON.parse(Buffer.from(pairing, "base64").toString());
       assert.equal(paired.key, privatePair.key);
       assert.notEqual(paired.token, privatePair.token);
       const download = await fetch(origin + "/v1/shares/" + paired.share + "/next/start", {
@@ -107,8 +153,16 @@ async function run() {
       });
       assert.equal(download.status, 204);
       await close();
-      await p.locator('button[data-action="revokePairing"]').click();
-      await p.locator('[name="confirm"]').check();
+      await press(p.locator('button[data-action="revoke"]'));
+      await p.getByRole("heading", { name: "Revoke device" }).waitFor();
+      await p.getByText(/Update the pairing inventory/).waitFor();
+      await close();
+      await press(p.locator('button[data-action="revokePairing"]'));
+      await p.getByRole("heading", { name: "Revoke paired device" }).waitFor();
+      await p.getByText(/Other devices keep their access/).waitFor();
+      const confirm = p.locator('[name="confirm"]');
+      assert.ok(await confirm.evaluate((el) => el.validity.valueMissing));
+      await confirm.check();
       await submit();
       await p.locator('button[data-action="revokePairing"]').waitFor({state: "detached"});
       assert.equal((await fetch(origin + "/v1/shares/" + paired.share + "/next/start", {
@@ -141,7 +195,7 @@ async function run() {
         "web and native",
       );
       await click("Refresh");
-      await p.getByText("Joined").waitFor();
+      await checkMember("Native", "viewer");
       const web = await invite("Browser");
       const admin = p;
       p = await browser.newPage({ viewport: { width: 390, height: 844 } });
@@ -154,36 +208,61 @@ async function run() {
       const member = await code();
       await close();
       await p.getByText("Your devices").waitFor();
-      await p.getByText("Morgan").waitFor();
+      await memberRow("Morgan").getByText("owner", { exact: true }).waitFor();
+      await memberRow("Dev").getByText("viewer", { exact: true }).waitFor();
       assert.equal(await p.getByText("Native").count(), 0);
       probe(member, "sync", "web");
       p = admin;
       await click("Refresh");
-      await p.getByText("Joined").nth(1).waitFor();
-      await click("Make editor");
+      await checkMember("Browser", "viewer");
+      await click("Make editor", memberRow("Browser"));
       await submit();
-      await p.getByText("Make viewer").waitFor();
-      await click("Remove");
+      await checkMember("Browser", "editor");
+      await checkMember("Native", "viewer");
+      await click("Remove", memberRow("Browser"));
       await p.locator("[name=confirm]").check();
       await submit();
-      await p.getByText(/epoch 1/).waitFor();
+      await p.getByRole("heading", { name: "Folder members · epoch 1", exact: true }).waitFor();
+      assert.equal(await memberRow("Browser").count(), 0);
+      await checkMember("Native", "viewer");
       probe(native, "sync");
       probe(member, "revoked", "web");
       await click("Sign-ins");
-      await p
-        .getByRole("heading", { name: /Sign-ins/i })
-        .first()
-        .waitFor();
+      await p.getByText("No app sign-ins yet.", { exact: true }).waitFor();
       await click("Monitoring");
-      await p.getByText("Recent audit events").waitFor();
-      await p.getByText("console.newShare").first().waitFor();
+      assert.deepEqual(
+        (await row("Recent audit events", "console.newShare").getByRole("cell").allTextContents()).slice(1),
+        ["console.newShare", "Morgan", "Research", "200"],
+      );
       await click("Backups");
       await click("Create backup");
       await click("Verify");
-      await p.getByText(/Backup verified/).waitFor();
+      // Only Research has synced operations. The private vault is still empty.
+      await p.getByText("Backup verified · 1 share", { exact: true }).waitFor();
       await click("Retention");
+      await fill("inv", "11");
+      // Hold the real preview until the policy has been edited in flight.
+      await p.route(origin + "/app/api", async (route) => {
+        const response = await route.fetch();
+        await fill("inv", "12");
+        await route.fulfill({ response });
+      }, { times: 1 });
+      await click("Preview cleanup");
+      assert.equal(await p.locator("[name=inv]").inputValue(), "12");
+      assert.equal(await p.locator("#plan").innerHTML(), "");
       await click("Preview cleanup");
       await p.getByText("Protected history").waitFor();
+      assert.equal(await p.locator("[name=inv]").inputValue(), "12");
+      await fill("inv", "13");
+      assert.equal(await p.locator("#plan").innerHTML(), "");
+      await click("Preview cleanup");
+      await p.getByText("Protected history").waitFor();
+      // A truncated state response must leave no stale review controls.
+      await p.route(origin + "/app/api", (route) =>
+        route.fulfill({ contentType: "application/json", body: "{" }), { times: 1 });
+      await p.getByRole("button", { name: "Refresh", exact: true }).click();
+      await p.locator("#notice.error").waitFor();
+      assert.equal(await p.locator("#plan").innerHTML(), "");
       await click("Overview");
       await p.getByText("Recent shares").waitFor();
       // A different administrator creates and syncs a folder. Delete that
@@ -230,17 +309,13 @@ async function run() {
       probe(legacyCode, "sync", "originalLegacy");
       p = admin;
       await click("Refresh");
-      await p.getByText("Field archive").waitFor();
+      await row("Linked devices", "Field archive").getByText("editor", { exact: true }).waitFor();
       await click("Delete");
       await p.getByText(/Field archive .ready./).waitFor();
       await p.locator("[name=confirm]").check();
       await submit();
       await p.getByText(/1 of 2 folders are ready/).waitFor();
-      await p
-        .locator("dialog .bar")
-        .filter({ hasText: "Field archive" })
-        .getByRole("button", { name: "Get owner code" })
-        .click();
+      await click("Get owner code", p.locator("dialog .bar").filter({ hasText: "Field archive" }));
       await p.getByText(/replacement owner code/).waitFor();
       const replacement = await code();
       const parse = (c) => JSON.parse(Buffer.from(c, "base64"));
@@ -260,7 +335,7 @@ async function run() {
       await click("Get owner code");
       assert.equal(await code(), replacement);
       await close();
-      await p.getByText("Joined").waitFor();
+      await checkMember("Folder", "viewer");
       await click("Shares");
       await click("Legacy");
       await click("Recover owner code");
@@ -272,6 +347,7 @@ async function run() {
       assert.notEqual(parse(migrated).token, legacy.token);
       probe(legacyCode, "revoked", "originalLegacy");
       probe(migrated, "sync", "migrated");
+      assert.deepEqual(errors, []);
       console.log(
         "browser smoke, encrypted ownership transfer and legacy recovery passed",
       );

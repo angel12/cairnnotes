@@ -6,6 +6,10 @@ import XCTest
 @testable import Cairn
 
 final class InkTogetherTests: XCTestCase {
+  private let pair = SyncPair(
+    server: URL(string: "http://127.0.0.1:1")!, share: String(repeating: "a", count: 32),
+    token: String(repeating: "b", count: 64), key: Data(repeating: 42, count: 32))
+
   func testReplayUndoCollisionAndUnsupportedEdits() throws {
     let fixture = try InkExperiment.document(InkExperiment.drawing())
     let saved = InkDocument(pages: [.blank(), .blank()])
@@ -20,9 +24,9 @@ final class InkTogetherTests: XCTestCase {
     let both = try mine.applying(to: peer)
     XCTAssertEqual(both.pages[1].strokes, [marker, pen])
     XCTAssertEqual(try mine.applying(to: both), both)
-    XCTAssertEqual(mine.step(redo: false), saved.pages[1].id)
+    XCTAssertEqual(mine.step(redo: false)?.page, saved.pages[1].id)
     XCTAssertEqual(try mine.applying(to: both), peer)
-    XCTAssertEqual(mine.step(redo: true), saved.pages[1].id)
+    XCTAssertEqual(mine.step(redo: true)?.page, saved.pages[1].id)
     XCTAssertEqual(try mine.applying(to: peer), both)
     var collision = local
     collision.pages[1].strokes[0].transform[4] += 10
@@ -57,9 +61,6 @@ final class InkTogetherTests: XCTestCase {
   }
 
   @MainActor func testTransientCursorIsolationAndExpiry() throws {
-    let pair = SyncPair(
-      server: URL(string: "http://127.0.0.1:1")!, share: String(repeating: "a", count: 32),
-      token: String(repeating: "b", count: 64), key: Data(repeating: 42, count: 32))
     let file = UUID()
     let writer = try InkPresence(pair: pair, file: file, name: "  River\n")
     let reader = try InkPresence(pair: pair, file: file, name: "")
@@ -114,9 +115,6 @@ final class InkTogetherTests: XCTestCase {
       InkStrokePreview(id: "a", page: "p", marker: false, rgba: [0, 0, 0, 255], width: 2,
         points: encoded).decoded(), points)
 
-    let pair = SyncPair(
-      server: URL(string: "http://127.0.0.1:1")!, share: String(repeating: "a", count: 32),
-      token: String(repeating: "b", count: 64), key: Data(repeating: 42, count: 32))
     let file = UUID()
     let writer = try InkPresence(pair: pair, file: file, name: "Writer")
     let reader = try InkPresence(pair: pair, file: file, name: "Reader")
@@ -162,8 +160,6 @@ final class InkTogetherTests: XCTestCase {
     XCTAssertTrue(reader.previews.isEmpty)
 
     // A preview trimmed from a full packet is not an undo. The ink stays.
-    var second = first
-    second.pages[0].strokes.append(fixture[1])
     writer.share([fixture[1]], page: page.id)
     try send()
     XCTAssertEqual(reader.previews.map(\.id), [fixture[1].id])
@@ -181,29 +177,99 @@ final class InkTogetherTests: XCTestCase {
     try send()
     XCTAssertTrue(reader.previews.isEmpty)
     XCTAssertEqual(commits, 1)
-    // Redo withdraws the undo, so the stroke can be previewed again.
-    writer.share([fixture[1]], page: page.id)
-    writer.reconcile(current: second, installed: first, version: v2)
-    XCTAssertNil(writer.local.undone)
-    try send()
-    XCTAssertEqual(reader.previews.map(\.id), [fixture[1].id])
-    writer.reconcile(current: first, installed: first, version: v2)
-    try send()
-    XCTAssertTrue(reader.previews.isEmpty)
 
-    // A busy writer still fits the relay's limit, keeping its newest ink.
-    for _ in 0..<16 { writer.share([fixture[0]], page: page.id) }
+    // Force packet trimming and check the suffix actually delivered to the reader.
+    let strokes = (0..<20).map { i in
+      var stroke = fixture[0]
+      stroke.id = "busy-\(i)"
+      return stroke
+    }
+    writer.share(strokes, page: page.id)
+    XCTAssertEqual(writer.local.strokes?.map(\.id), strokes.suffix(16).map(\.id))
     for i in 0..<96 { writer.move(CGPoint(x: i, y: i), on: page, marker: false) }
-    XCTAssertLessThanOrEqual(try writer.sealFitting(writer.local).utf8.count, 8192)
+    var busy = writer.local
+    busy.sequence = sequence + 1
+    let packet = try writer.sealFitting(busy)
+    XCTAssertLessThanOrEqual(packet.utf8.count, 8192)
+    reader.receive([packet], pages: saved.pages)
+    let received = reader.previews.map(\.id)
+    XCTAssertFalse(received.isEmpty)
+    XCTAssertLessThan(received.count, 16)
+    XCTAssertEqual(received, strokes.suffix(received.count).map(\.id))
+    busy.strokes = Array(try XCTUnwrap(busy.strokes).suffix(received.count + 1))
+    XCTAssertThrowsError(try writer.seal(busy)) { XCTAssertEqual($0 as? SyncFault, .tooLarge) }
+  }
+
+  @MainActor func testTruncatedNameSurvivesPeerValidation() throws {
+    let file = UUID()
+    let prefix = String(repeating: "a", count: 23)
+    let writer = try InkPresence(pair: pair, file: file, name: prefix + " Smith")
+    let reader = try InkPresence(pair: pair, file: file, name: "")
+    let page = InkDocument.Page.blank()
+    writer.move(.zero, on: page, marker: false)
+    var packet = writer.local
+    packet.sequence = 1
+    XCTAssertEqual(packet.name, prefix)
+    reader.receive([try writer.seal(packet)], pages: [page])
+    XCTAssertEqual(reader.peers, [packet])
+  }
+
+  private func drawingVault(_ pair: SyncPair) throws -> (URL, VaultDisk, VaultSync) {
+    let root = try temporaryVault().root
+    let folder = root.appending(path: "Vault")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let disk = VaultDisk(root: folder, recoveryRoot: root.appending(path: "drafts"))
+    let engine = try VaultSync(
+      root: folder, scope: "", pair: pair, storage: root.appending(path: "sync"))
+    return (root, disk, engine)
+  }
+
+  @MainActor func testSessionRedoRestoresUncommittedPreviews() throws {
+    let (_, disk, engine) = try drawingVault(pair)
+    let saved = InkDocument(pages: [.blank()])
+    let initial = VaultSync.Drawing(
+      path: "Shared.cairnink", file: UUID(), version: UUID(), bytes: try saved.encoded(),
+      document: saved)
+    let shared = try InkTogether(
+      engine: engine, installed: initial, generation: SavedPair.generation, pair: pair)
+    let session = InkSession(
+      disk: disk, path: initial.path, bytes: initial.bytes, document: saved, index: 0,
+      together: shared)
+    let writer = shared.presence
+    let reader = try InkPresence(pair: pair, file: initial.file, name: "Reader")
+    writer.move(.zero, on: saved.pages[0], marker: false, contact: false)
+    func send(_ sequence: Int) throws {
+      var packet = writer.local
+      packet.sequence = sequence
+      reader.receive([try writer.sealFitting(packet)], pages: saved.pages)
+    }
+
+    let strokes = try InkExperiment.document(InkExperiment.drawing()).pages[0].strokes
+    XCTAssertTrue(session.edit { $0.page.strokes.append(contentsOf: strokes) })
+    try send(1)
+    XCTAssertEqual(reader.previews.map(\.id), strokes.map(\.id))
+    session.undo()
+    try send(2)
+    XCTAssertTrue(reader.previews.isEmpty)
+    session.redo()
+    XCTAssertNil(writer.local.undone)
+    try send(3)
+    XCTAssertEqual(reader.previews.map(\.id), strokes.map(\.id))
+
+    let committed = session.current.document
+    shared.installed = VaultSync.Drawing(
+      path: initial.path, file: initial.file, version: UUID(), bytes: try committed.encoded(),
+      document: committed)
+    writer.reconcile(current: committed, installed: committed, version: shared.installed.version)
+    session.undo()
+    session.redo()
+    XCTAssertEqual(session.current.document, committed)
+    XCTAssertNil(writer.local.strokes)
   }
 
   @MainActor func testJoinWaitReasonsAndCancellation() async throws {
-    let pair = SyncPair(
-      server: URL(string: "http://127.0.0.1:1")!, share: String(repeating: "a", count: 32),
-      token: String(repeating: "b", count: 64), key: Data(repeating: 42, count: 32))
     let entry = SavedPair(pair: pair, folder: "", live: true)
-    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-    defer { try? FileManager.default.removeItem(at: root) }
+    let root = try temporaryVault().root
     let vault = root.appending(path: "Vault")
     try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
     let account = try SyncIdentity.account(vault)
@@ -252,16 +318,11 @@ final class InkTogetherTests: XCTestCase {
     let pair = SyncPair(
       server: try XCTUnwrap(URL(string: "http://127.0.0.1:" + config[0])),
       share: ink[0], token: ink[1], key: Data(SHA256.hash(data: Data(config[3].utf8))))
-    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-    defer { try? FileManager.default.removeItem(at: root) }
-    let folder = root.appending(path: "Vault")
-    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-    let disk = VaultDisk(root: folder, recoveryRoot: root.appending(path: "drafts"))
+    let (root, disk, engine) = try drawingVault(pair)
+    let folder = disk.root
     let path = "Shared.cairnink"
     let url = folder.appending(path: path)
     let other = folder.appending(path: "Other.md")
-    let engine = try VaultSync(
-      root: folder, scope: "", pair: pair, storage: root.appending(path: "sync"))
     let deadline = ContinuousClock.now.advanced(by: .seconds(75))
     #if os(macOS)
       try disk.createInk(path)
@@ -563,27 +624,15 @@ final class InkTogetherTests: XCTestCase {
       let pair = SyncPair(
         server: try XCTUnwrap(URL(string: "http://127.0.0.1:" + config[0])),
         share: ink[2], token: ink[3], key: Data(SHA256.hash(data: Data(config[3].utf8))))
-      let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-      defer { try? FileManager.default.removeItem(at: root) }
       let path = "Stale.cairnink"
-      func vault(_ name: String) throws -> (URL, VaultDisk, VaultSync) {
-        let folder = root.appending(path: name).appending(path: "Vault")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let disk = VaultDisk(root: folder, recoveryRoot: root.appending(path: name + "-drafts"))
-        let engine = try VaultSync(
-          root: folder, scope: "", pair: pair, storage: root.appending(path: name + "-sync"))
-        return (folder, disk, engine)
-      }
-      let (writerFolder, writerDisk, writerEngine) = try vault("writer")
+      let (_, writerDisk, writerEngine) = try drawingVault(pair)
       try writerDisk.createInk(path)
       try await writerEngine.apply(writerEngine.preview().plan)
-      let (peerFolder, peerDisk, peerEngine) = try vault("peer")
+      let (_, peerDisk, peerEngine) = try drawingVault(pair)
       try await peerEngine.apply(peerEngine.preview().plan)
 
-      func session(_ folder: URL, _ disk: VaultDisk, _ engine: VaultSync) async throws
-        -> InkSession
-      {
-        let bytes = try Data(contentsOf: folder.appending(path: path))
+      func session(_ disk: VaultDisk, _ engine: VaultSync) async throws -> InkSession {
+        let bytes = try Data(contentsOf: disk.root.appending(path: path))
         let installed = try await engine.joinDrawing(path: path, bytes: bytes)
         let shared = try InkTogether(
           engine: engine, installed: installed, generation: SavedPair.generation, pair: pair)
@@ -600,8 +649,8 @@ final class InkTogetherTests: XCTestCase {
       func ids(_ session: InkSession) -> Set<String> {
         Set(session.current.page.strokes.map(\.id))
       }
-      let writer = try await session(writerFolder, writerDisk, writerEngine)
-      let peer = try await session(peerFolder, peerDisk, peerEngine)
+      let writer = try await session(writerDisk, writerEngine)
+      let peer = try await session(peerDisk, peerEngine)
 
       // The writer's own save leaves it sure of the head.
       draw("w1", in: writer)
@@ -631,8 +680,8 @@ final class InkTogetherTests: XCTestCase {
       try await peer.exchangeTogether()
       XCTAssertEqual(peer.current.document, writer.current.document)
       XCTAssertEqual(
-        try Data(contentsOf: writerFolder.appending(path: path)),
-        try Data(contentsOf: peerFolder.appending(path: path)))
+        try Data(contentsOf: writerDisk.root.appending(path: path)),
+        try Data(contentsOf: peerDisk.root.appending(path: path)))
     }
   #endif
 }

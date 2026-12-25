@@ -175,8 +175,8 @@ return sorted `paths` and `warnings`.
 
 ### Paging
 
-MCP results are bounded so one call cannot fill a client's context. All paging inputs
-are optional.
+MCP limits the number of paths, ranked hits or note bytes per call. All paging
+inputs are optional.
 
 | Tools | `offset` | `limit` |
 | --- | --- | --- |
@@ -185,8 +185,14 @@ are optional.
 
 A result includes `next_offset` only when more remains. Pass it as `offset` to continue.
 A read page ends after a newline when one falls in the second half of the range.
-A page of paths keeps at most 50 warnings and counts the rest. Pages are computed per
-call, so a vault edited between calls can shift later pages.
+If the first UTF-8 character needs more bytes than the limit, the CLI and MCP
+return that whole character (up to four bytes) so the next offset advances.
+Pages are computed per call, so a vault edited between calls can shift later pages.
+
+Each MCP path page and each CLI path page with an explicit limit includes up to
+50 warnings plus a count of any remaining warnings. Unpaged CLI path results
+include all warnings. For `retrieve` and `related` in both interfaces, the limit
+applies only to hits. Even one hit can come with many warnings from skipped notes.
 
 The CLI accepts `--offset` and `--limit` on `read`, `list`, `search`, `tasks`, `links`
 and `backlinks`. Without `--limit` it prints everything from the offset. When more

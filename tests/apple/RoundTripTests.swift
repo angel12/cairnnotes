@@ -128,9 +128,7 @@ final class RoundTripTests: XCTestCase {
       if text == "🪨lake!", let cursor = client.cursors().first(where: { $0.name == other }) {
         XCTAssertTrue(client.streaming)
         XCTAssertEqual(cursor.length, other == "Mac" ? 2 : 0)
-        editor.showPeers([
-          LivePeer(id: cursor.id, name: cursor.name, offset: cursor.offset, length: cursor.length)
-        ])
+        editor.showPeers([cursor])
         XCTAssertEqual(cursor.offset, expected)
         #if os(macOS)
           XCTAssertEqual(editor.view.string, text)

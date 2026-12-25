@@ -1,12 +1,6 @@
 use super::*;
+use crate::tests::database;
 use axum::http::StatusCode;
-
-fn store() -> Connection {
-    let db = Connection::open_in_memory().unwrap();
-    crate::initialize(&db).unwrap();
-    initialize(&db).unwrap();
-    db
-}
 
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -29,7 +23,7 @@ fn usage(db: &Connection, share: &str) -> i64 {
 
 #[test]
 fn quotas_bound_ops_and_live_payloads_together() {
-    let db = store();
+    let db = database();
     let config = QuotaConfig::parse(
         br#"{"default":100,"shares":{"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb":1000}}"#,
     )
@@ -66,7 +60,7 @@ fn quotas_bound_ops_and_live_payloads_together() {
 
 #[test]
 fn other_errors_keep_their_status() {
-    let db = store();
+    let db = database();
     append(&db, A, 1, 30).unwrap();
     let duplicate = append(&db, A, 1, 30).unwrap_err();
     assert_eq!(sqlite_status(duplicate), StatusCode::INTERNAL_SERVER_ERROR);
@@ -78,14 +72,13 @@ fn other_errors_keep_their_status() {
 
 #[test]
 fn recount_and_migration_match_stored_payloads() {
-    let db = store();
+    let db = database();
     append(&db, A, 1, 33).unwrap();
     db.execute("UPDATE share_usage_v1 SET bytes=1", []).unwrap();
     recount(&db).unwrap();
     assert_eq!(usage(&db, A), 33);
     // A store created before this module is counted once on first initialization.
-    let old = Connection::open_in_memory().unwrap();
-    crate::initialize(&old).unwrap();
+    let old = database();
     let triggers: Vec<String> = old
         .prepare(
             "SELECT name FROM sqlite_master WHERE type='trigger' AND sql LIKE '%share_usage_v1%'",
@@ -107,7 +100,7 @@ fn recount_and_migration_match_stored_payloads() {
 
 #[test]
 fn triggers_audit_sensitive_changes_and_cap_the_log() {
-    let db = store();
+    let db = database();
     append(&db, A, 1, 30).unwrap();
     append(&db, A, 2, 30).unwrap();
     db.execute(
@@ -183,7 +176,7 @@ fn routes_are_classified_with_bounded_labels() {
 
 #[test]
 fn denials_never_evict_other_audit_events() {
-    let db = store();
+    let db = database();
     audit(&db, "console.revoke", Some("admin"), Some(A), 200).unwrap();
     db.execute(
         "INSERT INTO members_v1(share,id,label,role,expires,wrapped) VALUES(?1,'m','l','viewer',0,'w')",
@@ -226,4 +219,21 @@ fn denial_audit_queue_is_bounded() {
     assert!(enqueue().is_none());
     drop(held);
     assert!(enqueue().is_some());
+}
+
+#[tokio::test]
+async fn cancelling_a_pending_request_releases_the_gauge() {
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    let app = Router::new()
+        .route("/", get(std::future::pending::<StatusCode>))
+        .layer(axum::middleware::from_fn(observe));
+    let before = metrics::IN_FLIGHT.load(Relaxed);
+    let mut request = Box::pin(app.oneshot(Request::new(Body::empty())));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(request.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(metrics::IN_FLIGHT.load(Relaxed), before + 1);
+    drop(request);
+    assert_eq!(metrics::IN_FLIGHT.load(Relaxed), before);
 }

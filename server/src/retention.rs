@@ -46,40 +46,24 @@ pub struct HistoryRule {
 
 /// A retention policy. `null` disables a category; a missing key uses its default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct Policy {
-    #[serde(default = "default_invitations")]
     pub expired_invitations: Option<Rule>,
-    #[serde(default = "default_retired")]
     pub retired_live_rooms: Option<Rule>,
-    #[serde(default)]
     pub unreachable_live_rooms: Option<Rule>,
-    #[serde(default = "default_history")]
     pub snapshot_history: Option<HistoryRule>,
-}
-
-fn default_invitations() -> Option<Rule> {
-    Some(Rule { after_days: 7 })
-}
-
-fn default_retired() -> Option<Rule> {
-    Some(Rule { after_days: 30 })
-}
-
-fn default_history() -> Option<HistoryRule> {
-    Some(HistoryRule {
-        keep_days: 90,
-        capability_window_days: 30,
-    })
 }
 
 impl Default for Policy {
     fn default() -> Self {
         Self {
-            expired_invitations: default_invitations(),
-            retired_live_rooms: default_retired(),
+            expired_invitations: Some(Rule { after_days: 7 }),
+            retired_live_rooms: Some(Rule { after_days: 30 }),
             unreachable_live_rooms: None,
-            snapshot_history: default_history(),
+            snapshot_history: Some(HistoryRule {
+                keep_days: 90,
+                capability_window_days: 30,
+            }),
         }
     }
 }
@@ -282,15 +266,17 @@ fn member_fingerprint(db: &Connection, share: &str, id: &str) -> Result<Option<S
         .optional()?)
 }
 
+fn operation_count(count: i64) -> String {
+    format!("{count} op{}", if count == 1 { "" } else { "s" })
+}
+
 fn retired_rooms(db: &Connection, cutoff: i64, items: &mut Vec<Item>) -> Result<()> {
     let mut stmt = db.prepare(
-        "SELECT r.share,r.room,r.retired_head,r.retired_at,
-           (SELECT COALESCE(SUM(length(data)),0) FROM live_ops_v1 l
-              WHERE l.share=r.share AND l.room=r.room)
-         FROM live_rooms_v1 r
+        "SELECT r.share,r.room,COUNT(*),r.retired_at,SUM(length(l.data))
+         FROM live_rooms_v1 r JOIN live_ops_v1 l ON l.share=r.share AND l.room=r.room
          WHERE r.retired_head IS NOT NULL AND r.retired_at<=?1
-           AND r.retired_head=(SELECT MAX(seq) FROM live_ops_v1 l
-              WHERE l.share=r.share AND l.room=r.room)
+         GROUP BY r.share,r.room
+         HAVING r.retired_head=MAX(l.seq)
          ORDER BY r.share,r.room",
     )?;
     let rows = stmt
@@ -304,11 +290,15 @@ fn retired_rooms(db: &Connection, cutoff: i64, items: &mut Vec<Item>) -> Result<
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (share, room, head, retired_at, bytes) in rows {
+    for (share, room, count, retired_at, bytes) in rows {
         let summary = backup::room_summary(db, &share, &room)?;
         items.push(Item {
             kind: Kind::RetiredLiveRoom,
-            detail: format!("{head} ops, retired {}", format_time(Some(retired_at))),
+            detail: format!(
+                "{}, retired {}",
+                operation_count(count),
+                format_time(Some(retired_at))
+            ),
             fingerprint: summary.chain,
             bytes,
             share,
@@ -320,14 +310,12 @@ fn retired_rooms(db: &Connection, cutoff: i64, items: &mut Vec<Item>) -> Result<
 
 fn unreachable_rooms(db: &Connection, cutoff: i64, items: &mut Vec<Item>) -> Result<()> {
     let mut stmt = db.prepare(
-        "SELECT r.share,r.room,r.epoch,g.epoch,r.updated,
-           (SELECT COALESCE(SUM(length(data)),0) FROM live_ops_v1 l
-              WHERE l.share=r.share AND l.room=r.room),
-           (SELECT MAX(seq) FROM live_ops_v1 l WHERE l.share=r.share AND l.room=r.room)
+        "SELECT r.share,r.room,r.epoch,g.epoch,r.updated,SUM(length(l.data)),COUNT(*)
          FROM live_rooms_v1 r JOIN groups_v1 g ON g.share=r.share
+         JOIN live_ops_v1 l ON l.share=r.share AND l.room=r.room
          WHERE r.epoch IS NOT NULL AND r.epoch<g.epoch AND r.updated<=?1
            AND r.retired_head IS NULL
-           AND EXISTS(SELECT 1 FROM live_ops_v1 l WHERE l.share=r.share AND l.room=r.room)
+         GROUP BY r.share,r.room
          ORDER BY r.share,r.room",
     )?;
     let rows = stmt
@@ -343,13 +331,14 @@ fn unreachable_rooms(db: &Connection, cutoff: i64, items: &mut Vec<Item>) -> Res
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (share, room, epoch, current, updated, bytes, head) in rows {
+    for (share, room, epoch, current, updated, bytes, count) in rows {
         let summary = backup::room_summary(db, &share, &room)?;
         items.push(Item {
             kind: Kind::UnreachableLiveRoom,
             detail: format!(
-                "{head} ops, key generation {epoch} of {current}, last edit {}; \
+                "{}, key generation {epoch} of {current}, last edit {}; \
                  may hold edits never published to a snapshot",
+                operation_count(count),
                 format_time(Some(updated))
             ),
             fingerprint: summary.chain,
@@ -941,6 +930,30 @@ mod tests {
         let low: Policy = serde_json::from_str(r#"{"unreachable_live_rooms":{"after_days":1}}"#)?;
         assert!(low.validate().is_err());
         assert!(serde_json::from_str::<Policy>(r#"{"typo":1}"#).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn compacted_rooms_count_stored_operations_in_the_plan() -> Result<()> {
+        let db = crate::tests::database();
+        db.execute_batch(
+            "INSERT INTO live_ops_v1(share,room,seq,id,data) VALUES
+               ('s','retired',128,'a',X'01'), ('s','stale',128,'b',X'02'),
+               ('s','stale',129,'c',X'03');
+             UPDATE live_rooms_v1 SET updated=1;
+             UPDATE live_rooms_v1 SET retired_head=128,retired_at=1 WHERE room='retired';
+             INSERT INTO groups_v1 VALUES('s',1,1);",
+        )?;
+        let policy = Policy {
+            unreachable_live_rooms: Some(Rule { after_days: 30 }),
+            ..Policy::default()
+        };
+        let plan = build(&db, &[], &policy, 31 * DAY)?;
+        assert_eq!(plan.items.len(), 2);
+        for (room, expected) in [("retired", "1 op"), ("stale", "2 ops")] {
+            let item = plan.items.iter().find(|item| item.target == room).unwrap();
+            assert_eq!(item.detail.split(',').next(), Some(expected), "{room}");
+        }
         Ok(())
     }
 

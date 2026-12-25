@@ -55,6 +55,7 @@ wait "$mobile" || failed=1
 [[ "$failed" == 0 ]]
 for log in "$work/mac.log" "$work/mobile.log"; do
   grep -qF '** TEST SUCCEEDED **' "$log"
+  grep "testLiveFolder.*passed" "$log"
   grep "testDrawTogether.*passed" "$log"
   grep "testCrossPlatformInkPreview.*passed" "$log"
   grep "testCollaborativeNote.*passed" "$log"

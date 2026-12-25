@@ -248,17 +248,11 @@ fn is_inline_link_to(text: &str, dest: &str) -> bool {
 
 /// Bytes up to the unescaped `>` that closes an angle-bracket destination.
 fn angle_destination_len(body: &str) -> Option<usize> {
-    let mut chars = body.char_indices();
+    let mut chars = body.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
         match c {
             '\\' => {
-                if chars
-                    .clone()
-                    .next()
-                    .is_some_and(|(_, n)| n.is_ascii_punctuation())
-                {
-                    chars.next();
-                }
+                chars.next_if(|(_, n)| n.is_ascii_punctuation());
             }
             '>' => return Some(i),
             '<' | '\n' | '\r' => return None,
@@ -272,17 +266,11 @@ fn angle_destination_len(body: &str) -> Option<usize> {
 /// unbalanced `)`, skipping escaped punctuation.
 fn bare_destination_len(body: &str) -> usize {
     let mut depth = 0usize;
-    let mut chars = body.char_indices();
+    let mut chars = body.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
         match c {
             '\\' => {
-                if chars
-                    .clone()
-                    .next()
-                    .is_some_and(|(_, n)| n.is_ascii_punctuation())
-                {
-                    chars.next();
-                }
+                chars.next_if(|(_, n)| n.is_ascii_punctuation());
             }
             '(' => depth += 1,
             ')' if depth == 0 => return i,

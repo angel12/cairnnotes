@@ -13,7 +13,7 @@ from admin_retention import BINARY, call, digest, grant
 
 
 @contextmanager
-def serve(root, key=None, enabled=True):
+def serve(root, key=None, enabled=True, stderr=None):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
@@ -22,7 +22,7 @@ def serve(root, key=None, enabled=True):
                CAIRN_WEB_ORIGIN=origin if enabled else "", CAIRN_WEB_BOOTSTRAP=key or "",
                CAIRN_WEB_BACKUPS=str(root / "copies"))
     with subprocess.Popen([BINARY, root / "db", root / "grants"], env=env,
-                          text=True, stdout=subprocess.PIPE) as proc:
+                          text=True, stdout=subprocess.PIPE, stderr=stderr) as proc:
         try:
             assert proc.stdout.readline().strip() == origin
             yield origin

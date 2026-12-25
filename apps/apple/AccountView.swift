@@ -27,8 +27,6 @@ struct AccountView: View {
   static var platform: String {
     #if os(macOS)
       "macOS"
-    #elseif os(visionOS)
-      "visionOS"
     #else
       "iOS"
     #endif

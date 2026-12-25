@@ -143,8 +143,7 @@ struct SyncArchive: Sendable {
     guard let version = history.first(where: { $0.id == id }) else {
       throw SyncFault.historyChanged
     }
-    let manifest = try await read(version.manifest)
-    let entries = try JSONDecoder().decode([Entry].self, from: manifest)
+    let entries = try await manifest(version)
     var result: [SyncRevision] = []
     var ids = Set<UUID>()
     var names = Set<String>()

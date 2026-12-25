@@ -41,6 +41,11 @@ enum ReadingBlock: Equatable {
       if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
         let fence = trimmed.prefix(while: { $0 == trimmed.first })
         let info = trimmed.dropFirst(fence.count).trimmingCharacters(in: .whitespaces)
+        // Backtick fences cannot contain backticks in their info string.
+        if fence.first == "`", info.contains("`") {
+          blocks.append(.prose(line))
+          continue
+        }
         let start = i
         while i < lines.count {
           let end = lines[i].trimmingCharacters(in: .whitespaces)
@@ -76,9 +81,7 @@ enum ReadingBlock: Equatable {
         if let destination = index.target(link, from: path), VaultIndex.isInk(destination) {
           blocks.append(.prose(line))
         } else if let destination = index.target(link, from: path), index.text[destination] != nil {
-          let anchor = link.target.split(
-            separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
-          blocks.append(.embed(destination, anchor.count == 2 ? String(anchor[1]) : nil))
+          blocks.append(.embed(destination, link.fragment))
         } else {
           blocks.append(.literal(line))
         }

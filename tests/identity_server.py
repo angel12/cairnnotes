@@ -2,43 +2,21 @@
 
 Run from the repository root after `cargo build -p cairn-server`.
 """
-from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import secrets
-import socket
 import sqlite3
-import subprocess
 import tempfile
 import time
 
-from admin_retention import BINARY, call, digest, grant
-from admin_web import Client
+from admin_retention import call, digest, grant
+from admin_web import Client, serve
 
 os.umask(0o077)
 
 AUDIT = """CREATE TABLE IF NOT EXISTS audit_v1(at INTEGER NOT NULL, action TEXT NOT NULL,
     actor TEXT, share TEXT, status INTEGER NOT NULL)"""
-
-
-@contextmanager
-def serve(root, key):
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
-    origin = f"http://127.0.0.1:{port}"
-    env = dict(os.environ, CAIRN_BIND="127.0.0.1", CAIRN_PORT=str(port),
-               CAIRN_WEB_ORIGIN=origin, CAIRN_WEB_BOOTSTRAP=key,
-               CAIRN_WEB_BACKUPS=str(root / "copies"))
-    with open(root / "log", "a") as log, subprocess.Popen(
-            [BINARY, root / "db", root / "grants"], env=env, text=True,
-            stdout=subprocess.PIPE, stderr=log) as proc:
-        try:
-            assert proc.stdout.readline().strip() == origin
-            yield origin
-        finally:
-            proc.terminate()
 
 
 def native(url, action, bearer="", expected=200, origin=None, marker="1", **fields):
@@ -66,7 +44,7 @@ def run(root):
     snapshot = f"/v1/shares/{vault}/next/start"
     members = f"/v1/shares/{folder}/members"
     secrets_seen = [private, owner, other, admin["password"], member["password"]]
-    with serve(root, key) as url:
+    with (root / "log").open("a") as log, serve(root, key, stderr=log) as url:
         console = Client(url)
         console.api("setup", key=key, name="Admin", **admin)
         uid = console.api("create", name="Reader", admin=False, **member)["id"]

@@ -57,6 +57,10 @@ scrape_configs:
   `cairn_shares_with_data`, `cairn_shares_near_quota` (≥90%), `cairn_shares_over_quota`,
   `cairn_quota_default_bytes`, `cairn_audit_rows`, `cairn_up`, `cairn_uptime_seconds`.
 
+The status response reports `latency_seconds` bucket upper bounds in seconds.
+Each of `p50_le`, `p95_le` and `p99_le` is a number for a finite bucket,
+`"+Inf"` above the ten-second bucket, or `null` before any observations.
+
 "Errors" everywhere (status JSON, the console dashboard) means 5xx responses, including
 507 quota refusals. Counters are per process and reset on restart.
 
@@ -118,6 +122,8 @@ send never evict the record of what members and administrators did. `GET /ops/v1
 Operation payloads, notes and tokens are never written to the audit log.
 
 ## Load testing
+
+See the [resource baseline](performance.md) for canvas parsing, replica edits and SQLite compaction.
 
 ```sh
 cargo build -p cairn-server
@@ -196,10 +202,13 @@ $compose run --rm --no-deps --entrypoint sh cairn -ec "
     if [ -e \"\$f\" ]; then mv \"\$f\" \"\$aside/\"; fi
   done
   install -m 600 /backups/$backup /data/log.sqlite
-"
-$compose start cairn
-$compose exec -T cairn cairn-server admin stats --db /data/log.sqlite --grants /run/cairn/grants.json
+" &&
+  $compose start cairn &&
+  $compose exec -T cairn cairn-server admin stats --db /data/log.sqlite --grants /run/cairn/grants.json
 ```
+
+If installation fails, leave Cairn stopped. Check both `/data` and the timestamped
+replacement directory for the original database and its matching journal files before retrying.
 
 For a backup kept off the host, copy its `.sqlite`, `.sqlite.json` and `.grants.json`
 into a host directory owned by UID 10001 (`sudo install -d -m 700 -o 10001 restore`, then

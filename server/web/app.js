@@ -38,6 +38,7 @@ let data,
   owner,
   report,
   plan,
+  policyRevision = 0,
   busy = false,
   timer;
 let invite = location.hash.startsWith("#invite=") ? location.hash.slice(8) : "";
@@ -112,10 +113,12 @@ const sub = (s) => `<small>${esc(s)}</small>`;
 const badge = (s, cls = "") => `<span class="badge ${cls}">${esc(s)}</span>`;
 const btn = (action, label, cls = "", id = "", symbol = "") =>
   `<button type="button" class="${cls}" data-action="${action}" data-id="${esc(id)}">${symbol ? icon(symbol) : ""}${esc(label)}</button>`;
-const field = (key, label, type = "text", value = "", attr = "") =>
-  `<label>${label}<input required name="${key}" type="${type}" value="${esc(value)}" maxlength="256" ${attr}></label>`;
-const check = (key, label, on) =>
-  `<label class="check"><input type="checkbox" name="${key}" ${on ? "checked" : ""}>${label}</label>`;
+const field = (key, label, type = "text", value = "", attr = "", maxLength = 256) =>
+  `<label>${label}<input required name="${key}" type="${type}" value="${esc(value)}" maxlength="${maxLength}" ${attr}></label>`;
+const pairingField = (label) =>
+  field("code", label, "password", "", "autocomplete=off", 4096);
+const check = (key, label, on, required = false) =>
+  `<label class="check"><input type="checkbox" name="${key}" ${on ? "checked" : ""} ${required ? "required" : ""}>${label}</label>`;
 const pass = () =>
   field(
     "password",
@@ -470,6 +473,10 @@ function backups() {
     ) +
     `<p>Keep an off-server copy of the database, grants and manifest. Restore from the server command line.</p>`
   );
+}
+function clearPlan() {
+  plan = null;
+  $("#plan")?.replaceChildren();
 }
 function retention() {
   const p = plan?.policy || data.policy;
@@ -948,10 +955,7 @@ function confirmAction(action, id, title, description) {
     form(
       action,
       `<p>${esc(description)}</p>` +
-        check("confirm", "I understand this change", false).replace(
-          'type="checkbox"',
-          'type="checkbox" required',
-        ),
+        check("confirm", "I understand this change", false, true),
       title,
       "danger",
       id,
@@ -1024,7 +1028,7 @@ async function act(action, id, f, submit) {
     case "share":
       return navigate("Shares", id);
     case "refresh":
-      plan = null;
+      clearPlan();
       return refresh();
     case "close":
       invite = "";
@@ -1129,13 +1133,7 @@ async function act(action, id, f, submit) {
           form(
             "inherit",
             "<p>Ownership has transferred. This browser has no encrypted copy. Use an enrolled browser or enter the previous owner's saved code. Its old token stays revoked.</p>" +
-              field(
-                "code",
-                "Saved owner code",
-                "password",
-                "",
-                "autocomplete=off",
-              ).replace('maxlength="256"', 'maxlength="4096"'),
+              pairingField("Saved owner code"),
             "Get owner code",
             "primary",
             id,
@@ -1175,18 +1173,18 @@ async function act(action, id, f, submit) {
       await api("link", { share: selected, hash: id, user: f.user });
       break;
     case "revokePairing":
-      if (!submit)
-        return confirmAction(action, id, "Revoke paired device", "Remove this device’s access to the vault. Other devices keep their access.");
-      await api(action, { share: selected, hash: id });
-      break;
     case "revoke":
-      if (!submit)
+      if (!submit) {
+        const paired = action === "revokePairing";
         return confirmAction(
           action,
           id,
-          "Revoke device",
-          "Remove this grant from the server. Update the pairing inventory before exporting grants again.",
+          paired ? "Revoke paired device" : "Revoke device",
+          paired
+            ? "Remove this device’s access to the vault. Other devices keep their access."
+            : "Remove this grant from the server. Update the pairing inventory before exporting grants again.",
         );
+      }
       await api(action, { share: selected, hash: id });
       break;
     case "rename":
@@ -1244,8 +1242,7 @@ async function act(action, id, f, submit) {
     case "privatePair": {
       if (!submit)
         return dialog("Pair another device", form(action,
-          field("code", "Existing whole-vault editor pairing code", "password", "", "autocomplete=off")
-            .replace('maxlength="256"', 'maxlength="4096"') +
+          pairingField("Existing whole-vault editor pairing code") +
             sub("Use an administrator-issued code for this vault. Its encryption key stays in this browser."),
           "Generate pairing code"));
       const parent = decode(f.code);
@@ -1272,15 +1269,9 @@ async function act(action, id, f, submit) {
           action === "pair" ? "Link device" : "Unlock owner controls",
           form(
             action,
-            field(
-              "code",
-              action === "pair"
-                ? "Pairing or invitation code"
-                : "Owner pairing code",
-              "password",
-              "",
-              "autocomplete=off",
-            ).replace('maxlength="256"', 'maxlength="4096"') +
+            pairingField(
+              action === "pair" ? "Pairing or invitation code" : "Owner pairing code",
+            ) +
               sub(
                 "The raw key stays in this browser. For owner codes, encrypted recovery copies are prepared for enrolled administrator browsers on account deletion.",
               ),
@@ -1341,10 +1332,7 @@ async function act(action, id, f, submit) {
           "Invite member",
           form(
             action,
-            field("label", "Device label").replace(
-              'maxlength="256"',
-              'maxlength="100"',
-            ) +
+            field("label", "Device label", "text", "", "", 100) +
               '<label>Access<select name="role"><option value="viewer">Viewer</option><option value="editor">Editor</option></select></label>' +
               field(
                 "hours",
@@ -1424,10 +1412,11 @@ async function act(action, id, f, submit) {
       break;
     case "verify": {
       const r = await api("verify", { file: id });
-      return notify("Backup verified · " + r.shares + " shares");
+      return notify("Backup verified · " + r.shares + (r.shares === 1 ? " share" : " shares"));
     }
-    case "plan":
-      plan = await api("plan", {
+    case "plan": {
+      const revision = policyRevision;
+      const preview = await api("plan", {
         policy: {
           expired_invitations: { after_days: +f.inv },
           retired_live_rooms: { after_days: +f.retired },
@@ -1438,8 +1427,11 @@ async function act(action, id, f, submit) {
           unreachable_live_rooms: f.stale ? { after_days: +f.older } : null,
         },
       });
+      if (revision !== policyRevision) return;
+      plan = preview;
       render();
       return $("#plan").scrollIntoView();
+    }
     case "apply":
       if (!submit)
         return confirmAction(
@@ -1449,7 +1441,7 @@ async function act(action, id, f, submit) {
           `Remove ${plan.items.length} reviewed items after creating a verified backup. Review code ${plan.digest}.`,
         );
       await api("apply", { policy: plan.policy, digest: plan.digest });
-      plan = null;
+      clearPlan();
       break;
     default:
       throw Error("Unknown command");
@@ -1467,6 +1459,7 @@ async function run(fn, el) {
   if (busy) return;
   notice.hidden = true;
   busy = true;
+  document.body.setAttribute("aria-busy", "true");
   el?.setAttribute("disabled", "");
   document.querySelectorAll(".error:not(#notice)").forEach((n) => n.remove());
   try {
@@ -1484,6 +1477,7 @@ async function run(fn, el) {
     }
   } finally {
     busy = false;
+    document.body.removeAttribute("aria-busy");
     el?.removeAttribute("disabled");
   }
 }
@@ -1510,10 +1504,9 @@ modal.oncancel = (e) => {
   else invite = "";
 };
 document.addEventListener("input", (e) => {
-  if (e.target.closest('form[data-action="plan"]') && plan) {
-    plan = null;
-    $("#plan").replaceChildren();
-  }
+  if (!e.target.closest('form[data-action="plan"]')) return;
+  policyRevision++;
+  clearPlan();
 });
 run(async () => {
   await refresh();

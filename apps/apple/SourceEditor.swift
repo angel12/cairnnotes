@@ -203,22 +203,6 @@ import SwiftUI
 
 // MARK: - Live collaboration
 
-struct LivePeer: Equatable, Sendable {
-  let id: String
-  let name: String
-  /// Start of the peer's selection, in UTF-16 units. The caret is drawn here.
-  let offset: Int
-  /// UTF-16 units selected from `offset`; zero for a bare caret.
-  let length: Int
-
-  init(id: String, name: String, offset: Int, length: Int = 0) {
-    self.id = id
-    self.name = name
-    self.offset = offset
-    self.length = length
-  }
-}
-
 extension EditorSession {
   /// Start of the local selection, in UTF-16 units.
   var liveCaret: Int { liveSelection.location }
@@ -676,6 +660,24 @@ private final class LiveWatch {
   typealias LiveMarkBase = UIView
 #endif
 
+fileprivate extension LiveMarkBase {
+  func redraw() {
+    #if os(macOS)
+      needsDisplay = true
+    #else
+      setNeedsDisplay()
+    #endif
+  }
+
+  var drawingContext: CGContext? {
+    #if os(macOS)
+      NSGraphicsContext.current?.cgContext
+    #else
+      UIGraphicsGetCurrentContext()
+    #endif
+  }
+}
+
 /// One remote caret: a coloured bar with the peer's name on a flag above it.
 final class LiveMark: LiveMarkBase {
   private static let font = EditorFont.systemFont(ofSize: 10, weight: .semibold)
@@ -721,14 +723,6 @@ final class LiveMark: LiveMarkBase {
     redraw()
   }
 
-  private func redraw() {
-    #if os(macOS)
-      needsDisplay = true
-    #else
-      setNeedsDisplay()
-    #endif
-  }
-
   /// `caret` is in the superview's coordinates. The flag stays inside `limit` at the right
   /// edge and drops below the caret when there is no room above it.
   func place(caret: CGRect, limit: CGFloat) {
@@ -746,12 +740,7 @@ final class LiveMark: LiveMarkBase {
   }
 
   override func draw(_ rect: CGRect) {
-    #if os(macOS)
-      let context = NSGraphicsContext.current?.cgContext
-    #else
-      let context = UIGraphicsGetCurrentContext()
-    #endif
-    guard let context else { return }
+    guard let context = drawingContext else { return }
     context.setFillColor(color.cgColor)
     context.fill(bar)
     let pill = CGRect(x: 0, y: flagY, width: flag.width, height: flag.height)
@@ -785,14 +774,6 @@ final class LiveHighlight: LiveMarkBase {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
   #endif
 
-  private func redraw() {
-    #if os(macOS)
-      needsDisplay = true
-    #else
-      setNeedsDisplay()
-    #endif
-  }
-
   func show(_ next: [CGRect]) {
     guard next != rects else { return }
     rects = next
@@ -804,12 +785,7 @@ final class LiveHighlight: LiveMarkBase {
   }
 
   override func draw(_ rect: CGRect) {
-    #if os(macOS)
-      let context = NSGraphicsContext.current?.cgContext
-    #else
-      let context = UIGraphicsGetCurrentContext()
-    #endif
-    guard let context else { return }
+    guard let context = drawingContext else { return }
     context.setFillColor(LiveMark.color(for: name).withAlphaComponent(0.28).cgColor)
     context.fill(rects.map { $0.offsetBy(dx: -frame.minX, dy: -frame.minY) })
   }

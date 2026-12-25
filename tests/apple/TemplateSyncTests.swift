@@ -1,0 +1,61 @@
+import XCTest
+
+@testable import Cairn
+
+final class TemplateSyncTests: XCTestCase {
+  private func vault() throws -> VaultDisk {
+    let disk = try temporaryVault()
+    let key = "capture." + disk.state.lastPathComponent
+    addTeardownBlock { UserDefaults.standard.removeObject(forKey: key) }
+    return disk
+  }
+
+  @MainActor func testMenuFollowsSyncAdditionRenameAndDeletion() async throws {
+    let disk = try vault()
+    let account = try SyncIdentity.account(disk.root)
+    let library = Library()
+    library.root = disk.root
+    let path = "Forms/Day.md"
+    library.capture = CaptureSettings(templateFolder: "Forms", dailyTemplate: path)
+    try library.capture.save(disk.root)
+    try disk.create("Templates/Other.md")
+    try disk.create(path)
+    let plan = SyncPlan(parent: nil, target: UUID(), local: [:], result: [], changes: [], warnings: [])
+    let preview = SyncPreview(
+      plan: plan, history: [], queued: 0, notices: [], access: .editor, needsBaseline: false,
+      liveSafe: false, moves: ["Day.md": "Journal.md"])
+    let restore = SyncPlan(parent: plan.target, target: UUID(), local: [:], result: [], changes: [], warnings: [])
+    library.didInstallSync(disk.root, folder: "Forms", preview: preview, applied: restore)
+    XCTAssertEqual(CaptureSettings.load(disk.root).dailyTemplate, path)
+    try await library.refreshSyncIndex(disk.root, account: account)
+    XCTAssertEqual(library.templates, [path])
+
+    let next = "Forms/Journal.md"
+    try disk.move(library.index.plan(from: path, to: next))
+    library.didInstallSync(disk.root, folder: "Forms", preview: preview, applied: plan)
+    try await library.refreshSyncIndex(disk.root, account: account)
+    XCTAssertEqual(library.templates, [next])
+    XCTAssertEqual(library.capture.dailyTemplate, next)
+
+    try FileManager.default.removeItem(at: disk.file(next).url)
+    library.didInstallSync(disk.root, folder: "Forms", preview: preview, applied: restore)
+    try await library.refreshSyncIndex(disk.root, account: account)
+    XCTAssertEqual(library.templates, [])
+  }
+
+  func testDailyTemplateFollowsMoveWithoutSavedLayouts() throws {
+    let disk = try vault()
+    var settings = CaptureSettings(dailyFolder: "Log", dailyTemplate: "Templates/Day.md")
+    try settings.save(disk.root)
+    try disk.create(settings.dailyTemplate, data: Data("Today is {{date}}".utf8))
+    let plan = try VaultIndex(disk).plan(from: settings.dailyTemplate, to: "Templates/New.md")
+    try disk.move(plan)
+    WorkspaceSettings.moved(plan, root: disk.root)
+    settings.dailyTemplate = plan.to
+    let saved = CaptureSettings.load(disk.root)
+    XCTAssertEqual(saved, settings)
+    let stamp = NoteStamp()
+    let path = try disk.dailyNote(saved, stamp: stamp)
+    XCTAssertEqual(try disk.file(path).read(), Data("Today is \(stamp.day)".utf8))
+  }
+}

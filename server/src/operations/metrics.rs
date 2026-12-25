@@ -95,22 +95,46 @@ pub fn errors() -> u64 {
     REQUESTS.iter().map(|row| row[4].load(Relaxed)).sum()
 }
 
-/// The smallest bucket bound covering `quantile` of observed requests, if any were seen.
-pub fn quantile(quantile: f64) -> Option<f64> {
-    let counts: Vec<u64> = LATENCY.iter().map(|c| c.load(Relaxed)).collect();
+/// Read the histogram once so every percentile describes the same sample.
+pub fn latency() -> serde_json::Value {
+    latency_from_counts(LATENCY.each_ref().map(|c| c.load(Relaxed)))
+}
+
+fn latency_from_counts(counts: [u64; BUCKETS.len() + 1]) -> serde_json::Value {
+    use serde_json::{Value, json};
     let total: u64 = counts.iter().sum();
-    if total == 0 {
-        return None;
-    }
-    let target = (total as f64 * quantile).ceil() as u64;
-    let mut seen = 0;
-    for (i, count) in counts.iter().enumerate() {
-        seen += count;
-        if seen >= target {
-            return Some(BUCKETS.get(i).copied().unwrap_or(f64::INFINITY));
+    let quantile = |q: f64| {
+        if total == 0 {
+            return Value::Null;
         }
-    }
-    Some(f64::INFINITY)
+        let target = (total as f64 * q).ceil() as u64;
+        let mut seen = 0;
+        for (bound, count) in BUCKETS.iter().zip(counts) {
+            seen += count;
+            if seen >= target {
+                return json!(bound);
+            }
+        }
+        // Match the Prometheus overflow label. JSON numbers cannot encode infinity.
+        json!("+Inf")
+    };
+    json!({"p50_le": quantile(0.5), "p95_le": quantile(0.95), "p99_le": quantile(0.99)})
+}
+
+#[test]
+fn latency_distinguishes_overflow_from_no_samples() {
+    let mut counts = [0; BUCKETS.len() + 1];
+    assert_eq!(
+        latency_from_counts(counts),
+        serde_json::json!({"p50_le": null, "p95_le": null, "p99_le": null})
+    );
+    counts[0] = 50;
+    counts[BUCKETS.len() - 1] = 45;
+    counts[BUCKETS.len()] = 5;
+    assert_eq!(
+        latency_from_counts(counts),
+        serde_json::json!({"p50_le": 0.005, "p95_le": 10.0, "p99_le": "+Inf"})
+    );
 }
 
 /// Appends the request metrics in the Prometheus text exposition format.

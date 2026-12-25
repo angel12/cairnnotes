@@ -116,17 +116,32 @@ mod tests {
     async fn the_room_is_capped() {
         let room = Room::default();
         let native = headers(&[(header::HOST, "127.0.0.1:47391")]);
-        let small = cairn::edit(&[], "camp", "Welcome.md").unwrap();
+        let first = cairn::edit(&[], &"x".repeat(MAX_ROOM_BYTES / 2), "Welcome.md").unwrap();
+        let second = cairn::edit(&[], &"y".repeat(MAX_ROOM_BYTES / 2), "Welcome.md").unwrap();
+        assert!(second.bytes.len() <= MAX_ROOM_BYTES);
         let kept = exchange(
             State(room.clone()),
             native.clone(),
-            Bytes::from(small.bytes),
+            Bytes::from(first.bytes),
         )
         .await
         .unwrap();
-        let large = cairn::edit(&[], &"x".repeat(MAX_ROOM_BYTES), "Welcome.md").unwrap();
+        assert!(cairn::merge(&kept, &second.bytes).unwrap().bytes.len() > MAX_ROOM_BYTES);
         assert_eq!(
-            exchange(State(room.clone()), native, Bytes::from(large.bytes)).await,
+            exchange(
+                State(room.clone()),
+                native.clone(),
+                Bytes::from(second.bytes)
+            )
+            .await,
+            Err(StatusCode::PAYLOAD_TOO_LARGE)
+        );
+        assert_eq!(*room.lock().unwrap(), kept);
+
+        // Reject an oversized request before trying to decode it.
+        let oversized = Bytes::from(vec![0; MAX_ROOM_BYTES + 1]);
+        assert_eq!(
+            exchange(State(room.clone()), native, oversized).await,
             Err(StatusCode::PAYLOAD_TOO_LARGE)
         );
         assert_eq!(*room.lock().unwrap(), kept);

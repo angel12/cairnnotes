@@ -16,16 +16,9 @@ struct InkStrokePreview: Codable, Equatable {
   let rgba: [UInt8]
   let width: Double
   let points: Data
+}
 
-  init(id: String, page: String, marker: Bool, rgba: [UInt8], width: Double, points: Data) {
-    self.id = id
-    self.page = page
-    self.marker = marker
-    self.rgba = rgba
-    self.width = width
-    self.points = points
-  }
-
+extension InkStrokePreview {
   init?(_ stroke: InkDocument.Stroke, page: String) {
     guard stroke.rgba.count == 4, let pencil = try? stroke.pencilStroke() else { return nil }
     let t = pencil.transform
@@ -129,7 +122,7 @@ struct InkPeer: Codable, Identifiable, Equatable {
   static func label(_ name: String, id: UUID) -> String {
     let clean = name.components(separatedBy: .controlCharacters).joined()
       .trimmingCharacters(in: .whitespacesAndNewlines)
-    let short = String(clean.prefix(24))
+    let short = String(clean.prefix(24)).trimmingCharacters(in: .whitespacesAndNewlines)
     if !short.isEmpty && short.utf8.count <= 96 { return short }
     #if os(macOS)
       return "Mac · " + id.uuidString.prefix(4)
@@ -145,7 +138,6 @@ struct InkPeer: Codable, Identifiable, Equatable {
   private(set) var local: InkPeer
   /// Called when a peer reports a drawing commit this device has not installed.
   var onRemoteCommit: (@MainActor () -> Void)?
-  private var installedVersion: UUID?
   private var present = Set<String>()
   private var previewState: [String: (listed: Bool, at: ContinuousClock.Instant)] = [:]
   private var undone: [(id: String, at: ContinuousClock.Instant)] = []
@@ -221,9 +213,16 @@ struct InkPeer: Codable, Identifiable, Equatable {
   /// Call whenever the editor's document or installed commit changes. Drops
   /// local previews that were committed or undone and peers' previews that
   /// this device now draws itself.
-  func reconcile(current: InkDocument, installed: InkDocument, version: UUID) {
+  func reconcile(
+    current: InkDocument, installed: InkDocument, version: UUID,
+    restored: InkContributions.Group? = nil
+  ) {
     present = Set(current.pages.lazy.flatMap { $0.strokes.lazy.map(\.id) })
     let committed = Set(installed.pages.lazy.flatMap { $0.strokes.lazy.map(\.id) })
+    if let restored {
+      // A redo can restore already committed ink. Keep it out of the bounded preview list.
+      share(restored.strokes.filter { !committed.contains($0.id) }, page: restored.page)
+    }
     let pending = (local.strokes ?? []).filter {
       present.contains($0.id) && !committed.contains($0.id)
     }
@@ -241,7 +240,6 @@ struct InkPeer: Codable, Identifiable, Equatable {
       changed = true
     }
     publishUndone(now: now)
-    installedVersion = version
     settle(now: now)
   }
 
@@ -370,7 +368,7 @@ struct InkPeer: Codable, Identifiable, Equatable {
       } else {
         continue
       }
-      if let version = peer.version, version != prior, version != installedVersion {
+      if let version = peer.version, version != prior, version != local.version {
         remoteCommit = true
       }
       accept(peer, pages: pages, now: now)

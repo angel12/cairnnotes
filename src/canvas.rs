@@ -602,28 +602,32 @@ pub fn edit_canvas(source: &str, change: CanvasChange) -> Result<String, Failure
             Some(id)
         }
         CanvasChange::Remove { id } => {
-            if let Ok((i, _)) = card(&id) {
+            let doomed: Vec<usize> = if let Ok((i, _)) = card(&id) {
                 if let Some(nodes) = &doc.nodes {
                     splices.remove(nodes, &[*i]);
                 }
-            } else if !scene.wires.iter().any(|(_, w)| w.id == id) {
-                return Err(invalid("Connection unavailable"));
-            }
-            // The wire itself, or every connection to the removed card,
-            // whether or not Cairn shows it.
-            let doomed: Vec<usize> = doc
-                .edge_items
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| {
-                    e.object.as_ref().is_some_and(|o| {
-                        ["id", "fromNode", "toNode"]
-                            .iter()
-                            .any(|key| o.fields.get::<String>(key).as_deref() == Some(&id))
+                // Include hidden connections, but only when they name this card.
+                doc.edge_items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| {
+                        e.object.as_ref().is_some_and(|o| {
+                            ["fromNode", "toNode"]
+                                .iter()
+                                .any(|key| o.fields.get::<String>(key).as_deref() == Some(&id))
+                        })
                     })
-                })
-                .map(|(i, _)| i)
-                .collect();
+                    .map(|(i, _)| i)
+                    .collect()
+            } else {
+                // Hidden edges can reuse the visible wire's ID.
+                let (index, _) = scene
+                    .wires
+                    .iter()
+                    .find(|(_, w)| w.id == id)
+                    .ok_or_else(|| invalid("Connection unavailable"))?;
+                vec![*index]
+            };
             if let (Some(edges), false) = (&doc.edges, doomed.is_empty()) {
                 splices.remove(edges, &doomed);
             }

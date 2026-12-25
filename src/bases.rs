@@ -3,6 +3,7 @@
 use crate::Failure;
 use serde::Deserialize;
 use serde_yaml_ng::Value;
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 #[derive(uniffi::Record, Debug)]
@@ -67,28 +68,42 @@ fn display(v: &Value) -> String {
 }
 // Keep integer comparisons lossless, including integers beyond 2^53.
 // Arithmetic produces floats, so compare mixed whole values in integer space.
-fn equal(a: &Value, b: &Value) -> bool {
-    fn whole(v: &Value) -> Option<i128> {
-        if let Some(i) = v.as_i64() {
-            return Some(i.into());
-        }
-        if let Some(i) = v.as_u64() {
-            return Some(i.into());
-        }
-        let n = v.as_f64()?;
-        (n.fract() == 0.0 && n.abs() <= u64::MAX as f64).then_some(n as i128)
+fn whole(v: &Value) -> Option<i128> {
+    if let Some(i) = v.as_i64() {
+        return Some(i.into());
     }
+    if let Some(i) = v.as_u64() {
+        return Some(i.into());
+    }
+    let n = v.as_f64()?;
+    (n.fract() == 0.0 && n.abs() <= u64::MAX as f64).then_some(n as i128)
+}
+
+fn equal(a: &Value, b: &Value) -> bool {
     a == b || matches!((whole(a),whole(b)),(Some(x),Some(y)) if x==y)
 }
 
-fn cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
+fn cmp(a: &Value, b: &Value) -> Ordering {
     match (a.as_f64(), b.as_f64()) {
-        (Some(x), Some(y)) => x.total_cmp(&y),
-        (Some(_), _) => std::cmp::Ordering::Less,
-        (_, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(x), Some(y)) => match (whole(a), whole(b)) {
+            (Some(i), Some(j)) => i.cmp(&j),
+            _ => x.total_cmp(&y),
+        },
+        (Some(_), _) => Ordering::Less,
+        (_, Some(_)) => Ordering::Greater,
         _ => display(a).to_lowercase().cmp(&display(b).to_lowercase()),
     }
 }
+// The sort order places nonnumbers after numbers. That placement must
+// never make a missing or malformed property satisfy a numeric predicate.
+fn filter_cmp(a: &Value, b: &Value) -> Option<Ordering> {
+    match (a.as_f64(), b.as_f64()) {
+        (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Some(cmp(a, b)),
+        (None, None) if !a.is_null() && !b.is_null() => Some(cmp(a, b)),
+        _ => None,
+    }
+}
+
 fn boolean(v: &Value) -> Query<bool> {
     v.as_bool()
         .ok_or_else(|| "Expected a boolean filter".into())
@@ -340,6 +355,13 @@ impl Row<'_> {
                 let value = self.expr(x, depth + 1)?;
                 if *op == '!' {
                     (!boolean(&value)?).into()
+                } else if let Some(n) = value
+                    .as_u64()
+                    .and_then(|n| i64::try_from(-i128::from(n)).ok())
+                {
+                    Value::from(n)
+                } else if let Some(n) = value.as_i64() {
+                    Value::from(n.unsigned_abs())
                 } else {
                     value.as_f64().map(|v| Value::from(-v)).unwrap_or_default()
                 }
@@ -353,10 +375,10 @@ impl Row<'_> {
                     "&&" => (boolean(&a)? && boolean(&b)?).into(),
                     "==" => equal(&a, &b).into(),
                     "!=" => (!equal(&a, &b)).into(),
-                    ">" => cmp(&a, &b).is_gt().into(),
-                    "<" => cmp(&a, &b).is_lt().into(),
-                    ">=" => cmp(&a, &b).is_ge().into(),
-                    "<=" => cmp(&a, &b).is_le().into(),
+                    ">" => filter_cmp(&a, &b).is_some_and(Ordering::is_gt).into(),
+                    "<" => filter_cmp(&a, &b).is_some_and(Ordering::is_lt).into(),
+                    ">=" => filter_cmp(&a, &b).is_some_and(Ordering::is_ge).into(),
+                    "<=" => filter_cmp(&a, &b).is_some_and(Ordering::is_le).into(),
                     "+" if a.is_string() || b.is_string() => {
                         let text = display(&a) + &display(&b);
                         if text.len() > 16384 {
@@ -589,7 +611,7 @@ fn query(source: &str, inputs: Vec<BaseInput>, selected: u32) -> Query<TableResu
                 };
             }
         }
-        std::cmp::Ordering::Equal
+        Ordering::Equal
     });
     let rows = data
         .into_iter()
@@ -653,6 +675,61 @@ views:
         assert_eq!(table.rows[0].cells, ["B", "30", "bulk"]);
         assert_eq!(table.rows[1].cells, ["A", "6", "ready"]);
         assert!(!query(def, notes(), 1).unwrap().notices.is_empty());
+    }
+
+    fn prices(filter: &str, values: &[&str]) -> Vec<String> {
+        let inputs = values
+            .iter()
+            .enumerate()
+            .map(|(i, value)| BaseInput {
+                path: format!("{i}.md"),
+                header: if value.is_empty() {
+                    String::new()
+                } else {
+                    format!("price: {value}")
+                },
+                tags: vec![],
+            })
+            .collect();
+        let def = format!(
+            "filters: '{filter}'\nviews: [{{order: [price], sort: [{{property: price}}]}}]"
+        );
+        query(&def, inputs, 0)
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|row| row.cells[0].clone())
+            .collect()
+    }
+
+    #[test]
+    fn numeric_predicates_require_numbers_on_both_sides() {
+        let values = ["", "null", "unknown", "false", "11", "5", "10"];
+        for filter in ["price > 10", "10 < price"] {
+            assert_eq!(prices(filter, &values), ["11"]);
+        }
+        for filter in ["price <= 10", "10 >= price"] {
+            assert_eq!(prices(filter, &values), ["5", "10"]);
+        }
+        assert_eq!(prices("price >= 10", &values), ["10", "11"]);
+        assert_eq!(prices("price < 10", &values), ["5"]);
+    }
+
+    #[test]
+    fn large_integer_filters_and_sort_preserve_adjacent_values() {
+        let values = [
+            "9007199254740993",
+            "9007199254740992",
+            "-9007199254740992",
+            "-9007199254740993",
+        ];
+        assert_eq!(prices("price > 9007199254740992", &values), [values[0]]);
+        assert_eq!(prices("price > 9007199254740992.0", &values), [values[0]]);
+        assert!(prices("price < -9007199254740993", &values).is_empty());
+        assert_eq!(
+            prices("price >= -9007199254740993", &values),
+            [values[3], values[2], values[1], values[0]]
+        );
     }
 
     #[test]

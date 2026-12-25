@@ -1,5 +1,3 @@
-# Builds the Mac and iOS simulator apps and runs the Mac app-hosted tests.
-# Limit pull requests to changes that affect the Apple builds or tests.
 name: Apple
 
 # Only a newer run for the same PR can supersede an in-flight check.

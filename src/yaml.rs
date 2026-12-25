@@ -104,10 +104,6 @@ impl<'de> Visitor<'de> for Node<'_> {
         self.charge_bytes(v.len())?;
         Ok(Value::String(v.to_owned()))
     }
-    fn visit_string<E: de::Error>(self, v: String) -> Result<Value, E> {
-        self.charge_bytes(v.len())?;
-        Ok(Value::String(v))
-    }
     fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
         self.charge()?;
         Ok(Value::Null)
@@ -115,16 +111,6 @@ impl<'de> Visitor<'de> for Node<'_> {
     fn visit_none<E: de::Error>(self) -> Result<Value, E> {
         self.visit_unit()
     }
-    fn visit_some<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
-        self.deserialize(deserializer)
-    }
-    fn visit_newtype_struct<D: de::Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> Result<Value, D::Error> {
-        self.deserialize(deserializer)
-    }
-
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
         self.charge()?;
         let mut items = Vec::new();
@@ -184,6 +170,11 @@ mod tests {
             "tags:\n  - trail\n  - camp\ndate: 2026-12-14\nnested:\n  deep: [[1], [2, [3]]]",
             "base: &base {x: 1}\nother: *base",
             "!custom tagged",
+            r#"escaped: "line\nbreak"
+literal: |
+  山
+  trail
+empty: ~"#,
             "big: 18446744073709551615\nneg: -9223372036854775808",
         ] {
             let plain: Value = serde_yaml_ng::from_str(source).unwrap();

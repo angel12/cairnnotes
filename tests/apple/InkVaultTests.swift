@@ -16,13 +16,8 @@ final class InkVaultTests: XCTestCase {
   private let summary = "Notes/Summary.md"
 
   private func vault() throws -> VaultDisk {
-    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-    addTeardownBlock { try? FileManager.default.removeItem(at: root) }
-    let disk = VaultDisk(root: root, recoveryRoot: root.appending(path: ".state"))
-    let fixture = try XCTUnwrap(
-      Bundle(for: InkVaultTests.self).url(forResource: "Example", withExtension: "cairnink"))
-    try disk.create(drawing, data: Data(contentsOf: fixture))
+    let disk = try temporaryVault()
+    try disk.create(drawing, data: exampleInk())
     let body =
       "🏔 [[Creek.cairnink#^diagram|slope]] [gap](../Field/Creek.cairnink#page=p1&x=145&y=100)\r\n[[/Field/Creek.cairnink#^diagram]] \u{60}[[Creek.cairnink]]\u{60}\r\n"
     try disk.create(summary, data: Data(body.utf8))

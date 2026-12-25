@@ -462,6 +462,14 @@ fn valid_envelope(body: &[u8], epoch: Option<u32>) -> bool {
         && epoch.is_none_or(|e| body.len() >= 32 && body.starts_with(&e.to_be_bytes()))
 }
 
+fn operation_exists(db: &Connection, share: &str, id: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM ops WHERE share=?1 AND id=?2)",
+        params![share, id],
+        |r| r.get(0),
+    )
+}
+
 async fn append(
     State(server): State<Arc<Server>>,
     Path((share, id)): Path<(String, String)>,
@@ -471,22 +479,18 @@ async fn append(
     if !valid_id(&id) || !valid_envelope(&body, upload_epoch(&headers)?) {
         return Err(Status::BAD_REQUEST.into());
     }
-    let expected = headers
-        .get("x-cairn-expected")
-        .map(|h| {
-            h.to_str()
-                .map(str::to_owned)
-                .map_err(|_| Status::BAD_REQUEST)
-        })
-        .transpose()?;
-    let anchor = headers
-        .get("x-cairn-after")
-        .map(|h| {
-            h.to_str()
-                .map(str::to_owned)
-                .map_err(|_| Status::BAD_REQUEST)
-        })
-        .transpose()?;
+    let optional_header = |name: &str| {
+        headers
+            .get(name)
+            .map(|h| {
+                h.to_str()
+                    .map(str::to_owned)
+                    .map_err(|_| Status::BAD_REQUEST)
+            })
+            .transpose()
+    };
+    let expected = optional_header("x-cairn-expected")?;
+    let anchor = optional_header("x-cairn-after")?;
     let supports_checkpoint = headers.get("x-cairn-retention").is_some_and(|h| h == "1");
     let checkpoint = headers
         .get("x-cairn-checkpoint")
@@ -514,14 +518,7 @@ async fn append(
                 return Ok(Status::UPGRADE_REQUIRED.into_response());
             }
             if let Some(anchor) = anchor
-                && tx
-                    .query_row(
-                        "SELECT 1 FROM ops WHERE share=?1 AND id=?2",
-                        params![share, anchor],
-                        |_| Ok(()),
-                    )
-                    .optional()?
-                    .is_none()
+                && !operation_exists(&tx, &share, &anchor)?
             {
                 return Ok(Status::CONFLICT.into_response());
             }
@@ -631,11 +628,7 @@ async fn append_parts(
                 let Ok(id) = anchor.to_str() else {
                     return Ok(Status::BAD_REQUEST.into_response());
                 };
-                if !tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM ops WHERE share=?1 AND id=?2)",
-                    params![share, id],
-                    |r| r.get::<_, bool>(0),
-                )? {
+                if !operation_exists(&tx, &share, id)? {
                     return Ok(Status::CONFLICT.into_response());
                 }
             }

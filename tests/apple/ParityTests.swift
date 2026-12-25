@@ -4,14 +4,11 @@ import XCTest
 
 final class ParityTests: XCTestCase {
   private func vault() throws -> VaultDisk {
-    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-    addTeardownBlock { try? FileManager.default.removeItem(at: root) }
-    let disk = VaultDisk(root: root, recoveryRoot: root.appending(path: ".test"))
+    let disk = try temporaryVault(recovery: ".test")
     try disk.create("A.md", data: Data("[[B]] [[B]] ![[Flag.png]]".utf8))
     try disk.create("B.md", data: Data("# Lake\n[[C]] #trips".utf8))
     try disk.create("C.md", data: Data("![[B#Lake]]".utf8))
-    try disk.create("D.md")
+    try disk.create("D.md", data: Data("OR".utf8))
     try disk.create("Flag.png")
     return disk
   }
@@ -20,7 +17,8 @@ final class ParityTests: XCTestCase {
     var index = try VaultIndex(vault())
     XCTAssertEqual(index.search("OR file:B"), ["B.md"])
     XCTAssertEqual(index.search("file:B OR"), ["B.md"])
-    XCTAssertEqual(index.search("OR"), index.search("\"OR\""))
+    XCTAssertEqual(index.search("OR"), ["D.md"])
+    XCTAssertEqual(index.search("\"OR\""), ["D.md"])
     XCTAssertTrue(index.search("OR OR").isEmpty)
     XCTAssertEqual(index.search("links:B"), ["A.md", "C.md"])
     XCTAssertEqual(index.search("is:orphan OR tag:trips"), ["B.md", "D.md"])
@@ -65,8 +63,8 @@ final class ParityTests: XCTestCase {
     XCTAssertEqual(ReadingBlock.visible(blocks, folded: [0, 2]), [0, 5, 6])
     XCTAssertEqual(ReadingBlock.visible(blocks, folded: [2]), [0, 1, 2, 5, 6])
     XCTAssertEqual(ReadingBlock.section(blocks, anchor: "child"), Array(blocks[2...4]))
-    XCTAssertEqual(
-      ReadingBlock.section([.prose("Text ^ref")], anchor: "^ref"), [.prose("Text ^ref")])
+    let references: [ReadingBlock] = [.prose("Before ^other"), .prose("Text ^ref"), .prose("After")]
+    XCTAssertEqual(ReadingBlock.section(references, anchor: "^ref"), [.prose("Text ^ref")])
   }
 
   func testNativeMathAndDiagrams() {

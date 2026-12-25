@@ -5,10 +5,7 @@ import XCTest
 /// #129: moving a card without dragging, and building only visible cards.
 final class CanvasEditorTests: XCTestCase {
   private func canvas(_ json: String) throws -> NoteFile {
-    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-    addTeardownBlock { try? FileManager.default.removeItem(at: root) }
-    let disk = VaultDisk(root: root, recoveryRoot: root.appending(path: ".state"))
+    let disk = try temporaryVault()
     try disk.create("Board.canvas", data: Data(json.utf8))
     return try disk.file("Board.canvas")
   }
@@ -52,8 +49,8 @@ final class CanvasEditorTests: XCTestCase {
         y: Int32(i / 50) * 200, width: 250, height: 160)
     }
     let visible = CanvasCard.visible(cards, in: CGRect(x: 0, y: 0, width: 1200, height: 800))
-    XCTAssertEqual(visible.count, 16)
-    XCTAssertEqual(visible.first?.id, "0")
-    XCTAssertEqual(visible.map(\.id), visible.map(\.id).sorted { Int($0) ?? 0 < Int($1) ?? 0 })
+    XCTAssertEqual(
+      visible.map(\.id),
+      ["0", "1", "2", "3", "50", "51", "52", "53", "100", "101", "102", "103", "150", "151", "152", "153"])
   }
 }

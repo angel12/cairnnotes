@@ -299,7 +299,13 @@ enum VaultAction: String, Identifiable {
   @Published private(set) var syncIndexRevision = UUID()
   private var indexedInstall: UUID?
 
-  func didInstallSync(_ url: URL, moves: [String: String] = [:]) {
+  func didInstallSync(_ url: URL, folder: String, preview: SyncPreview, applied: SyncPlan) {
+    // Conflict choices keep the preview target. Restoring a revision creates a new one.
+    let prefix = folder.isEmpty ? "" : folder + "/"
+    let moves = applied.target == preview.plan.target
+      ? Dictionary(uniqueKeysWithValues: preview.moves.map { (prefix + $0.key, prefix + $0.value) })
+      : [:]
+    if !moves.isEmpty { CaptureSettings.moved(moves, root: url) }
     if let id = try? SyncIdentity.account(url) { Self.installs[id] = InstalledSnapshot(moves: moves) }
   }
 
@@ -450,6 +456,7 @@ enum VaultAction: String, Identifiable {
     tabs = tabs.map(follow).filter(documents.contains)
     reference = reference.map(follow).flatMap { documents.contains($0) ? $0 : nil }
     index = result
+    capture = CaptureSettings.load(vault)
     indexedInstall = install.id
     if let before {
       let path = follow(before)

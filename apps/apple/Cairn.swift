@@ -331,7 +331,7 @@ struct NoteView: View {
               guard editor.applyLiveText(next, selection: selection) else { throw SyncFault.busy }
               update(next)
             }
-            let peers = live.cursors().map { LivePeer(id: $0.id, name: $0.name, offset: $0.offset, length: $0.length) }
+            let peers = live.cursors()
             editor.showPeers(peers)
             liveStatus =
               live.viewer ? "Viewing live" : peers.isEmpty ? "Live" : "Live · \(peers.count + 1)"
@@ -370,7 +370,6 @@ struct NoteView: View {
     case .source: return mode != .source
     case .formatted: return mode != .formatted
     case .save: return dirty
-    case .split, .properties, .bold, .italic, .highlight, .code: return true
     case .swap: return library.reference != nil && library.reference != path
     case .close: return library.reference != nil
     case .move, .sync: return !dirty
@@ -447,7 +446,6 @@ struct NoteView: View {
     .help("Links and backlinks")
   }
 
-  /// Editing actions stay grouped under one menu on every platform.
   private var noteMenu: some View {
     Menu {
       Picker("Editor mode", selection: $mode) {

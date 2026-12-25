@@ -62,17 +62,17 @@ final class MarkdownTests: XCTestCase {
       view.text = source
       view.selectedRange = target
     #endif
-    func size(_ index: Int) -> CGFloat {
-      (storage.attribute(.font, at: index, effectiveRange: nil) as? EditorFont)?.pointSize ?? -1
+    func size(_ index: Int) throws -> CGFloat {
+      try XCTUnwrap(storage.attribute(.font, at: index, effectiveRange: nil) as? EditorFont).pointSize
     }
     session.refresh()
-    XCTAssertLessThan(size(0), 1)
-    XCTAssertGreaterThan(size(2), size(target.location))
-    XCTAssertGreaterThan(size(target.location - 1), 10)
+    XCTAssertLessThan(try size(0), 1)
+    XCTAssertGreaterThan(try size(2), try size(target.location))
+    XCTAssertGreaterThan(try size(target.location - 1), 10)
     session.mode = .source
     session.refresh()
-    XCTAssertGreaterThan(size(0), 10)
-    XCTAssertEqual(size(2), size(target.location))
+    XCTAssertGreaterThan(try size(0), 10)
+    XCTAssertEqual(try size(2), try size(target.location))
     session.mode = .formatted
     session.refresh()
     XCTAssertEqual(Data(storage.string.utf8), Data(source.utf8))
@@ -100,45 +100,36 @@ final class MarkdownTests: XCTestCase {
     XCTAssertEqual(Data(storage.string.utf8), Data(source.utf8))
   }
 
-  @MainActor func testLiveMarkdown() {
+  @MainActor func testLiveMarkdown() throws {
     let storage = NSTextStorage(string: "**new")
     let renderer = MarkdownPresentation()
     renderer.render(storage, mode: .formatted, selection: nil)
-    func markerSize() -> CGFloat {
-      (storage.attribute(.font, at: 0, effectiveRange: nil) as? EditorFont)?.pointSize ?? -1
+    func markerSize() throws -> CGFloat {
+      try XCTUnwrap(storage.attribute(.font, at: 0, effectiveRange: nil) as? EditorFont).pointSize
     }
-    XCTAssertGreaterThan(markerSize(), 10)
+    XCTAssertGreaterThan(try markerSize(), 10)
     storage.replaceCharacters(in: NSRange(location: 5, length: 0), with: "**")
     renderer.render(storage, mode: .formatted, selection: nil)
-    XCTAssertLessThan(markerSize(), 1)
+    XCTAssertLessThan(try markerSize(), 1)
     renderer.render(storage, mode: .formatted, selection: NSRange(location: 3, length: 0))
-    XCTAssertGreaterThan(markerSize(), 10)
+    XCTAssertGreaterThan(try markerSize(), 10)
     renderer.render(storage, mode: .formatted, selection: nil)
-    XCTAssertLessThan(markerSize(), 1)
+    XCTAssertLessThan(try markerSize(), 1)
     XCTAssertEqual(storage.string, "**new**")
   }
-}
 
-extension MarkdownTests {
   @MainActor func testLongFormattedNote() {
     let source = String(repeating: "## Café 🏔️\r\nA [[link]] and **bold**.\r\n", count: 5000)
     let storage = NSTextStorage(string: source)
     let renderer = MarkdownPresentation()
-    let start = Date()
     renderer.render(storage, mode: .formatted, selection: nil)
-    let first = Date()
     let edit = (source as NSString).range(of: "bold", options: .backwards)
     storage.replaceCharacters(in: edit, with: "edited")
     renderer.render(storage, mode: .formatted, selection: edit)
-    print(
-      "Formatted 220k. Initial \(first.timeIntervalSince(start)), edit \(Date().timeIntervalSince(first))"
-    )
     XCTAssertEqual(
       storage.string, (source as NSString).replacingCharacters(in: edit, with: "edited"))
   }
-}
 
-extension MarkdownTests {
   @MainActor func testIncrementalStylesMatchFreshRender() {
     let renderer = MarkdownPresentation()
     let storage = NSTextStorage(string: "# First\n\n**bold**\n\n[[Alias|Name]]\n")

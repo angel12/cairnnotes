@@ -12,7 +12,8 @@ if [[ ${CAIRN_RESTORE_ONLY:-} == 1 ]]; then
   platform+=( "-only-testing:$suite/SyncTests/testVaultSync" )
 fi
 mkdir -p build
-log=build/native-tests.log
+log=$(mktemp "build/native-$suite.XXXXXXXX")
+trap 'if [[ $? == 0 ]]; then rm -f "$log"; else echo "Native test log saved at $log" >&2; fi' EXIT
 xcodebuild -project Cairn.xcodeproj -configuration Debug "${platform[@]}" "CAIRN_RELAY_URL=${CAIRN_RELAY_URL:-}" \
   "CAIRN_PAIR_CONFIG=${CAIRN_PAIR_CONFIG:-}" "CAIRN_INK_CONFIG=${CAIRN_INK_CONFIG:-}" test 2>&1 | tee "$log"
 # A green run can hide skipped tests: the sync tests skip unless

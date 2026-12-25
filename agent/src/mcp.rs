@@ -37,7 +37,8 @@ struct ReadInput {
     path: String,
     /// Byte offset to start from, such as a previous result's next_offset. Defaults to 0.
     offset: Option<usize>,
-    /// Maximum bytes to return, 1 to 1048576. Defaults to 65536.
+    /// Byte limit, 1 to 1048576. Defaults to 65536. If the first UTF-8 character
+    /// needs more bytes, the page returns that whole character.
     limit: Option<usize>,
 }
 
@@ -87,7 +88,7 @@ struct Append {
 #[serde(deny_unknown_fields)]
 struct Retrieve {
     query: String,
-    /// Maximum results, 1 to 20. Defaults to 5.
+    /// Maximum hits, 1 to 20. Defaults to 5. All warnings are returned separately.
     limit: Option<usize>,
 }
 
@@ -96,7 +97,7 @@ struct Retrieve {
 struct Related {
     /// Exact vault-relative Markdown path.
     path: String,
-    /// Maximum results, 1 to 20. Defaults to 5.
+    /// Maximum hits, 1 to 20. Defaults to 5. All warnings are returned separately.
     limit: Option<usize>,
 }
 
@@ -319,17 +320,27 @@ mod tests {
 
     #[test]
     fn read_tools_keep_their_fields_and_add_replica_freshness() {
-        for tool in Server::tool_router().list_all() {
+        let tools = Server::tool_router().list_all();
+        assert!(tools.iter().any(|tool| tool.name == "note_list"));
+        for tool in tools {
             let schema = tool.output_schema.expect("structured output");
-            let text = serde_json::to_string(&schema).unwrap();
-            assert!(text.contains("\"replica\""), "{}: {text}", tool.name);
+            assert_eq!(schema["type"], "object");
+            let properties = &schema["properties"];
+            assert!(
+                properties["replica"]["anyOf"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|variant| variant["$ref"] == "#/$defs/Freshness"),
+                "{}",
+                tool.name
+            );
             if tool.name == "note_list" {
-                assert!(
-                    text.contains("\"paths\"") && text.contains("age_seconds"),
-                    "{text}"
-                );
+                assert_eq!(properties["paths"]["type"], "array");
+                assert_eq!(properties["paths"]["items"]["type"], "string");
+                let freshness = &schema["$defs"]["Freshness"]["properties"];
+                assert!(freshness["age_seconds"].is_object(), "{schema:?}");
             }
-            assert_eq!(schema.get("type").and_then(|t| t.as_str()), Some("object"));
         }
         let read = Read {
             result: Matches::default(),

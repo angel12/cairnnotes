@@ -154,7 +154,7 @@ mod tests {
         // An update whose dependencies are missing holds nothing usable yet.
         let partial = merge(&empty.bytes, &live_delta(&deleted.bytes, &all.bytes)?)?;
         assert!(!live_covers(&partial.bytes, &seed.bytes)?);
-        assert!(live_covers(&empty.bytes, &[]).is_ok());
+        assert!(live_covers(&empty.bytes, &[])?);
         Ok(())
     }
 }

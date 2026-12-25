@@ -219,9 +219,7 @@ struct VaultDisk: Sendable {
         try fm.moveItem(at: url, to: dest)
       }
     }
-    if let coordination { throw coordination }
-    guard let moved else { throw NoteError.unavailable }
-    try moved.get()
+    try NoteFile.coordinated(moved, error: coordination)
   }
 
   func trashed() throws -> [TrashEntry] {
@@ -356,15 +354,13 @@ struct VaultDisk: Sendable {
     adoptLegacyRecovery()
     for folder in Set([state, recovery]) where fm.fileExists(atPath: folder.path) {
       try? Self.excludeFromBackup(folder)
-      guard let items = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
-      else { continue }
       #if os(iOS)
+        guard let items = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        else { continue }
         for item in items {
           try? fm.setAttributes(
             [.protectionKey: FileProtectionType.completeUnlessOpen], ofItemAtPath: item.path)
         }
-      #else
-        _ = items
       #endif
     }
   }
@@ -555,9 +551,7 @@ struct VaultDisk: Sendable {
           try fm.moveItem(at: old, to: new)
         }
       }
-      if let error { throw error }
-      guard let result else { throw NoteError.unavailable }
-      try result.get()
+      try NoteFile.coordinated(result, error: error)
     } catch {
       try? fm.removeItem(at: journal)
       throw error

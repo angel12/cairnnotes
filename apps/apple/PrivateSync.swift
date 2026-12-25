@@ -93,19 +93,10 @@ actor PrivateSync {
     self.key = key
     directory = root.appending(path: share)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-    let outbox = directory.appending(path: "outbox.json")
-    let position = directory.appending(path: "cursor.json")
-    queue =
-      FileManager.default.fileExists(atPath: outbox.path)
-      ? try JSONDecoder().decode([Envelope].self, from: Data(contentsOf: outbox)) : []
-    cursor =
-      FileManager.default.fileExists(atPath: position.path)
-      ? try JSONDecoder().decode(Cursor.self, from: Data(contentsOf: position)) : Cursor()
+    (queue, cursor) = try Self.readState(in: directory)
   }
 
-  /// A different window may have advanced the share since this actor loaded.
-  /// Reject a stale actor before it can replace a newer cursor or queue.
-  func checkOwnership() throws {
+  private static func readState(in directory: URL) throws -> ([Envelope], Cursor) {
     let outbox = directory.appending(path: "outbox.json")
     let position = directory.appending(path: "cursor.json")
     let storedQueue =
@@ -114,6 +105,13 @@ actor PrivateSync {
     let storedCursor =
       FileManager.default.fileExists(atPath: position.path)
       ? try JSONDecoder().decode(Cursor.self, from: Data(contentsOf: position)) : Cursor()
+    return (storedQueue, storedCursor)
+  }
+
+  /// A different window may have advanced the share since this actor loaded.
+  /// Reject a stale actor before it can replace a newer cursor or queue.
+  func checkOwnership() throws {
+    let (storedQueue, storedCursor) = try Self.readState(in: directory)
     guard queue == storedQueue, cursor == storedCursor else { throw SyncFault.historyChanged }
   }
 

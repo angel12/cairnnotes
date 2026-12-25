@@ -4,21 +4,8 @@ import XCTest
 @testable import Cairn
 
 final class InkReaderTests: XCTestCase {
-  private func sample() throws -> Data {
-    let url = try XCTUnwrap(
-      Bundle(for: InkReaderTests.self).url(forResource: "Example", withExtension: "cairnink"))
-    return try Data(contentsOf: url)
-  }
-
-  private func vault() throws -> VaultDisk {
-    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-    addTeardownBlock { try? FileManager.default.removeItem(at: root) }
-    return VaultDisk(root: root, recoveryRoot: root.appending(path: ".state"))
-  }
-
   func testLocationAfterReorder() throws {
-    var document = try InkDocument.read(sample())
+    var document = try InkDocument.read(exampleInk())
     document.pages.insert(
       .init(id: "other", width: 500, height: 500, strokes: [], boxes: [], pins: []), at: 0)
     let expected = InkLocation(page: 1, point: CGPoint(x: 100, y: 45))
@@ -35,7 +22,7 @@ final class InkReaderTests: XCTestCase {
   }
 
   func testRenderOnWorker() async throws {
-    let data = try sample()
+    let data = try exampleInk()
     let image = try await Task.detached {
       _ = try inspectInk(data: data)
       let preview = try InkDocument.read(data).pages[0].preview()
@@ -49,12 +36,12 @@ final class InkReaderTests: XCTestCase {
   }
 
   @MainActor func testLinksFromEditorAndReader() async throws {
-    let disk = try vault()
+    let disk = try temporaryVault()
     let path = "Art/Curve notes.cairnink"
     let source = "Summary.md"
     let body =
       "🏔 [[Art/Curve notes.cairnink#^diagram|graph]] and [spot](Art/Curve%20notes.cairnink#page=p1&x=145&y=100)"
-    let data = try sample()
+    let data = try exampleInk()
     try disk.create(path, data: data)
     try disk.create(source, data: Data(body.utf8))
     let library = Library()
@@ -120,8 +107,8 @@ final class InkReaderTests: XCTestCase {
   }
 
   func testAmbiguityAndUnsupportedFiles() throws {
-    let disk = try vault()
-    let valid = try sample()
+    let disk = try temporaryVault()
+    let valid = try exampleInk()
     try disk.create("A/Demo.cairnink", data: valid)
     try disk.create("B/Demo.cairnink", data: valid)
     try disk.create("Demo.cairnink.md")

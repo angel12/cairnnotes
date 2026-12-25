@@ -818,9 +818,7 @@ actor VaultSync {
     let plan: SyncPlan
     var safe = false
     var moves: [String: String] = [:]
-    if let pending, archive.history.contains(where: { $0.id == pending.target }),
-      applied != pending.target, pending.needsReplay(local)
-    {
+    if let pending, archive.history.contains(where: { $0.id == pending.target }) {
       // A newer remote head must never be overwritten by an old recovery.
       // Keep the journal intact until the user explicitly discards it.
       guard latest == pending.target else {

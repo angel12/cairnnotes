@@ -191,6 +191,10 @@ import Foundation
       try await engine.apply(auto.plan)
       return
     }
+    guard ["sync", "preview", "stale-download", "interrupt-upload", "interrupt-baseline",
+           "interrupt-download", "downgrade"].contains(action) else {
+      fatalError("Unknown vault probe action: \(action)")
+    }
     let preview = try await engine.preview()
     if action == "stale-download" {
       precondition(!preview.plan.uploads && preview.plan.local != preview.plan.output)
