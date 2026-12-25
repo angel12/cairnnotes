@@ -2,6 +2,11 @@
 # Limit pull requests to changes that affect the Apple builds or tests.
 name: Apple
 
+# Only a newer run for the same PR can supersede an in-flight check.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 on:
   push:
     branches: [main]
