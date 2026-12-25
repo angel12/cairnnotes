@@ -827,6 +827,9 @@ actor VaultSync {
         )
       }
       plan = pending.recovery(local)
+      if let prior = archive.history.first(where: { $0.id == applied }) {
+        moves = plan.moves(from: try await archive.paths(in: prior))
+      }
       // A committed upload whose files already match it needs only the baseline.
       safe = applied != nil && plan.finishes(pending)
     } else {
@@ -876,10 +879,7 @@ actor VaultSync {
         // Never publish that as a deletion; ask for review instead.
         deleteMissing: deleteMissing && access != .viewer && inventory.skipped.isEmpty,
         history: history, trashed: actions.0, moved: actions.1)
-      let names = Dictionary(uniqueKeysWithValues: plan.result.map { ($0.fileID, $0.path) })
-      for old in base {
-        if let next = names[old.fileID], old.path != next { moves[old.path] = next }
-      }
+      moves = plan.moves(from: base.lazy.map { ($0.fileID, $0.path) })
       let output = plan.output
       safe =
         applied != nil && !hasPendingWork && plan.warnings.isEmpty

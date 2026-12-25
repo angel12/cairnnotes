@@ -92,6 +92,15 @@ struct SyncPlan: Codable, Sendable {
     removals > min(automaticRemovalLimit, max(1, total / 10))
   }
 
+  func moves(from prior: some Sequence<(UUID, String)>) -> [String: String] {
+    let names = Dictionary(uniqueKeysWithValues: result.map { ($0.fileID, $0.path) })
+    var moves: [String: String] = [:]
+    for (id, path) in prior {
+      if let next = names[id], path != next { moves[path] = next }
+    }
+    return moves
+  }
+
   /// Files this plan moves from the device to Trash. A move keeps its bytes at
   /// the new path and is not counted.
   func removals(moving moves: [String: String]) -> Int {

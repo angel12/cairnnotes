@@ -190,6 +190,10 @@ with tempfile.TemporaryDirectory() as tmp:
         assert (peer/"Vault"/"Note recovered 2.md").read_text() == "after download"
         assert (peer/"Vault"/"New.md").read_text() == "added"
         assert (peer/"Vault"/"Media.bin").read_bytes() == attachment
+        (vault/"New.md").rename(vault/"Journal.md")
+        run(source, code, "interrupt-upload")
+        assert "move New.md -> Journal.md" in run(source, code)
+        assert not journal.exists()
     print("Recovery passed: compact upload and download journals, deferred installs and racing edits")
 
 

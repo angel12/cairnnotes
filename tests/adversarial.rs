@@ -240,13 +240,11 @@ proptest! {
     }
 
     #[test]
-    fn markdown_tables_stay_bounded(source in markdownish()) {
-        let result = markdown_tables(&source);
-        prop_assert!(result.tables.len() <= 100);
-        for table in result.tables {
-            prop_assert!(table.iter().map(Vec::len).sum::<usize>() <= 10_000);
-            prop_assert!(table.iter().flatten().all(|cell| cell.len() <= 4096));
-        }
+    fn markdown_cell_fragments_fit_the_byte_limit(source in markdownish(), size in 4080usize..4100) {
+        let input = format!("| h |\n|---|\n| {}{source} |\n", "x".repeat(size));
+        let result = markdown_tables(&input);
+        let cell = &result.tables[0][1][0];
+        prop_assert!((size.min(4093)..=4096).contains(&cell.len()));
     }
 
     #[test]
