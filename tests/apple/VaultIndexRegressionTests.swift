@@ -12,6 +12,7 @@ final class VaultIndexRegressionTests: XCTestCase {
     for (next, expected) in [
       ("Café 山 & (Rose)! 🌲.md", "[[Café 山 & (Rose)! 🌲#Heading|Alias]]"),
       ("Q&A [2].md", "[[Q&A %5B2%5D#Heading|Alias]]"),
+      ("50% off.md", "[[50% off#Heading|Alias]]"),
       ("A#B.md", "[[A%23B#Heading|Alias]]"),
       ("Literal%20space.md", "[[Literal%2520space#Heading|Alias]]"),
       ("Other#Name.md", "[[Other%23Name#Heading|Alias]]"),

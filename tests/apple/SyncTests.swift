@@ -308,6 +308,17 @@ final class SyncTests: XCTestCase {
     XCTAssertNil(library.syncProgress)
     XCTAssertTrue(library.syncMessage?.hasPrefix("Synced") == true)
     XCTAssertTrue(library.automaticSyncResults[""]?.hasPrefix("Synced") == true)
+    let key = "capture." + VaultDisk(root: vault).state.lastPathComponent
+    defer { UserDefaults.standard.removeObject(forKey: key) }
+    try CaptureSettings(dailyTemplate: "New.md").save(vault)
+    let note = vault.appending(path: "New.md")
+    let moved = vault.appending(path: "Journal.md")
+    try FileManager.default.moveItem(at: note, to: moved)
+    await library.watchShares(vault, once: true)
+    XCTAssertEqual(CaptureSettings.load(vault).dailyTemplate, "Journal.md")
+    try FileManager.default.moveItem(at: moved, to: note)
+    await library.watchShares(vault, once: true)
+    XCTAssertEqual(CaptureSettings.load(vault).dailyTemplate, "New.md")
     let edit = "updated by the editor"
     library.stageDraft(
       DraftPipeline(), disk: VaultDisk(root: vault), path: "New.md", original: added, text: edit

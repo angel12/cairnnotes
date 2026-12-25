@@ -465,8 +465,11 @@ struct VaultIndex {
           name = after.shortest(
             dest, from: nextSource, includeExtension: raw.lowercased().hasSuffix(".md"))
           // Escape syntax without converting readable Unicode into URL bytes.
-          name = name.replacingOccurrences(of: "%", with: "%25")
-            .replacingOccurrences(of: "#", with: "%23")
+          if touchesDrawing || name.contains(where: { "#[]|".contains($0) })
+            || (name.removingPercentEncoding ?? name) != name {
+            name = name.replacingOccurrences(of: "%", with: "%25")
+          }
+          name = name.replacingOccurrences(of: "#", with: "%23")
             .replacingOccurrences(of: "[", with: "%5B")
             .replacingOccurrences(of: "]", with: "%5D")
             .replacingOccurrences(of: "|", with: "%7C")

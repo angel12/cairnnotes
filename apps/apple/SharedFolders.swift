@@ -264,7 +264,9 @@ extension Library {
               root == vault, selection == selectionAtPreview {
               incomingNote = previousIncoming
             }
-            if result == .installed {
+            // Finder renames may already be on disk when we publish them.
+            let refresh = result == .installed || (result == .noLocalWrites && !preview.moves.isEmpty)
+            if refresh {
               if let rename, root == vault, selection == rename.from {
                 renamedNote = rename
               }
@@ -296,7 +298,7 @@ extension Library {
                   snapshot: snapshot)
               }
             }
-            if result == .installed, !once {
+            if refresh, !once {
               try await refreshSyncIndex(vault, account: account)
               break
             }

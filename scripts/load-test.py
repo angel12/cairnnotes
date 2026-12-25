@@ -53,10 +53,13 @@ def op_id(seed, share_index, writer, n):
     return hashlib.sha256(f"id:{seed}:{share_index}:{writer}:{n}".encode()).hexdigest()[:32]
 
 
-def next_id(headers):
+def next_id(headers, visited):
     ident = headers["x-cairn-id"]
     if not ident or not re.fullmatch(r"[0-9a-f]{32}", ident):
         raise ValueError("invalid x-cairn-id")
+    if ident in visited:
+        raise ValueError("repeated cursor")
+    visited.add(ident)
     return ident
 
 
@@ -115,13 +118,13 @@ def run(args, url, shares, metrics_token):
 
     def reader(r):
         share, token = shares[r % len(shares)]
-        cursor = "start"
+        cursor, visited = "start", set()
         while True:
             started = time.perf_counter()
             status, _, headers = call(url, f"/v1/shares/{share}/next/{cursor}", token)
             stats.add("next", time.perf_counter() - started, status)
             if status == 200:
-                cursor = next_id(headers)
+                cursor = next_id(headers, visited)
             elif status == 204:
                 if done.is_set():
                     return
@@ -155,7 +158,7 @@ def run(args, url, shares, metrics_token):
     # Replay every share and compare with what was acknowledged.
     replay_requests = 0
     for share, token in shares:
-        seen, cursor, seqs = set(), "start", []
+        seen, cursor, visited, previous = set(), "start", set(), 0
         while True:
             try:
                 status, body, headers = call(url, f"/v1/shares/{share}/next/{cursor}", token)
@@ -165,16 +168,17 @@ def run(args, url, shares, metrics_token):
                 if status != 200:
                     failures.append(f"replay {share}: {status}")
                     break
-                cursor = next_id(headers)
-                seqs.append(int(headers["x-cairn-sequence"]))
+                cursor = next_id(headers, visited)
+                sequence = int(headers["x-cairn-sequence"])
+                if sequence <= previous:
+                    raise ValueError("sequence not strictly increasing")
+                previous = sequence
                 seen.add((cursor, hashlib.sha256(body).hexdigest()))
             except (OSError, HTTPException, KeyError, TypeError, ValueError) as error:
                 failures.append(f"replay {share}: {type(error).__name__}: {error}")
                 break
         if seen != expected[share]:
             failures.append(f"replay {share}: {len(seen)} ops differ from {len(expected[share])} acknowledged")
-        if seqs != sorted(seqs) or len(set(seqs)) != len(seqs):
-            failures.append(f"replay {share}: sequence not strictly increasing")
 
     appends = stats.latency["append"]
     summary = {

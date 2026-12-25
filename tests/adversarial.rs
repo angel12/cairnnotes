@@ -240,8 +240,13 @@ proptest! {
     }
 
     #[test]
-    fn markdown_tables_survive_arbitrary_input(source in markdownish()) {
-        let _ = markdown_tables(&source);
+    fn markdown_tables_stay_bounded(source in markdownish()) {
+        let result = markdown_tables(&source);
+        prop_assert!(result.tables.len() <= 100);
+        for table in result.tables {
+            prop_assert!(table.iter().map(Vec::len).sum::<usize>() <= 10_000);
+            prop_assert!(table.iter().flatten().all(|cell| cell.len() <= 4096));
+        }
     }
 
     #[test]

@@ -44,7 +44,7 @@ def simulate(failing, *, readers=1, undercount=0):
             raise IncompleteRead(b"partial", 10)
         if not replay and failing == "reader":
             raise TimeoutError("read timed out")
-        if saved and path.endswith("/start"):
+        if saved and (path.endswith("/start") or (failing == "cycle" and requests.count(path) <= 2)):
             headers = {"x-cairn-id": saved["id"], "x-cairn-sequence": "1"}
             if replay and failing == "missing id":
                 del headers["x-cairn-id"]
@@ -68,6 +68,10 @@ outage = simulate("outage")
 assert not outage["ok"]
 for phase in ("writer", "reader", "replay", "/ops/v1/status"):
     assert any(phase in failure and "offline" in failure for failure in outage["failures"])
+
+cycle = simulate("cycle")
+for phase in ("reader", "replay"):
+    assert any(phase in failure and "repeated cursor" in failure for failure in cycle["failures"])
 
 assert simulate(None, readers=0)["ok"]
 for missing in (1, 2):
