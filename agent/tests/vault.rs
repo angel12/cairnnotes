@@ -85,6 +85,73 @@ fn partial_results_and_external_edits() {
     assert_eq!(vault.search("second").unwrap().paths, ["Note.MD"]);
 }
 
+#[test]
+fn oversized_utf8_is_rejected_before_decoding_the_partial_character() {
+    let temp = tempfile::tempdir().unwrap();
+    let vault = Vault::open(temp.path()).unwrap();
+    let mut body = "a".repeat(4 * 1024 * 1024);
+    body.push('🌲');
+    fs::write(temp.path().join("Big.md"), body).unwrap();
+    assert_eq!(
+        vault.read("Big.md").unwrap_err().to_string(),
+        "note exceeds 4 MiB"
+    );
+    fs::write(temp.path().join("Bad.md"), [0xff]).unwrap();
+    assert_eq!(
+        vault.read("Bad.md").unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "requires a case-sensitive temporary volume"
+)]
+fn exact_spelling_wins_over_multiple_folded_matches() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let names = ["Camp.md", "camp.md", "CAMP.md"];
+    for name in names {
+        fs::write(root.join(name), name).unwrap();
+    }
+    let vault = Vault::open(root).unwrap();
+    for name in names {
+        assert_eq!(vault.read(name).unwrap().body, name);
+    }
+    assert!(
+        vault
+            .read("CamP.md")
+            .unwrap_err()
+            .to_string()
+            .contains("several names match")
+    );
+}
+
+#[test]
+fn tiny_pages_preserve_utf8_and_count_markdown_line_endings() {
+    let temp = tempfile::tempdir().unwrap();
+    let vault = Vault::open(temp.path()).unwrap();
+    for ending in ["\n", "\r\n", "\r"] {
+        let prefix = format!("first{ending}second{ending}");
+        fs::write(temp.path().join("Note.md"), format!("{prefix}🌲!")).unwrap();
+        let first = vault.read("Note.md").unwrap().page(0, Some(8)).unwrap();
+        assert_eq!(first.body, format!("first{ending}"));
+        if ending == "\r\n" {
+            let cut = vault.read("Note.md").unwrap().page(0, Some(6)).unwrap();
+            assert_eq!(cut.body, "first");
+        }
+        let page = vault
+            .read("Note.md")
+            .unwrap()
+            .page(prefix.len(), Some(1))
+            .unwrap();
+        assert_eq!(page.body, "🌲");
+        assert_eq!(page.start_line, 3);
+        assert_eq!(page.next_offset, Some(prefix.len() + 4));
+    }
+}
+
 fn cli() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_cairn"));
     command.args(["--vault", ROOT]);
@@ -93,13 +160,8 @@ fn cli() -> Command {
 
 #[test]
 fn cli_json_and_errors() {
-    let output = cli()
-        .args(["search", "SUNRISE", "--json"])
-        .output()
-        .unwrap();
-    assert!(output.status.success());
     assert_eq!(
-        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        cli_json(&mut cli(), &["search", "SUNRISE"]),
         json!({"paths":["Welcome.md"],"warnings":[]})
     );
     let output = cli()
@@ -234,19 +296,11 @@ fn scoped_grant_and_live_revocation() {
 
 #[test]
 fn append_requires_fresh_revision_and_permission() {
-    let temp = tempfile::tempdir().unwrap();
-    let id = uuid::Uuid::new_v4().to_string();
-    let folder = temp.path().join("Agents").join(&id);
-    fs::create_dir_all(&folder).unwrap();
-    let policies = temp.path().join("AgentGrants");
-    fs::create_dir(&policies).unwrap();
-    let root = fs::metadata(ROOT).unwrap();
     let vault = Vault::open(Path::new(ROOT)).unwrap();
     let path = "Welcome.md";
     let note = vault.read(path).unwrap();
     for append in [false, true] {
-        let policy = json!({"id":id,"device":root.dev(),"inode":root.ino(),"create":false,"append":append,"active":true});
-        fs::write(policies.join(&id), policy.to_string()).unwrap();
+        let (_state, folder) = grant_for(Path::new(ROOT), false, append);
         let grant = cairn_agent::Grant::open(&folder, &vault).unwrap();
         assert!(grant.propose(&vault, "New.md", "x", None).is_err());
         assert!(grant.propose(&vault, path, "x", Some("stale")).is_err());
@@ -260,7 +314,7 @@ fn append_requires_fresh_revision_and_permission() {
     }
 }
 
-fn retrieve(command: &mut Command, args: &[&str]) -> Value {
+fn cli_json(command: &mut Command, args: &[&str]) -> Value {
     let result = command.args(args).arg("--json").output().unwrap();
     assert!(
         result.status.success(),
@@ -283,14 +337,20 @@ fn offline_ranked_passages_with_locations_and_limits() {
     fs::write(root.join("Journal.md"), text).unwrap();
     fs::write(root.join("Other.md"), "Sunrise").unwrap();
     fs::write(root.join(".private.md"), "Café at sunrise").unwrap();
-    fs::write(root.join("Bad.md"), [0xff]).unwrap();
+    for i in 0..52 {
+        fs::write(root.join(format!("Bad{i}.md")), [0xff]).unwrap();
+    }
     symlink(root.join("Journal.md"), root.join("Link.md")).unwrap();
-    let result = retrieve(
+    let result = cli_json(
         &mut cli(),
         &["retrieve", "CAFE\u{301} at sunrise", "--limit", "1"],
     );
     assert_eq!(result["mode"], "keyword");
-    assert_eq!(result["warnings"].as_array().unwrap().len(), 1);
+    assert_eq!(result["warnings"].as_array().unwrap().len(), 52);
+    let page = cli_json(&mut cli(), &["search", "sunrise", "--limit", "1"]);
+    let warnings = page["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 51);
+    assert_eq!(warnings[50], "and 2 more warnings");
     let hits = result["hits"].as_array().unwrap();
     assert_eq!(hits.len(), 1);
     let hit = &hits[0];
@@ -299,16 +359,17 @@ fn offline_ranked_passages_with_locations_and_limits() {
     assert_eq!(hit["end_line"], 6);
     assert_eq!(hit["heading"], "Breakfast");
     assert_eq!(hit["excerpt"], "Café at sunrise.\r\nPack bags.");
+    assert!(hit["revision"].as_str().is_some_and(|s| !s.is_empty()));
     assert_eq!(
         hit["revision"],
-        retrieve(&mut cli(), &["read", "Journal.md"])["revision"]
+        cli_json(&mut cli(), &["read", "Journal.md"])["revision"]
     );
     assert_eq!(
-        retrieve(&mut cli(), &["retrieve", "Finish packing"])["hits"][0]["heading"],
+        cli_json(&mut cli(), &["retrieve", "Finish packing"])["hits"][0]["heading"],
         "Breakfast"
     );
     assert_eq!(
-        retrieve(&mut cli(), &["related", "Journal.md"])["hits"][0]["path"],
+        cli_json(&mut cli(), &["related", "Journal.md"])["hits"][0]["path"],
         "Other.md"
     );
     for args in [
@@ -325,7 +386,7 @@ fn offline_ranked_passages_with_locations_and_limits() {
         format!("{} banana 🍌", "🌲".repeat(600)),
     )
     .unwrap();
-    let long = retrieve(&mut cli(), &["retrieve", "banana"]);
+    let long = cli_json(&mut cli(), &["retrieve", "banana"]);
     assert_eq!(long["hits"][0]["start_line"], 1);
     assert!(long["hits"][0]["excerpt"].as_str().unwrap().contains("🍌"));
     assert_eq!(fs::read_to_string(root.join("Journal.md")).unwrap(), text);
@@ -479,6 +540,7 @@ fn requested_paths_resolve_to_the_listed_spelling() {
 fn names_with_invisible_characters_are_neither_listed_nor_proposed() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
+    fs::create_dir(root.join("Plain")).unwrap();
     let family = "👨\u{200D}👩\u{200D}👧.md";
     let persian = "می\u{200C}خواهم.md";
     let heart = "\u{2764}\u{FE0F}\u{200D}\u{1F525}.md";
@@ -504,12 +566,7 @@ fn names_with_invisible_characters_are_neither_listed_nor_proposed() {
     expected.sort();
     assert_eq!(listed.paths, expected);
     assert_eq!(listed.warnings.len(), 6, "{:?}", listed.warnings);
-    assert!(
-        listed
-            .warnings
-            .iter()
-            .all(|w| w.is_ascii() || !w.contains('\u{202E}'))
-    );
+    assert!(listed.warnings.iter().all(|w| !w.contains('\u{202E}')));
     for path in [
         "\u{200C}.trash/a.md",
         "\u{FEFF}.trash/a.md",
@@ -637,6 +694,7 @@ fn backlinks_match_resolving_against_every_path() {
     }
     let vault = Vault::open(root).unwrap();
     let paths = vault.list().unwrap().paths;
+    assert_eq!(paths.len(), notes.len());
     for target in &paths {
         let expected: Vec<_> = notes
             .iter()
@@ -735,26 +793,13 @@ fn list_tools_and_reads_are_paged() {
             assert_eq!(send(call(12, "note_read", arguments))["isError"], true);
         }
     });
-    let output = cli()
-        .args(["list", "--limit", "2", "--json"])
-        .output()
-        .unwrap();
-    let page: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let page = cli_json(&mut cli(), &["list", "--limit", "2"]);
     assert_eq!(page["next_offset"], 2);
     assert_eq!(page["paths"].as_array().unwrap().len(), 2);
-    let output = cli()
-        .args([
-            "read",
-            "Welcome.md",
-            "--offset",
-            "4",
-            "--limit",
-            "3",
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    let page: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let page = cli_json(
+        &mut cli(),
+        &["read", "Welcome.md", "--offset", "4", "--limit", "3"],
+    );
     assert_eq!(page["body"], "tag");
     assert_eq!(page["next_offset"], 7);
 }

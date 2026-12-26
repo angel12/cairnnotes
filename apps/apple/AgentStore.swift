@@ -257,10 +257,6 @@
       }.sorted { $0.date > $1.date }
     }
 
-    private func hash(_ data: Data) -> String {
-      SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-    }
-
     enum Decision { case approve, reject, undo, reconcile }
 
     func decide(_ reviewed: AgentEntry, _ decision: Decision) throws {
@@ -317,7 +313,7 @@
         else { throw NoteError.unsafePath }
         bytes = try file.read()
       }
-      let digest = bytes.map(hash)
+      let digest = bytes.map(VaultDisk.digest)
       switch (decision, request.phase) {
       case (.approve, .pending):
         guard grant.active else { throw VaultIssue("Agent access has been revoked.") }
@@ -330,7 +326,7 @@
         let after = (bytes ?? Data()) + suffix
         guard after.count <= limit, String(data: after, encoding: .utf8) != nil
         else { throw VaultIssue("Result must be UTF-8 Markdown up to 4 MiB.") }
-        request.resultHash = hash(after)
+        request.resultHash = VaultDisk.digest(after)
         try save(.applying)
         do {
           if let bytes {
@@ -344,10 +340,10 @@
         }
         try save(.applied)
       case (.undo, .applied):
-        guard let bytes, hash(bytes) == request.resultHash, bytes.suffix(suffix.count) == suffix
+        guard let bytes, digest == request.resultHash, bytes.suffix(suffix.count) == suffix
         else { throw NoteError.changed }
         let original = Data(bytes.dropLast(suffix.count))
-        guard request.operation == .create ? original.isEmpty : hash(original) == request.revision
+        guard request.operation == .create ? original.isEmpty : VaultDisk.digest(original) == request.revision
         else { throw NoteError.changed }
         try save(.undoing)
         do {

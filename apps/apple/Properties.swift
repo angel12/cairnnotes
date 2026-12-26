@@ -22,7 +22,6 @@ struct Properties: Identifiable {
     }
 
     func encoded() throws -> String {
-      try validateKey()
       let encoder = JSONEncoder()
       encoder.outputFormatting = .withoutEscapingSlashes
       let encoded: String

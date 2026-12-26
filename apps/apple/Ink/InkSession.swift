@@ -390,13 +390,11 @@ private final class InkCheckpoint: @unchecked Sendable {
       issue = error.localizedDescription
       return false
     }
-    var added: ArraySlice<InkDocument.Stroke> = []
+    var added: [InkDocument.Stroke] = []
     if let together {
       do {
-        try together.contributions.record(
+        added = try together.contributions.record(
           from: current.document, to: candidate.document, index: current.index)
-        added = candidate.document.pages[current.index].strokes
-          .dropFirst(current.page.strokes.count)
       } catch {
         issue =
           "Draw together supports new pen and marker strokes. Use Undo to remove your own strokes."
@@ -408,9 +406,7 @@ private final class InkCheckpoint: @unchecked Sendable {
     if undoStack.count > 50 { undoStack.removeFirst() }
     redoStack.removeAll()
     current = candidate
-    if let together, !added.isEmpty {
-      together.presence.share(Array(added), page: current.page.id)
-    }
+    together?.presence.share(added, page: current.page.id)
     changed(resetCanvas)
     return true
   }
@@ -590,15 +586,7 @@ private final class InkCheckpoint: @unchecked Sendable {
     pending = Task { [weak self] in
       do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
       guard let self, self.revision == token else { return }
-      let checkpoint = self.checkpoint()
-      let error: String? = await withCheckedContinuation { continuation in
-        self.queue.async {
-          do {
-            try checkpoint()
-            continuation.resume(returning: nil)
-          } catch { continuation.resume(returning: error.localizedDescription) }
-        }
-      }
+      let error = await self.runCheckpoint()
       guard token == self.revision else { return }
       if error == nil {
         self.pending = nil
@@ -625,15 +613,9 @@ private final class InkCheckpoint: @unchecked Sendable {
     }
   }
 
-  // Enqueue immediately on the same serial queue as save and discard.
-  // A later edit wins over stale status updates from this snapshot.
-  func flushOnInactive() async {
-    guard dirty, !saving, protectedID != contentID || !checkpointCache.isKept(disk, path: path)
-    else { return }
-    cancel()
-    let token = revision
+  private func runCheckpoint() async -> String? {
     let work = checkpoint()
-    let failure: String? = await withCheckedContinuation { continuation in
+    return await withCheckedContinuation { continuation in
       queue.async {
         do {
           try work()
@@ -641,6 +623,16 @@ private final class InkCheckpoint: @unchecked Sendable {
         } catch { continuation.resume(returning: error.localizedDescription) }
       }
     }
+  }
+
+  // Enqueue immediately on the same serial queue as save and discard.
+  // A later edit wins over stale status updates from this snapshot.
+  func flushOnInactive() async {
+    guard dirty, !saving, protectedID != contentID || !checkpointCache.isKept(disk, path: path)
+    else { return }
+    cancel()
+    let token = revision
+    let failure = await runCheckpoint()
     guard revision == token else { return }
     if let failure {
       status = "Draft unavailable · " + failure
@@ -799,8 +791,8 @@ extension InkSession {
   private func stepTogether(_ shared: InkTogether, redo: Bool) {
     guard !saving, !closingTogether, gestureStart == nil else { return }
     var next = shared.contributions
-    guard let page = next.step(redo: redo),
-      let index = current.document.pages.firstIndex(where: { $0.id == page })
+    guard let group = next.step(redo: redo),
+      let index = current.document.pages.firstIndex(where: { $0.id == group.page })
     else { return }
     do {
       let result = try next.applying(to: current.document)
@@ -817,7 +809,8 @@ extension InkSession {
       shared.contributions = next
       current = State(document: result, index: index)
       shared.presence.reconcile(
-        current: result, installed: shared.installed.document, version: shared.installed.version)
+        current: result, installed: shared.installed.document, version: shared.installed.version,
+        restored: redo ? group : nil)
       changed(true, protected: protectNow)
     } catch { issue = error.localizedDescription }
   }

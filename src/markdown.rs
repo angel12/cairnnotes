@@ -1,5 +1,5 @@
 //! Markdown styling with original source offsets for native text systems.
-use pulldown_cmark::{Event, LinkType, Options, Parser, Tag};
+use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
 use std::ops::Range;
 
 /// Overlapping styles are applied from outermost to innermost.
@@ -76,10 +76,23 @@ pub fn markdown_spans(source: &str) -> Vec<MarkdownSpan> {
         }
     };
     let mut literal_end = 0;
+    let mut inline_ends = Vec::new();
+    let mut previous_end = 0;
     for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
         let raw = &source[range.clone()];
         let (start, end) = (range.start, range.end);
+        // The last child covers the end of the label, including any nested
+        // image or code span. An empty link follows its own full start range.
+        let label_end = std::mem::replace(&mut previous_end, end);
         let (style, edge) = match event {
+            Event::End(TagEnd::Link) if inline_ends.last() == Some(&end) => {
+                inline_ends.pop();
+                if let Some(offset) = source.get(label_end..end).and_then(|tail| tail.find("](")) {
+                    emit(start..start + 1, Style::Delimiter);
+                    emit(label_end + offset..end, Style::Delimiter);
+                }
+                continue;
+            }
             Event::Start(Tag::Heading { level, .. }) => {
                 emit(range, Style::Heading { level: level as u8 });
                 let prefix = raw.len() - raw.trim_start_matches('#').len();
@@ -155,7 +168,10 @@ pub fn markdown_spans(source: &str) -> Vec<MarkdownSpan> {
                         };
                         Some(first..raw.len() - 2)
                     }
-                    LinkType::Inline => raw.find("](").map(|i| 1..i),
+                    LinkType::Inline => {
+                        inline_ends.push(end);
+                        None
+                    }
                     LinkType::Autolink | LinkType::Email => Some(1..raw.len() - 1),
                     _ => None,
                 };
@@ -197,9 +213,6 @@ const MAX_CELL_BYTES: usize = 4_096;
 /// ellipsis inside the limit. Returns whether anything was cut.
 fn push_bounded(cell: &mut String, text: &str) -> bool {
     const MORE: char = '…';
-    if cell.ends_with(MORE) && cell.len() + text.len() > MAX_CELL_BYTES {
-        return !text.is_empty();
-    }
     if cell.len() + text.len() <= MAX_CELL_BYTES {
         cell.push_str(text);
         return false;
@@ -285,7 +298,6 @@ fn table_budget_prefix(source: &str) -> usize {
 /// total cells read and cell length are all capped; a notice reports each cut.
 #[uniffi::export]
 pub fn markdown_tables(source: &str) -> MarkdownTables {
-    use pulldown_cmark::TagEnd;
     let options = Options::ENABLE_TABLES | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
     let mut result = MarkdownTables::default();
     let readable = table_budget_prefix(source);
@@ -297,6 +309,7 @@ pub fn markdown_tables(source: &str) -> MarkdownTables {
     let mut events = 0;
     let mut truncated = false;
     let mut clipped = false;
+    let mut cell_clipped = false;
     let mut skipped = 0;
     let mut finish = |rows: Vec<Vec<String>>, truncated: bool, result: &mut MarkdownTables| {
         if result.tables.len() >= MAX_TABLES {
@@ -332,10 +345,12 @@ pub fn markdown_tables(source: &str) -> MarkdownTables {
                     break;
                 }
                 cell = Some(String::new());
+                cell_clipped = false;
             }
             Event::Text(text) | Event::Code(text) => {
-                if let Some(value) = cell.as_mut() {
-                    clipped |= push_bounded(value, &text);
+                if !cell_clipped && let Some(value) = cell.as_mut() {
+                    cell_clipped = push_bounded(value, &text);
+                    clipped |= cell_clipped;
                 }
             }
             Event::End(TagEnd::TableCell) => row.push(cell.take().unwrap_or_default()),

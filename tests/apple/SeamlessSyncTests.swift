@@ -15,6 +15,7 @@ final class SeamlessSyncTests: XCTestCase {
       base: [note("field")], remote: [remote],
       local: [file: local.bytes], parent: UUID(), deleteMissing: false)
     let copy = try XCTUnwrap(plan.conflicts?[file])
+    XCTAssertEqual(plan.output.count, 2)
     XCTAssertEqual(plan.output[file], remote.bytes)
     XCTAssertEqual(plan.output[copy], local.bytes)
     let choice = plan.choosingLocal([file])

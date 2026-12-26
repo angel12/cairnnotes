@@ -26,6 +26,7 @@ struct WorkspaceSettings: Codable {
       + ((try? SyncIdentity.account(root)) ?? VaultDisk(root: root).state.lastPathComponent)
   }
   static func moved(_ plan: MovePlan, root: URL) {
+    CaptureSettings.moved([plan.from: plan.to], root: root)
     let storageKey = key(root)
     guard let data = UserDefaults.standard.data(forKey: storageKey),
       var settings = try? JSONDecoder().decode(Self.self, from: data)

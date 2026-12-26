@@ -116,7 +116,6 @@ final class NativeTests: XCTestCase {
     let text = String(repeating: "## Café 🏔️\r\nA [[link]] and **bold**.\r\n", count: 5000)
     let range = (text as NSString).range(of: "Café", options: .backwards)
     let expected = (text as NSString).replacingCharacters(in: range, with: "東京🌲")
-    let start = Date()
     let view = SourceEditor.makeSource()
     #if os(macOS)
       let window = NSWindow(
@@ -172,7 +171,6 @@ final class NativeTests: XCTestCase {
       XCTAssertFalse(undo.canRedo)
       XCTAssertEqual(view.text, "remote")
     #endif
-    print("Native text test, \(text.utf8.count) bytes, \(Date().timeIntervalSince(start)) seconds")
   }
 }
 
@@ -237,11 +235,9 @@ final class NativeTests: XCTestCase {
       window.addSubview(editor)
       defer { editor.removeFromSuperview() }
       editor.becomeFirstResponder()
-      // UITextInput's phrase API is optional. UIKit otherwise inserts the best transcript.
       let input: UITextInput = editor
-      let phrase = TestPhrase()
-      if input.insertDictationResult?([phrase]) == nil {
-        input.insertText(phrase.text)
+      guard input.insertDictationResult?([TestPhrase()]) != nil else {
+        throw XCTSkip("This text input does not support dictation phrases")
       }
       XCTAssertEqual(editor.text, "Trail journal")
     }

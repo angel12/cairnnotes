@@ -49,16 +49,7 @@ impl Fixture {
     }
 
     fn router(&self) -> Router {
-        let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(
-            "CREATE TABLE ops (
-              share TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL,
-              envelope BLOB NOT NULL, PRIMARY KEY(share,seq), UNIQUE(share,id)
-            ) STRICT;",
-        )
-        .unwrap();
-        initialize(&db).unwrap();
-        router(Arc::new(Server::new(self.grants(), db)))
+        router(Arc::new(Server::new(self.grants(), database())))
     }
 }
 
@@ -581,15 +572,8 @@ async fn stale_epoch_is_hidden_from_unauthorized_callers() {
     }
 }
 
-fn database() -> Connection {
+pub(crate) fn database() -> Connection {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(
-        "CREATE TABLE ops (
-          share TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL,
-          envelope BLOB NOT NULL, PRIMARY KEY(share,seq), UNIQUE(share,id)
-        ) STRICT;",
-    )
-    .unwrap();
     initialize(&db).unwrap();
     db
 }
@@ -995,11 +979,6 @@ fn busy_databases_answer_503_during_authorization() {
     let path = std::env::temp_dir().join(format!("cairn-busy-{}.sqlite", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let db = Connection::open(&path).unwrap();
-    db.execute_batch(
-        "CREATE TABLE ops (share TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL,
-           envelope BLOB NOT NULL, PRIMARY KEY(share,seq), UNIQUE(share,id)) STRICT;",
-    )
-    .unwrap();
     initialize(&db).unwrap();
     // Another connection holds an exclusive lock, as a long administrator write would.
     let other = Connection::open(&path).unwrap();
@@ -1204,9 +1183,7 @@ async fn upload_bounds_and_epoch_apply_to_every_frame() {
 #[tokio::test]
 async fn temporary_ink_is_private_ordered_and_never_appended() {
     let fixture = Fixture::new(&standard());
-    let db = Connection::open_in_memory().unwrap();
-    initialize(&db).unwrap();
-    let server = Arc::new(Server::new(fixture.grants(), db));
+    let server = Arc::new(Server::new(fixture.grants(), database()));
     let app = router(server.clone());
     let room = hash("ink");
     let path = format!("/v1/shares/{SHARE}/live/{room}/ink");

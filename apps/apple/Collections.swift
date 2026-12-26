@@ -15,7 +15,9 @@ enum CollectionFile: String, CaseIterable {
     let suffix = "." + rawValue
     let path = trimmed.lowercased().hasSuffix(suffix) ? trimmed : trimmed + suffix
     try VaultDisk(root: root).installNew(path, data: Data(seed.utf8))
-    return path
+    // Resolve the stored spelling of existing parents on case-insensitive volumes.
+    let stored = root.appending(path: path).resolvingSymlinksInPath()
+    return stored.pathComponents.suffix(path.split(separator: "/").count).joined(separator: "/")
   }
 }
 

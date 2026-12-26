@@ -1,60 +1,19 @@
 """Encrypted live rooms against a real SQLite server: ordering, retries, presence and access."""
-import base64
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
-import hashlib
+from functools import partial
 import json
-import os
 from pathlib import Path
 import secrets
-import subprocess
 import tempfile
 import time
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+
+from admin_retention import b64, call as server_call, digest, grant, server
 
 share, other, group = (secrets.token_hex(16) for _ in range(3))
 writer, reader, second, owner = (secrets.token_hex(32) for _ in range(4))
 room, room2 = secrets.token_hex(32), secrets.token_hex(32)
 
-
-os.umask(0o077)
-
-def digest(token):
-    return hashlib.sha256(token.encode()).hexdigest()
-
-
-def b64(raw):
-    return base64.b64encode(raw).decode()
-
-
-def grant(share, token, write, **extra):
-    return dict(share=share, token_hash=digest(token), write=write, **extra)
-
-
-@contextmanager
-def server(db, grants):
-    with subprocess.Popen(["target/debug/cairn-server", db, grants], text=True,
-                          env=dict(os.environ, CAIRN_PORT="0"), stdout=subprocess.PIPE) as proc:
-        try:
-            url = proc.stdout.readline().strip()
-            assert url.startswith("http://127.0.0.1:")
-            yield url
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-
-
-def call(url, path, token, body=None, method=None, headers=None):
-    req = Request(url + path, data=body, method=method or ("GET" if body is None else "PUT"),
-                  headers={"Authorization": f"Bearer {token}"} if token else {})
-    for name, value in (headers or {}).items():
-        req.add_header(name, value)
-    try:
-        with urlopen(req, timeout=5) as response:
-            return response.status, response.read(), response.headers
-    except HTTPError as error:
-        return error.code, error.read(), error.headers
+call = partial(server_call, timeout=5)
 
 
 class Room:

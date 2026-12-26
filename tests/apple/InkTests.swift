@@ -26,9 +26,7 @@ final class InkTests: XCTestCase {
   #endif
 
   func testMacFixture() throws {
-    let url = try XCTUnwrap(
-      Bundle(for: InkTests.self).url(forResource: "Example", withExtension: "cairnink"))
-    let document = try InkDocument.read(Data(contentsOf: url))
+    let document = try InkDocument.read(exampleInk())
     let page = try XCTUnwrap(document.pages.first)
     XCTAssertEqual(page.boxes.first?.text, "Slope Δy / Δx")
     XCTAssertEqual(page.pins.first?.id, "diagram")

@@ -42,10 +42,6 @@ struct SavedPair: Codable, Equatable, Sendable {
     }
   }
 
-  private static func query(_ root: URL) throws -> [String: Any] {
-    query(account: try SyncIdentity.account(root))
-  }
-
   private static func query(account: String) -> [String: Any] {
     [
       kSecClass as String: kSecClassGenericPassword,
@@ -235,7 +231,7 @@ struct SavedPair: Codable, Equatable, Sendable {
     }
     try validate(root, entries: entries)
     try updateScopes(root, entries)
-    var attributes = try query(root)
+    var attributes = query(account: try SyncIdentity.account(root))
     let status: OSStatus
     if entries.isEmpty {
       status = SecItemDelete(attributes as CFDictionary)
@@ -824,14 +820,14 @@ struct SyncSettings: View {
   }
 
   private func apply() {
-    guard let engine, let selected else { return }
+    guard let engine, let preview, let selected else { return }
     perform("Syncing…") {
       guard let saved, try SavedPair.read(root).contains(saved) else {
         throw VaultIssue("Connection changed. Reopen sync.")
       }
       try saved.checkFolder(root)
       try await engine.apply(selected)
-      library.didInstallSync(root)
+      library.didInstallSync(root, folder: saved.folder, preview: preview, applied: selected)
       library.busy = false
       library.action = nil
       library.syncNeedsAttention = false

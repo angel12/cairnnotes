@@ -14,17 +14,14 @@ struct Document {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Page {
     id: String,
     width: f64,
     height: f64,
-    #[serde(rename = "paperTemplate")]
     paper_template: Option<String>,
-    #[serde(rename = "infiniteCanvas")]
     infinite_canvas: Option<bool>,
-    #[serde(rename = "canvasLeft")]
     canvas_left: Option<f64>,
-    #[serde(rename = "canvasTop")]
     canvas_top: Option<f64>,
     boxes: Vec<TextBox>,
     pins: Vec<Pin>,
@@ -286,7 +283,8 @@ fn inspect(data: &[u8]) -> Result<String, Failure> {
 
 // Only the owning elements have stable IDs. Keep opaque fields as raw JSON,
 // including arbitrary-precision numbers. Never match elements by array position.
-type Object<'a> = BTreeMap<&'a str, &'a RawValue>;
+// JSON keys can require unescaping, so only the raw values may borrow the input.
+type Object<'a> = BTreeMap<String, &'a RawValue>;
 
 fn parse<'a, T: Deserialize<'a>>(input: &'a RawValue) -> Result<T, Failure> {
     serde_json::from_str(input.get()).map_err(|_| invalid("Malformed drawing element"))
@@ -337,7 +335,7 @@ fn merge_elements(old: &RawValue, new: &RawValue, kind: &str) -> Result<Box<RawV
         }
         original.extend(item);
         for (field, value) in &replacements {
-            original.insert(field, value);
+            original.insert((*field).into(), value);
         }
         result.push(raw(original)?);
     }
@@ -371,21 +369,21 @@ pub fn rewrite_ink_labels(
                     return Err(invalid("Expected Markdown label"));
                 }
                 let value = raw(text)?;
-                item.insert("text", &value);
+                item.insert("text".into(), &value);
                 boxes.push(raw(item)?);
             } else {
                 boxes.push(raw(item)?);
             }
         }
         let labels = raw(boxes)?;
-        page.insert("boxes", &labels);
+        page.insert("boxes".into(), &labels);
         pages.push(raw(page)?);
     }
     if !replacements.is_empty() {
         return Err(invalid("Missing Markdown label"));
     }
     let updated = raw(pages)?;
-    root.insert("pages", &updated);
+    root.insert("pages".into(), &updated);
     let bytes = serde_json::to_vec(&root).map_err(|_| malformed())?;
     inspect(&bytes)?;
     Ok(bytes)
@@ -408,7 +406,7 @@ pub fn write_ink(original: Vec<u8>, edited: Vec<u8>) -> Result<Vec<u8>, Failure>
     let next: Object = parse(&changes)?;
     let pages = merge_elements(fields["pages"], next["pages"], "pages")?;
     fields.extend(next);
-    fields.insert("pages", &pages);
+    fields.insert("pages".into(), &pages);
     let bytes = serde_json::to_vec(&fields).map_err(|_| invalid("Cannot encode drawing"))?;
     inspect(&bytes)?;
     Ok(bytes)
@@ -432,7 +430,7 @@ pub fn merge_ink(base: Vec<u8>, local: Vec<u8>, remote: Vec<u8>) -> Option<Vec<u
     }
     // Never discard changes to unknown document metadata.
     let mut result = merge_fields(&roots)?;
-    result.insert("pages", &pages);
+    result.insert("pages".into(), &pages);
     let bytes = serde_json::to_vec(&result).ok()?;
     inspect(&bytes).ok()?;
     Some(bytes)
@@ -495,8 +493,7 @@ fn merge_fields<'a>(items: &[Object<'a>]) -> Option<Object<'a>> {
         return None;
     };
     let mut merged = Object::new();
-    let keys: std::collections::BTreeSet<_> =
-        items.iter().flat_map(|m| m.keys().copied()).collect();
+    let keys: std::collections::BTreeSet<_> = items.iter().flat_map(|m| m.keys()).collect();
     for key in keys {
         let [a, b, c] = [base, local, remote].map(|m| m.get(key).copied());
         let same = |x: Option<&RawValue>, y: Option<&RawValue>| match (x, y) {
@@ -514,10 +511,62 @@ fn merge_fields<'a>(items: &[Object<'a>]) -> Option<Object<'a>> {
             return None;
         };
         if let Some(v) = value {
-            merged.insert(key, v);
+            merged.insert(key.clone(), v);
         }
     }
     Some(merged)
+}
+
+fn merge_page(mut fields: [Object; 3]) -> Option<Box<RawValue>> {
+    let mut replacements = BTreeMap::new();
+    // Origin and size are a single interval. Equal widths can represent
+    // opposite expansions, in which case taking just one clips the other.
+    for (origin, size) in [("canvasLeft", "width"), ("canvasTop", "height")] {
+        let interval = |page: &Object| {
+            let start = match page.get(origin) {
+                Some(value) => parse::<Option<f64>>(value).ok()?.unwrap_or_default(),
+                None => 0.,
+            };
+            Some((start, start + parse::<f64>(page[size]).ok()?))
+        };
+        let [base, left, right] = fields.each_ref().map(interval);
+        let (base, left, right) = (base?, left?, right?);
+        if left == base || right == base || left == right {
+            // Missing, null and explicit zero denote the same origin.
+            for (page, interval) in fields.iter_mut().zip([base, left, right]) {
+                if interval.0 == 0. {
+                    page.remove(origin);
+                }
+            }
+            continue;
+        }
+        // Only growing canvases can be safely combined. A resize that
+        // excludes part of the old page still needs a recovery copy.
+        if fields[1..]
+            .iter()
+            .any(|p| p.get("infiniteCanvas").map(|v| v.get()) != Some("true"))
+            || left.0.max(right.0) > base.0
+            || left.1.min(right.1) < base.1
+        {
+            return None;
+        }
+        let start = left.0.min(right.0);
+        replacements.insert(origin, raw(start).ok()?);
+        replacements.insert(size, raw(left.1.max(right.1) - start).ok()?);
+    }
+    for key in ["strokes", "boxes", "pins"] {
+        replacements.insert(key, merge_list(fields.each_ref().map(|f| f[key]), key)?);
+    }
+    for key in replacements.keys() {
+        for field in &mut fields {
+            field.remove(*key);
+        }
+    }
+    let mut page = merge_fields(&fields)?;
+    for (key, value) in &replacements {
+        page.insert((*key).into(), value);
+    }
+    raw(page).ok()
 }
 
 fn merge_list(inputs: [&RawValue; 3], kind: &str) -> Option<Box<RawValue>> {
@@ -571,19 +620,11 @@ fn merge_list(inputs: [&RawValue; 3], kind: &str) -> Option<Box<RawValue>> {
         } else if left.is_some_and(|l| same_fields(original, l, 0)) {
             right
         } else if kind == "pages" {
-            let mut fields = [original.clone(), left?.clone(), right?.clone()];
-            let mut lists = BTreeMap::new();
-            for key in ["strokes", "boxes", "pins"] {
-                lists.insert(key, merge_list(fields.each_ref().map(|f| f[key]), key)?);
-                for field in &mut fields {
-                    field.remove(key);
-                }
-            }
-            let mut page = merge_fields(&fields)?;
-            for (key, list) in &lists {
-                page.insert(key, list);
-            }
-            result.push(raw(page).ok()?);
+            result.push(merge_page([
+                original.clone(),
+                left?.clone(),
+                right?.clone(),
+            ])?);
             continue;
         } else {
             return None;
@@ -734,6 +775,81 @@ mod tests {
             })
         };
         assert!(merge_ink(SAMPLE.to_vec(), add(1), add(2)).is_none());
+    }
+
+    #[test]
+    fn opposite_expansions_keep_both_strokes_on_the_page() {
+        let expand = |start: i32, extent: i32, id: &str, position: i32| {
+            page_edit(|p| {
+                p["infiniteCanvas"] = json!(true);
+                p["canvasLeft"] = json!(start);
+                p["canvasTop"] = json!(start);
+                p["width"] = json!(extent);
+                p["height"] = json!(extent);
+                let mut stroke = p["strokes"][0].clone();
+                stroke["id"] = json!(id);
+                for point in stroke["points"].as_array_mut().unwrap() {
+                    point["x"] = json!(position);
+                    point["y"] = json!(position);
+                }
+                p["strokes"].as_array_mut().unwrap().push(stroke);
+            })
+        };
+        let base = page_edit(|p| {
+            p["infiniteCanvas"] = json!(true);
+            p["width"] = json!(500);
+            p["height"] = json!(500);
+        });
+        let a = expand(-100, 600, "northwest", -50);
+        let local = expand(0, 500, "interior", 100);
+        let joined = merge_ink(base.clone(), local.clone(), a.clone()).unwrap();
+        assert_eq!(merge_ink(base.clone(), a.clone(), local).unwrap(), joined);
+        let doc: Document = serde_json::from_slice(&joined).unwrap();
+        assert_eq!(doc.pages[0].canvas_left, Some(-100.));
+        assert_eq!(doc.pages[0].strokes.len(), 5);
+        let b = expand(0, 600, "southeast", 550);
+        let merged = merge_ink(base.clone(), a.clone(), b.clone()).unwrap();
+        assert_eq!(merge_ink(base.clone(), b.clone(), a).unwrap(), merged);
+        let doc: Document = serde_json::from_slice(&merged).unwrap();
+        let page = &doc.pages[0];
+        assert_eq!(
+            (page.canvas_left, page.canvas_top),
+            (Some(-100.), Some(-100.))
+        );
+        assert_eq!((page.width, page.height), (700., 700.));
+        assert_eq!(page.strokes.len(), 5);
+        for id in ["northwest", "southeast"] {
+            assert!(page.strokes.iter().any(|s| s.id == id));
+        }
+        assert!(merge_ink(base, expand(-100, 550, "shrink", -50), b).is_none());
+    }
+
+    #[test]
+    fn escaped_extension_keys_survive_edits_and_merges() {
+        let original = std::str::from_utf8(SAMPLE)
+            .unwrap()
+            .replace(
+                r#""format":"#,
+                r#""na\u00efve":123456789012345678901234,"format":"#,
+            )
+            .replace(r#""id":"s0""#, r#""id":"s0","a\"b":true"#)
+            .into_bytes();
+        let edit = page_edit(|p| p["boxes"][0]["text"] = json!("Updated"));
+        let written = write_ink(original.clone(), edit).unwrap();
+        let other = write_ink(
+            original.clone(),
+            page_edit(|p| p["pins"][0]["x"] = json!(42)),
+        )
+        .unwrap();
+        let merged = merge_ink(original, written.clone(), other).unwrap();
+        for (bytes, pin_x) in [(written, 100), (merged, 42)] {
+            let doc: Object = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(doc["naïve"].get(), "123456789012345678901234");
+            let page: Value = serde_json::from_str(doc["pages"].get()).unwrap();
+            assert_eq!(page[0]["strokes"][0]["a\"b"], true);
+            assert_eq!(page[0]["pins"][0]["x"], pin_x);
+            assert_eq!(inspect(&bytes).unwrap(), "Updated");
+        }
     }
 
     #[test]

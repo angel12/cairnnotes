@@ -10,7 +10,7 @@ use axum::{
     http::HeaderMap,
     response::{IntoResponse, Response},
 };
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{TransactionBehavior, params};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -37,23 +37,10 @@ pub async fn retire(
             if storage::room_pruned(&tx, &share, &room)? {
                 return Ok(Status::GONE.into_response());
             }
-            let head: i64 = tx.query_row(
-                "SELECT COALESCE(MAX(seq),0) FROM live_ops_v1 WHERE share=?1 AND room=?2",
-                params![share, room],
-                |r| r.get(0),
-            )?;
-            if head != request.head {
+            if crate::live::head(&tx, &share, &room)? != request.head {
                 return Ok(Status::PRECONDITION_FAILED.into_response());
             }
-            let published = tx
-                .query_row(
-                    "SELECT 1 FROM ops WHERE share=?1 AND id=?2",
-                    params![share, request.snapshot],
-                    |_| Ok(()),
-                )
-                .optional()?
-                .is_some();
-            if !published {
+            if !crate::operation_exists(&tx, &share, &request.snapshot)? {
                 return Ok(Status::CONFLICT.into_response());
             }
             // A replay keeps the original time so the grace period cannot be extended

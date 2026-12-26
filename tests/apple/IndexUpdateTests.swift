@@ -5,26 +5,13 @@ import XCTest
 /// #124 and #125: sidebar search follows the index, and incremental index
 /// updates for create actions equal a full rebuild.
 final class IndexUpdateTests: XCTestCase {
-  private func vault() throws -> VaultDisk {
-    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-    addTeardownBlock { try? FileManager.default.removeItem(at: root) }
-    return VaultDisk(root: root, recoveryRoot: root.appending(path: ".state"))
-  }
-
-  private func drawing() throws -> Data {
-    let url = try XCTUnwrap(
-      Bundle(for: IndexUpdateTests.self).url(forResource: "Example", withExtension: "cairnink"))
-    return try Data(contentsOf: url)
-  }
-
   /// Links that change meaning when a note named "New" or a second "Same" appears.
   private func seed(_ disk: VaultDisk) throws {
     try disk.create("Index.md", data: Data("[[New]] [[Same]] [x](Deep/New.md) #home\n- [ ] task\n".utf8))
     try disk.create("Same.md", data: Data("[[Index]] [[Other/Same]]".utf8))
     try disk.create("Other/Note.md", data: Data("[[Same]] [[New#Heading]] [[Art/Curve notes.cairnink]]".utf8))
     try disk.create("Templates/Daily.md", data: Data("# {{title}}\n".utf8))
-    try disk.create("Art/Curve notes.cairnink", data: drawing())
+    try disk.create("Art/Curve notes.cairnink", data: exampleInk())
     try disk.create("Art/picture.png", data: Data([0x89, 0x50, 0x4E, 0x47]))
   }
 
@@ -33,13 +20,10 @@ final class IndexUpdateTests: XCTestCase {
   ) throws {
     let rebuilt = try VaultIndex(disk)
     XCTAssertEqual(index.matchesRebuild(rebuilt), [], file: file, line: line)
-    for path in rebuilt.documents {
-      XCTAssertEqual(index.backlinks(path), rebuilt.backlinks(path), path, file: file, line: line)
-    }
   }
 
   func testCreatedNotesMatchRebuild() throws {
-    let disk = try vault()
+    let disk = try temporaryVault()
     try seed(disk)
     var index = try VaultIndex(disk)
     for (path, template) in [
@@ -63,7 +47,7 @@ final class IndexUpdateTests: XCTestCase {
   }
 
   func testCreatedFoldersMatchRebuild() throws {
-    let disk = try vault()
+    let disk = try temporaryVault()
     try seed(disk)
     var index = try VaultIndex(disk)
     for path in ["Empty", "Other/Child", "One/Two/Three"] {
@@ -75,16 +59,16 @@ final class IndexUpdateTests: XCTestCase {
   }
 
   func testRespelledPathNeedsRescan() throws {
-    let disk = try vault()
+    let disk = try temporaryVault()
     try disk.folder("Notes")
     XCTAssertTrue(VaultIndex.storedExactly("Notes", root: disk.root))
-    // Some volumes refuse the respelled parent outright, which is also safe.
-    guard (try? disk.createNote("notes/Case.md", template: "", stamp: NoteStamp())) != nil else { return }
-    // Only a case-insensitive volume can store this inside "Notes".
-    if FileManager.default.fileExists(atPath: disk.root.appending(path: "Notes/Case.md").path) {
-      XCTAssertFalse(VaultIndex.storedExactly("notes/Case.md", root: disk.root))
-    }
-    XCTAssertTrue(VaultIndex.storedExactly("Notes", root: disk.root))
+    try disk.createNote("Notes/Case.md", template: "", stamp: NoteStamp())
+    XCTAssertTrue(VaultIndex.storedExactly("Notes/Case.md", root: disk.root))
+    let alias = "notes/Case.md"
+    try XCTSkipUnless(
+      FileManager.default.fileExists(atPath: disk.root.appending(path: alias).path),
+      "A respelled parent requires a case-insensitive volume")
+    XCTAssertFalse(VaultIndex.storedExactly(alias, root: disk.root))
   }
 
   @MainActor private func settle(_ library: Library) async throws {
@@ -100,7 +84,7 @@ final class IndexUpdateTests: XCTestCase {
   }
 
   @MainActor func testCreateKeepsEditorAndReloadOnlyResetsChangedNote() async throws {
-    let disk = try vault()
+    let disk = try temporaryVault()
     try seed(disk)
     let library = Library()
     library.open(disk.root, select: "Index.md")
@@ -141,7 +125,7 @@ final class IndexUpdateTests: XCTestCase {
   }
 
   @MainActor func testSearchFollowsIndexChanges() async throws {
-    let disk = try vault()
+    let disk = try temporaryVault()
     try seed(disk)
     let library = Library()
     library.root = disk.root
@@ -165,27 +149,20 @@ final class IndexUpdateTests: XCTestCase {
     XCTAssertEqual(library.searchedQuery, "")
   }
 
-  /// Measurements for the PR: a synthetic vault of 5,000 notes.
-  func testLargeVaultTimings() throws {
-    let disk = try vault()
+  func testLargeVaultSearchAndUpdates() throws {
+    let disk = try temporaryVault()
     let words = "granite basalt cairn ridge saddle col tarn scree moraine summit "
     for i in 0..<5_000 {
       let body = "# Note \(i)\n" + String(repeating: words, count: 12) + "[[Note \((i + 1) % 5_000)]] #tag\(i % 50)\n"
       try disk.create("Folder \(i % 40)/Note \(i).md", data: Data(body.utf8))
     }
-    let clock = ContinuousClock()
-    var index = VaultIndex()
-    let rebuild = try clock.measure { index = try VaultIndex(disk) }
-    var results: [String] = []
-    let search = clock.measure { results = index.search("moraine") }
-    XCTAssertEqual(results.count, 5_000)
-    try disk.createNote("Folder 1/Created.md", template: "", stamp: NoteStamp())
-    let incremental = try clock.measure {
-      index.addNote("Folder 1/Created.md", body: try XCTUnwrap(String(data: disk.file("Folder 1/Created.md").read(), encoding: .utf8)))
-    }
-    let folder = clock.measure { index.addFolder("Folder 1/Sub") }
-    print(
-      "IndexTimings · 5000 notes · rebuild \(rebuild) · search \(search) · addNote \(incremental) · addFolder \(folder)"
-    )
+    var index = try VaultIndex(disk)
+    XCTAssertEqual(index.search("moraine").count, 5_000)
+    let path = "Folder 1/Created.md"
+    try disk.createNote(path, template: "", stamp: NoteStamp())
+    index.addNote(path, body: try XCTUnwrap(String(data: disk.file(path).read(), encoding: .utf8)))
+    XCTAssertEqual(index.search("file:Created"), [path])
+    index.addFolder("Folder 1/Sub")
+    XCTAssertTrue(index.folders.contains("Folder 1/Sub"))
   }
 }

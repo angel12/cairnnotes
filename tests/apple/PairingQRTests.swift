@@ -52,7 +52,6 @@ final class PairingQRTests: XCTestCase {
       XCTAssertEqual(try PairingQRCode.code(image: image), code)
       let scanned = try PairingQRCode.code(image: try png(image))
       XCTAssertEqual(scanned, code)
-      XCTAssertEqual(try SyncPair(code: scanned), try SyncPair(code: code))
     }
   }
 

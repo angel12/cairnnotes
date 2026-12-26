@@ -6,14 +6,6 @@ import XCTest
 /// Drafts, recovery and autosave edge cases: several windows on one vault,
 /// folder identity, failed loads and input-method composition.
 final class DraftSafetyTests: XCTestCase {
-  private func fixture() throws -> VaultDisk {
-    let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-    let source = try XCTUnwrap(Bundle.main.resourceURL).appending(path: "Vault")
-    try FileManager.default.copyItem(at: source, to: dir)
-    addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
-    return VaultDisk(root: dir, recoveryRoot: dir.appending(path: ".test-state"))
-  }
-
   /// A vault whose recovery folder lives outside it, so the vault can be renamed.
   private func detachedFixture() throws -> (vault: URL, recovery: URL) {
     let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
@@ -27,7 +19,7 @@ final class DraftSafetyTests: XCTestCase {
   // MARK: #76
 
   @MainActor func testOneWindowsSaveKeepsAnotherWindowsDraft() throws {
-    let disk = try fixture()
+    let disk = try bundledVault()
     let path = "Welcome.md"
     let file = try disk.file(path)
     let base = try file.read()
@@ -65,7 +57,7 @@ final class DraftSafetyTests: XCTestCase {
   }
 
   func testEverySessionsDraftOfOneNoteIsRecovered() throws {
-    let disk = try fixture()
+    let disk = try bundledVault()
     let path = "Welcome.md"
     let base = try disk.file(path).read()
     // Two windows' checkpoints and one from a version before sessions, all over the same text.
@@ -87,7 +79,7 @@ final class DraftSafetyTests: XCTestCase {
   }
 
   @MainActor func testReopenedDraftIsOwnedByTheNewEditor() throws {
-    let disk = try fixture()
+    let disk = try bundledVault()
     let path = "Welcome.md"
     let base = try disk.file(path).read()
     let earlier = UUID().uuidString
@@ -156,7 +148,7 @@ final class DraftSafetyTests: XCTestCase {
   // MARK: #123
 
   @MainActor func testFailedDraftRecoveryLoadsNothing() throws {
-    let disk = try fixture()
+    let disk = try bundledVault()
     let path = "Welcome.md"
     let file = try disk.file(path)
     let base = try file.read()
@@ -181,7 +173,7 @@ final class DraftSafetyTests: XCTestCase {
   // MARK: #73
 
   @MainActor func testLongTypingBurstIsCheckpointed() async throws {
-    let disk = try fixture()
+    let disk = try bundledVault()
     let path = "Welcome.md"
     let before = try disk.file(path).read()
     // A long debounce stands in for typing that never pauses, however slow the test machine.
@@ -207,14 +199,13 @@ final class DraftSafetyTests: XCTestCase {
     XCTAssertEqual(disk.drafts(warnings: &warnings).first?.body, typed)
     XCTAssertEqual(try disk.file(path).read(), before)
     try pipeline.clear(disk: disk, path: path)
-    try await Task.sleep(for: .milliseconds(450))
     XCTAssertTrue(disk.drafts(warnings: &warnings).isEmpty)
   }
 
   // MARK: #126
 
   @MainActor func testNewDrawingIsMarkedOnlyWhenCreated() async throws {
-    let disk = try fixture()
+    let disk = try bundledVault()
     let library = Library()
     library.root = disk.root
     library.index = try VaultIndex(disk)
@@ -244,7 +235,7 @@ final class DraftSafetyTests: XCTestCase {
     // MARK: #73
 
     @MainActor func testQuittingSavesEveryWindowsPendingEdit() throws {
-      let disk = try fixture()
+      let disk = try bundledVault()
       let file = try disk.file("Welcome.md")
       let other = try disk.file("Pack list.md")
       let edits = [(Library(), file, "first window"), (Library(), other, "second window")]
@@ -268,7 +259,7 @@ final class DraftSafetyTests: XCTestCase {
     // MARK: #127
 
     @MainActor func testClosingAWindowWithAKeptDraftReleasesIt() throws {
-      let disk = try fixture()
+      let disk = try bundledVault()
       let path = "Welcome.md"
       let file = try disk.file(path)
       let base = try file.read()
@@ -301,7 +292,6 @@ final class DraftSafetyTests: XCTestCase {
     @MainActor func testComposingTextIsStagedOnlyOnceCommitted() throws {
       let session = EditorSession()
       var text = "Hi "
-      var changes = 0
       let delegate = SourceEditor.Delegate(
         Binding(get: { text }, set: { text = $0 }), session: session)
       session.view.delegate = delegate
@@ -319,10 +309,6 @@ final class DraftSafetyTests: XCTestCase {
       XCTAssertTrue(window.makeFirstResponder(session.view))
       XCTAssertNotNil(session.view.textLayoutManager)
       session.view.setSelectedRange(NSRange(location: 3, length: 0))
-      let observer = NotificationCenter.default.addObserver(
-        forName: NSText.didChangeNotification, object: session.view, queue: nil
-      ) { _ in changes += 1 }
-      defer { NotificationCenter.default.removeObserver(observer) }
       session.view.setMarkedText(
         "に", selectedRange: NSRange(location: 1, length: 0),
         replacementRange: NSRange(location: NSNotFound, length: 0))
@@ -330,7 +316,6 @@ final class DraftSafetyTests: XCTestCase {
       XCTAssertTrue(session.liveComposing)
       XCTAssertEqual(session.view.string, "Hi に")
       // Whether or not AppKit reports marked text as a change, the editor must not stage it.
-      print("IME observation (macOS): text-change notifications while composing: \(changes)")
       XCTAssertEqual(text, "Hi ")
       session.view.insertText("日", replacementRange: NSRange(location: NSNotFound, length: 0))
       XCTAssertFalse(session.liveComposing)
@@ -346,7 +331,7 @@ final class DraftSafetyTests: XCTestCase {
     }
 
     @MainActor func testLeavingANoteCommitsAnOpenComposition() throws {
-      let disk = try fixture()
+      let disk = try bundledVault()
       let path = "Welcome.md"
       let file = try disk.file(path)
       let base = try file.read()
@@ -382,7 +367,6 @@ final class DraftSafetyTests: XCTestCase {
     @MainActor func testComposingTextIsStagedOnlyOnceCommitted() throws {
       let session = EditorSession()
       var text = "Hi "
-      var changes = 0
       let delegate = SourceEditor.Delegate(
         Binding(get: { text }, set: { text = $0 }), session: session)
       session.view.delegate = delegate
@@ -394,15 +378,10 @@ final class DraftSafetyTests: XCTestCase {
       defer { window.isHidden = true }
       XCTAssertTrue(session.view.becomeFirstResponder())
       session.view.selectedRange = NSRange(location: 3, length: 0)
-      let observer = NotificationCenter.default.addObserver(
-        forName: UITextView.textDidChangeNotification, object: session.view, queue: nil
-      ) { _ in changes += 1 }
-      defer { NotificationCenter.default.removeObserver(observer) }
       session.view.setMarkedText("に", selectedRange: NSRange(location: 1, length: 0))
       RunLoop.current.run(until: Date().addingTimeInterval(0.2))
       XCTAssertTrue(session.liveComposing)
       XCTAssertEqual(session.view.text, "Hi に")
-      print("IME observation (iOS): text-change notifications while composing: \(changes)")
       XCTAssertEqual(text, "Hi ")
       session.commitComposition()
       XCTAssertFalse(session.liveComposing)

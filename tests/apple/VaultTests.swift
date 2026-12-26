@@ -2,18 +2,34 @@ import XCTest
 
 @testable import Cairn
 
-final class VaultTests: XCTestCase {
-  private func fixture() throws -> VaultDisk {
-    let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+extension XCTestCase {
+  func bundledVault() throws -> VaultDisk {
     let source = try XCTUnwrap(Bundle.main.resourceURL).appending(path: "Vault")
-    try FileManager.default.copyItem(at: source, to: dir)
-    addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
-    return VaultDisk(root: dir, recoveryRoot: dir.appending(path: ".test-state"))
+    return try temporaryVault(recovery: ".test-state", copying: source)
   }
 
+  func temporaryVault(recovery: String = ".state", copying source: URL? = nil) throws -> VaultDisk {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+    if let source {
+      try FileManager.default.copyItem(at: source, to: root)
+    } else {
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    }
+    return VaultDisk(root: root, recoveryRoot: root.appending(path: recovery))
+  }
+
+  func exampleInk() throws -> Data {
+    let url = try XCTUnwrap(
+      Bundle(for: Self.self).url(forResource: "Example", withExtension: "cairnink"))
+    return try Data(contentsOf: url)
+  }
+}
+
+final class VaultTests: XCTestCase {
   #if os(macOS)
     @MainActor func testAgentReloadUpdatesOnlyWindowsContainingChangedNote() async throws {
-      let disk = try fixture()
+      let disk = try bundledVault()
       let parent = Library()
       let nested = Library()
       let unchanged = Library()
@@ -50,7 +66,7 @@ final class VaultTests: XCTestCase {
     }
 
     @MainActor func testAgentReviewWaitsForUnsavedEditsInOverlappingWindows() throws {
-      let disk = try fixture()
+      let disk = try bundledVault()
       let editor = Library()
       editor.root = disk.root.appending(path: "North")
       editor.dirty = true
@@ -69,7 +85,7 @@ final class VaultTests: XCTestCase {
   #endif
 
   func testDailyNoteUsesLocalTimeAndNeverReappliesTemplate() throws {
-    let disk = try fixture()
+    let disk = try bundledVault()
     let stamp = NoteStamp(Date(timeIntervalSince1970: 0), zone: TimeZone(secondsFromGMT: -3600)!)
     let template = "Templates/Work/Journal.md"
     let settings = CaptureSettings(dailyFolder: "Work/Log", dailyTemplate: template)
@@ -89,7 +105,7 @@ final class VaultTests: XCTestCase {
   }
 
   func testCaptureCreationFailsSafely() throws {
-    let disk = try fixture()
+    let disk = try bundledVault()
     let stamp = NoteStamp()
     let template = "Templates/Bad.md"
     let settings = CaptureSettings(dailyFolder: "", dailyTemplate: template)
@@ -104,7 +120,7 @@ final class VaultTests: XCTestCase {
   }
 
   func testCapturePreferencesAreVaultScoped() throws {
-    let root = try fixture().root
+    let root = try bundledVault().root
     let suite = UUID().uuidString
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
     defer { defaults.removePersistentDomain(forName: suite) }
@@ -116,14 +132,14 @@ final class VaultTests: XCTestCase {
     XCTAssertThrowsError(
       try CaptureSettings(templateFolder: ".hidden").save(root, defaults: defaults))
     XCTAssertEqual(CaptureSettings.load(root, defaults: defaults), settings)
-    XCTAssertEqual(CaptureSettings.load(try fixture().root, defaults: defaults), CaptureSettings())
+    XCTAssertEqual(CaptureSettings.load(try bundledVault().root, defaults: defaults), CaptureSettings())
     XCTAssertEqual(
       settings.templates(in: ["Forms/A.md", "Forms/B/C.md", "Forms2/D.md"]),
       ["Forms/A.md", "Forms/B/C.md"])
   }
 
   func testEnumerationThroughLinkedParentKeepsPathsRelative() throws {
-    let disk = try fixture()
+    let disk = try bundledVault()
     try disk.create("North/Maps/2026/Trail.md")
     try disk.create("North/Maps/2026/Flag.png")
     try FileManager.default.createSymbolicLink(
@@ -143,7 +159,7 @@ final class VaultTests: XCTestCase {
   }
 
   func testSharedNamesAloneProduceNoWarnings() throws {
-    let disk = try fixture()
+    let disk = try bundledVault()
     try disk.create("Journal/A/Café.md")
     try disk.create("Journal/B/CAFE\u{301}.md")
     let index = try VaultIndex(VaultDisk(root: disk.root.appending(path: "Journal")))
@@ -152,7 +168,7 @@ final class VaultTests: XCTestCase {
   }
 
   func testSharedNoteNamesAreGroupedSeparatelyFromWarnings() throws {
-    let disk = try fixture()
+    let disk = try bundledVault()
     try disk.create("Template/Day.md")
     try disk.create("Journal/Day.md")
     try disk.create("Archive/Day.md")
@@ -168,7 +184,7 @@ final class VaultTests: XCTestCase {
   }
 
   func testQuickSwitcherRanksNamesBeforeFolders() throws {
-    var index = try VaultIndex(fixture())
+    var index = try VaultIndex(bundledVault())
     XCTAssertEqual(index.quickMatches("  CAMP "), ["North/Camp.md", "South/Camp.md"])
     XCTAssertEqual(index.quickMatches("camp north"), ["North/Camp.md"])
     XCTAssertTrue(index.quickMatches("sunrise").isEmpty)
@@ -179,7 +195,7 @@ final class VaultTests: XCTestCase {
 
   @MainActor func testOpenTodayAutosavesLatestEdit() throws {
     let library = Library()
-    let disk = try fixture()
+    let disk = try bundledVault()
     library.root = disk.root
     let path = NoteStamp().path(in: "daily")
     library.index.paths = [path, "Welcome.md"]
@@ -201,7 +217,7 @@ final class VaultTests: XCTestCase {
   }
 
   @MainActor func testAutosaveAfterTypingPause() async throws {
-    let disk = try fixture()
+    let disk = try bundledVault()
     let library = Library()
     library.root = disk.root
     library.index = try VaultIndex(disk)
@@ -236,7 +252,7 @@ final class VaultTests: XCTestCase {
   }
 
   @MainActor func testAutosaveProtectsExternalChanges() throws {
-    let disk = try fixture()
+    let disk = try bundledVault()
     let library = Library()
     library.root = disk.root
     library.navigate("Welcome.md")
@@ -259,7 +275,7 @@ final class VaultTests: XCTestCase {
   }
 
   @MainActor func testUndoAfterConflictKeepsTheVisibleBufferRecoverable() throws {
-    let disk = try fixture()
+    let disk = try bundledVault()
     let library = Library()
     library.root = disk.root
     let path = "Welcome.md"
@@ -285,7 +301,7 @@ final class VaultTests: XCTestCase {
   }
 
   @MainActor func testFailedDraftWriteKeepsEditorOpen() throws {
-    let disk = try fixture()
+    let disk = try bundledVault()
     let library = Library()
     library.root = disk.root
     library.navigate("Welcome.md")
@@ -391,10 +407,11 @@ final class VaultTests: XCTestCase {
 
   @MainActor func testNavigationShortcutGuards() throws {
     let library = Library()
-    library.root = try fixture().root
+    library.root = try bundledVault().root
     var calls = 0
     library.noteSheetOpen = true
     library.navigationShortcut { calls += 1 }
+    XCTAssertEqual(calls, 0)
     XCTAssertNil(library.error)
     library.noteSheetOpen = false
     library.dirty = true
@@ -407,7 +424,7 @@ final class VaultTests: XCTestCase {
   }
 
   func testCompoundSearch() throws {
-    let disk = try fixture()
+    let disk = try bundledVault()
     try disk.create(
       "Work/Lake report.md",
       data: Data(
@@ -453,7 +470,7 @@ final class VaultTests: XCTestCase {
   }
 
   func testSyntheticDailyWorkflow() throws {
-    let disk = try fixture()
+    let disk = try bundledVault()
     let template = "Templates/Journal.md"
     let text =
       "---\ntags: [cairn/trial]\nday: {{date}}\ndone: false\n---\n# {{title}}\n\n- [ ] ==Review== [[Welcome]]\n"
@@ -487,7 +504,7 @@ final class VaultTests: XCTestCase {
   }
 
   func testLocalWorkflows() throws {
-    let disk = try fixture()
+    let disk = try bundledVault()
     let index = try VaultIndex(disk)
     XCTAssertEqual(index.tree.first { $0.id == "North" }?.children?.first?.id, "North/Camp.md")
     XCTAssertEqual(index.search("SUNRISE"), ["Welcome.md"])
@@ -523,7 +540,7 @@ final class VaultTests: XCTestCase {
   }
 
   func testSafety() throws {
-    let disk = try fixture()
+    let disk = try bundledVault()
     let plan = try VaultIndex(disk).plan(from: "Welcome.md", to: "Elsewhere.md")
     try Data("external".utf8).write(to: disk.root.appending(path: "North/Camp.md"))
     XCTAssertThrowsError(try disk.move(plan))
@@ -541,7 +558,7 @@ final class VaultTests: XCTestCase {
   }
 
   @MainActor func testCompositionEndingWithoutAnotherEditRetriesAutosave() async throws {
-    let disk = try fixture()
+    let disk = try bundledVault()
     let library = Library()
     let path = "Welcome.md"
     let file = try disk.file(path)
@@ -565,7 +582,7 @@ final class VaultTests: XCTestCase {
   }
 
   @MainActor func testOpenDraftAfterSyncIndexFindsMissingOriginal() async throws {
-    let disk = try fixture()
+    let disk = try bundledVault()
     // The workspace opens the standard vault recovery directory.
     let vault = VaultDisk(root: disk.root)
     let path = "Welcome.md"
@@ -585,7 +602,7 @@ final class VaultTests: XCTestCase {
   }
 
   func testSyncIndexOnlyListsDraftsWithOutstandingEdits() throws {
-    let disk = try fixture()
+    let disk = try bundledVault()
     let file = try disk.file("Welcome.md")
     let before = try file.read()
     try disk.checkpoint("saved edit", path: "Welcome.md", original: before)
@@ -597,7 +614,7 @@ final class VaultTests: XCTestCase {
   }
 
   func testImageAndDraftConflict() throws {
-    let disk = try fixture()
+    let disk = try bundledVault()
     let bytes = try disk.file("Flag.png").read()
     let path = "North/Camp.md"
     let embed = try disk.paste(bytes, beside: path)
@@ -622,7 +639,7 @@ final class VaultTests: XCTestCase {
   }
 
   func testInterruptedMoveAndDamagedDraft() throws {
-    let disk = try fixture()
+    let disk = try bundledVault()
     try disk.create("Other.md", data: Data("[[Welcome]]".utf8))
     let plan = try VaultIndex(disk).plan(from: "Welcome.md", to: "New.md")
     try disk.checkpoint("unsaved", path: "Pack list.md", original: disk.file("Pack list.md").read())
@@ -647,7 +664,7 @@ final class VaultTests: XCTestCase {
   }
 
   func testUnreadableSubfolder() throws {
-    let disk = try fixture()
+    let disk = try bundledVault()
     let path = disk.root.appending(path: "North").path
     let fm = FileManager.default
     try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: path)
@@ -658,7 +675,7 @@ final class VaultTests: XCTestCase {
   }
 
   func testShortestUniqueSuffixWhenMoveShadowsLink() throws {
-    let disk = try fixture()
+    let disk = try bundledVault()
     try disk.create("A/Old/Log.md")
     try disk.create("B/Other.md")
     try disk.create("B/Ref.md", data: Data("[[Log#Today]] [[Other|alias]] [[welcome]]".utf8))
@@ -670,7 +687,7 @@ final class VaultTests: XCTestCase {
   }
 
   func testRenameRewritesNestedEscapedAndTableLinks() throws {
-    let disk = try fixture()
+    let disk = try bundledVault()
     try disk.create("img.png", data: Data([1]))
     try disk.create("Q&A.md")
     try disk.create("Note.md")
@@ -696,7 +713,7 @@ final class VaultTests: XCTestCase {
   }
 
   func testBacklinkEditsAndAttachmentMoves() throws {
-    let disk = try fixture()
+    let disk = try bundledVault()
     let pdf = Data([1, 2])
     try disk.create("docs/spec v1.pdf", data: pdf)
     try disk.create(
@@ -716,7 +733,7 @@ final class VaultTests: XCTestCase {
   }
 
   @MainActor func testDraftDebounceAndFlush() async throws {
-    let disk = try fixture()
+    let disk = try bundledVault()
     let path = "Welcome.md"
     let before = try disk.file(path).read()
     let queue = DraftPipeline()
@@ -741,7 +758,7 @@ final class VaultTests: XCTestCase {
   }
 
   @MainActor func testLiveReloadPreservesEditorOnlyForUnchangedText() async throws {
-    let disk = try fixture()
+    let disk = try bundledVault()
     let library = Library()
     library.root = disk.root
     library.index = try VaultIndex(disk)
@@ -761,7 +778,7 @@ final class VaultTests: XCTestCase {
 
   @MainActor func testMutationOffMainActor() async throws {
     let library = Library()
-    library.root = try fixture().root
+    library.root = try bundledVault().root
     library.perform { disk in
       XCTAssertFalse(Thread.isMainThread)
       _ = try disk.file("Welcome.md").read()
@@ -774,7 +791,7 @@ final class VaultTests: XCTestCase {
   }
 
   func testSampleRetryAfterPartialWrite() throws {
-    let disk = try fixture()
+    let disk = try bundledVault()
     let file = try disk.file("Welcome.md")
     let state = disk.root.appending(path: ".state")
     let seed = try XCTUnwrap(Bundle.main.resourceURL).appending(path: "Welcome.yrs")

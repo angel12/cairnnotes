@@ -11,10 +11,7 @@ final class InkPreviewTests: XCTestCase {
   @MainActor private func editor(_ document: InkDocument, recovered: Bool = false) throws
     -> InkSession
   {
-    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-    addTeardownBlock { try? FileManager.default.removeItem(at: root) }
-    let disk = VaultDisk(root: root, recoveryRoot: root.appending(path: ".recovery"))
+    let disk = try temporaryVault(recovery: ".recovery")
     let bytes = try document.encoded()
     let path = "Replay.cairnink"
     let draft = Draft(

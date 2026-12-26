@@ -12,11 +12,14 @@ Prints one JSON summary and exits non-zero when any check or threshold fails:
     scripts/load-test.py --shares 4 --writers 8 --ops 200 --readers 4 --max-p95-ms 250
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
 import random
+import re
 import secrets
 import subprocess
 import tempfile
@@ -43,11 +46,33 @@ def call(url, path, token, body=None, method=None):
 def envelope(seed, share_index, writer, n, size):
     """Deterministic opaque payload of `size` bytes (at least the 28-byte minimum)."""
     stream = hashlib.sha256(f"{seed}:{share_index}:{writer}:{n}".encode()).digest()
-    return (stream * (size // len(stream) + 1))[:max(size, 28)]
+    return (stream * (size // len(stream) + 1))[:size]
 
 
 def op_id(seed, share_index, writer, n):
     return hashlib.sha256(f"id:{seed}:{share_index}:{writer}:{n}".encode()).hexdigest()[:32]
+
+
+def next_id(headers, visited):
+    ident = headers["x-cairn-id"]
+    if not ident or not re.fullmatch(r"[0-9a-f]{32}", ident):
+        raise ValueError("invalid x-cairn-id")
+    if ident in visited:
+        raise ValueError("repeated cursor")
+    visited.add(ident)
+    return ident
+
+
+def parse_status(body):
+    server = json.loads(body)
+    result = {k: server[k] for k in ("requests", "errors", "latency_seconds")}
+    result["payload_bytes"] = server["storage"]["payload_bytes"]
+    for key in ("requests", "errors", "payload_bytes"):
+        if type(result[key]) is not int or result[key] < 0:
+            raise ValueError(f"invalid {key}")
+    if not isinstance(result["latency_seconds"], dict):
+        raise ValueError("invalid latency_seconds")
+    return result
 
 
 class Stats:
@@ -63,8 +88,6 @@ class Stats:
 
 
 def percentile(values, q):
-    if not values:
-        return None
     ordered = sorted(values)
     return ordered[min(len(ordered) - 1, int(q * len(ordered)))]
 
@@ -74,8 +97,10 @@ def run(args, url, shares, metrics_token):
     sizes = [rng.randint(args.min_bytes, args.max_bytes) for _ in range(args.writers * args.ops)]
     stats, expected, failures = Stats(), {s: set() for s, _ in shares}, []
     done = threading.Event()
+    payload_bytes = 0
 
     def writer(w):
+        nonlocal payload_bytes
         share_index = w % len(shares)
         share, token = shares[share_index]
         for n in range(args.ops):
@@ -88,17 +113,18 @@ def run(args, url, shares, metrics_token):
                 failures.append(f"append {ident}: {status}")
                 continue
             with stats.lock:
+                payload_bytes += len(body)
                 expected[share].add((ident, hashlib.sha256(body).hexdigest()))
 
     def reader(r):
         share, token = shares[r % len(shares)]
-        cursor = "start"
+        cursor, visited = "start", set()
         while True:
             started = time.perf_counter()
             status, _, headers = call(url, f"/v1/shares/{share}/next/{cursor}", token)
             stats.add("next", time.perf_counter() - started, status)
             if status == 200:
-                cursor = headers["x-cairn-id"]
+                cursor = next_id(headers, visited)
             elif status == 204:
                 if done.is_set():
                     return
@@ -107,42 +133,59 @@ def run(args, url, shares, metrics_token):
                 failures.append(f"next {cursor}: {status}")
                 return
 
-    threads = [threading.Thread(target=writer, args=(w,)) for w in range(args.writers)]
-    readers = [threading.Thread(target=reader, args=(r,)) for r in range(args.readers)]
+    def collect(tasks, kind):
+        for index, task in enumerate(tasks):
+            try:
+                task.result()
+            except Exception as error:
+                failures.append(f"{kind} {index}: {type(error).__name__}: {error}")
+
     started = time.perf_counter()
-    for t in threads + readers:
-        t.start()
-    for t in threads:
-        t.join()
-    write_seconds = time.perf_counter() - started
-    done.set()
-    for t in readers:
-        t.join()
+    with ThreadPoolExecutor(max_workers=args.writers + args.readers) as pool:
+        writers = [pool.submit(writer, w) for w in range(args.writers)]
+        try:
+            readers = [pool.submit(reader, r) for r in range(args.readers)]
+            collect(writers, "writer")
+            write_seconds = time.perf_counter() - started
+        finally:
+            done.set()
+        collect(readers, "reader")
+
+    acknowledged = sum(len(v) for v in expected.values())
+    if acknowledged != len(sizes):
+        failures.append(f"acknowledged {acknowledged} of {len(sizes)} operations")
 
     # Replay every share and compare with what was acknowledged.
+    replay_requests = 0
     for share, token in shares:
-        seen, cursor, seqs = set(), "start", []
+        seen, cursor, visited, previous = set(), "start", set(), 0
         while True:
-            status, body, headers = call(url, f"/v1/shares/{share}/next/{cursor}", token)
-            if status == 204:
+            try:
+                status, body, headers = call(url, f"/v1/shares/{share}/next/{cursor}", token)
+                replay_requests += 1
+                if status == 204:
+                    break
+                if status != 200:
+                    failures.append(f"replay {share}: {status}")
+                    break
+                cursor = next_id(headers, visited)
+                sequence = int(headers["x-cairn-sequence"])
+                if sequence <= previous:
+                    raise ValueError("sequence not strictly increasing")
+                previous = sequence
+                seen.add((cursor, hashlib.sha256(body).hexdigest()))
+            except (OSError, HTTPException, KeyError, TypeError, ValueError) as error:
+                failures.append(f"replay {share}: {type(error).__name__}: {error}")
                 break
-            if status != 200:
-                failures.append(f"replay {share}: {status}")
-                break
-            cursor = headers["x-cairn-id"]
-            seqs.append(int(headers["x-cairn-sequence"]))
-            seen.add((cursor, hashlib.sha256(body).hexdigest()))
         if seen != expected[share]:
             failures.append(f"replay {share}: {len(seen)} ops differ from {len(expected[share])} acknowledged")
-        if seqs != sorted(seqs) or len(set(seqs)) != len(seqs):
-            failures.append(f"replay {share}: sequence not strictly increasing")
 
     appends = stats.latency["append"]
     summary = {
         "seed": args.seed,
         "shares": len(shares), "writers": args.writers, "readers": args.readers,
-        "ops_acknowledged": sum(len(v) for v in expected.values()),
-        "payload_bytes": sum(sizes),
+        "ops_acknowledged": acknowledged,
+        "payload_bytes": payload_bytes,
         "write_seconds": round(write_seconds, 3),
         "appends_per_second": round(len(appends) / write_seconds, 1) if write_seconds else None,
         "append_ms": {q: round(1000 * percentile(appends, v), 2) if appends else None
@@ -150,21 +193,22 @@ def run(args, url, shares, metrics_token):
         "next_requests": len(stats.latency["next"]),
         "status_counts": {str(k): v for k, v in sorted(stats.status.items())},
     }
-    if metrics_token:
+    try:
         status, body, _ = call(url, "/ops/v1/status", metrics_token)
-        if status == 200:
-            server = json.loads(body)
-            summary["server"] = {k: server[k] for k in ("requests", "errors", "latency_seconds")}
-            summary["server"]["payload_bytes"] = server["storage"]["payload_bytes"]
-            client_requests = sum(stats.status.values())
+        if status != 200:
+            failures.append(f"/ops/v1/status: {status}")
+        else:
+            server = parse_status(body)
+            summary["server"] = server
+            if server["payload_bytes"] != payload_bytes:
+                failures.append(f"stored payload size differs from {payload_bytes} acknowledged bytes")
+            client_requests = sum(stats.status.values()) + replay_requests
             if server["requests"] < client_requests:
                 failures.append(f"server counted {server['requests']} < {client_requests} requests")
             if server["errors"]:
                 failures.append(f"server reported {server['errors']} errors")
-        else:
-            failures.append(f"/ops/v1/status: {status}")
-    if any(int(code) >= 500 for code in summary["status_counts"]):
-        failures.append("server errors during load")
+    except (OSError, HTTPException, KeyError, TypeError, ValueError, RecursionError) as error:
+        failures.append(f"/ops/v1/status: {type(error).__name__}: {error}")
     p95 = summary["append_ms"]["p95"]
     if args.max_p95_ms is not None and p95 is not None and p95 > args.max_p95_ms:
         failures.append(f"append p95 {p95} ms exceeds {args.max_p95_ms} ms")
@@ -186,6 +230,10 @@ def main():
     parser.add_argument("--keep", type=Path, metavar="DIR",
                         help="keep the store in DIR, which must be new or empty")
     args = parser.parse_args()
+    if min(args.shares, args.writers, args.ops) < 1 or args.readers < 0:
+        parser.error("shares, writers and ops must be positive and readers nonnegative")
+    if not 28 <= args.min_bytes <= args.max_bytes <= 1024 * 1024:
+        parser.error("require 28 <= min-bytes <= max-bytes <= 1048576")
     # The test writes cairn.sqlite and grants.json, the names a restored store uses.
     if args.keep and args.keep.exists() and (not args.keep.is_dir() or any(args.keep.iterdir())):
         parser.error(f"--keep {args.keep} must be a new or empty directory; "

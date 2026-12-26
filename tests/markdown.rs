@@ -143,3 +143,28 @@ fn table_floods_are_capped_with_notices() {
     let result = cairn::markdown_tables(&endless);
     assert!(result.notices.iter().any(|n| n.contains("Stopped reading")));
 }
+
+#[test]
+fn inline_delimiters_leave_the_entire_label_visible() {
+    for label in ["![img](x.png) label", "🌲 ![山](x.png)", r"a\](b) label"] {
+        let note = format!("[{label}](y.md \"title ]( here\")");
+        assert_eq!(
+            parts(&note, Style::Delimiter),
+            ["[", "](y.md \"title ]( here\")"],
+            "{note}"
+        );
+    }
+    let note = "[a ` ]( ` label](y.md)";
+    assert_eq!(parts(note, Style::Delimiter), ["`", "`", "[", "](y.md)"]);
+    assert!(parts("[](empty.md)", Style::Delimiter).is_empty());
+}
+
+#[test]
+fn clipped_cells_ignore_later_fragments_and_reset_at_the_next_cell() {
+    let source = format!("| a | b |\n|---|---|\n| {}`x` | …`y` |", "山".repeat(1500));
+    let result = cairn::markdown_tables(&source);
+    let row = &result.tables[0][1];
+    assert_eq!(row[0], format!("{}…", "山".repeat(1364)));
+    assert_eq!(row[1], "…y");
+    assert_eq!(result.notices.len(), 1);
+}

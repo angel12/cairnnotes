@@ -15,6 +15,7 @@ mod markdown;
 mod yaml;
 pub use links::{NoteIndex, NoteLink, index_note, link_key, note_links, resolve, resolve_asset};
 pub use markdown::{MarkdownSpan, MarkdownStyle, MarkdownTables, markdown_spans, markdown_tables};
+use similar::DiffableStr;
 use std::path::Path;
 use walkdir::WalkDir;
 use yrs::{
@@ -198,7 +199,11 @@ fn snapshot(doc: &Doc) -> Replica {
 /// Rejects undecodable state.
 #[uniffi::export]
 pub fn edit(state: &[u8], body: &str, name: &str) -> Result<Replica, Failure> {
-    guarded(|| edit_unguarded(state, body, name))
+    guarded(|| {
+        let doc = restore(state)?;
+        apply_edit(&doc, body, name)?;
+        Ok(snapshot(&doc))
+    })
 }
 
 /// Text offsets are `u32` in yrs; a body past 4 GiB cannot be represented.
@@ -240,12 +245,6 @@ fn guarded<T>(operation: impl FnOnce() -> Result<T, Failure>) -> Result<T, Failu
 /// release.
 const EDIT_DIFF_BUDGET: u64 = 5_000_000;
 
-fn edit_unguarded(state: &[u8], body: &str, name: &str) -> Result<Replica, Failure> {
-    let doc = restore(state)?;
-    apply_edit(&doc, body, name)?;
-    Ok(snapshot(&doc))
-}
-
 /// Turn the replica's body into `body` with one yrs insert or removal per
 /// contiguous changed run.
 fn apply_edit(doc: &Doc, body: &str, name: &str) -> Result<(), Failure> {
@@ -258,12 +257,12 @@ fn apply_edit(doc: &Doc, body: &str, name: &str) -> Result<(), Failure> {
     }
     // Offsets and lengths are UTF-8 bytes (see `document`). Diff on
     // characters so no change splits a multibyte sequence.
-    let mut old = diff::chars(&previous.body);
-    let mut new = diff::chars(body);
+    let mut old = previous.body.tokenize_chars();
+    let mut new = body.tokenize_chars();
     let (mut ops, complete) = diff::diff_tokens_within(&old, &new, EDIT_DIFF_BUDGET);
     if !complete {
-        old = diff::words(&previous.body);
-        new = diff::words(body);
+        old = previous.body.tokenize_words();
+        new = body.tokenize_words();
         let complete;
         (ops, complete) = diff::diff_tokens_within(&old, &new, EDIT_DIFF_BUDGET);
         // Replacing a word throughout a note changes too much for that as
@@ -335,10 +334,10 @@ pub fn merge_markdown(base: &str, local: &str, remote: &str) -> Option<String> {
     if [base, local, remote].iter().any(|s| s.len() > 512 * 1024) {
         return None;
     }
-    let original = diff::words(base);
+    let original = base.tokenize_words();
     let mut changes = Vec::new();
     for text in [local, remote] {
-        let tokens = diff::words(text);
+        let tokens = text.tokenize_words();
         // A work budget, not a deadline: every device must reach the same
         // outcome for the same three versions.
         for op in diff::diff_tokens(&original, &tokens, MERGE_DIFF_BUDGET)
@@ -352,18 +351,33 @@ pub fn merge_markdown(base: &str, local: &str, remote: &str) -> Option<String> {
     changes.sort_unstable();
     changes.dedup();
     let mut result = String::new();
+    // Each diff preserves whole words, but adjacent edits can remove the
+    // separator between them (e.g. delete a newline while appending a line).
+    let mut append = |part: &str| {
+        if part.starts_with(|c: char| !c.is_whitespace())
+            && result.ends_with(|c: char| !c.is_whitespace())
+        {
+            return None;
+        }
+        result.push_str(part);
+        Some(())
+    };
     let mut cursor = 0;
     let mut previous = None;
     for (start, end, replacement) in changes {
         if start < cursor || previous == Some(start) {
             return None;
         }
-        result.extend(original[cursor..start].iter().copied());
-        result.push_str(&replacement);
+        for token in &original[cursor..start] {
+            append(token)?;
+        }
+        append(&replacement)?;
         previous = Some(start);
         cursor = end;
     }
-    result.extend(original[cursor..].iter().copied());
+    for token in &original[cursor..] {
+        append(token)?;
+    }
     Some(result)
 }
 

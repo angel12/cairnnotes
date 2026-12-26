@@ -159,7 +159,7 @@ final class SyncReliabilityTests: XCTestCase {
       XCTAssertTrue(plan.warnings.contains { $0.hasPrefix("Co-editing history") && $0.hasSuffix("Note.md") })
       let note = try XCTUnwrap(plan.result.first { $0.path == "Note.md" })
       XCTAssertNil(note.document)
-      XCTAssertTrue(String(decoding: note.bytes, as: UTF8.self).contains("four"))
+      XCTAssertEqual(note.bytes, local + Data("four\n".utf8))
       // Published even when the bytes agree, so the mismatch does not recur.
       XCTAssertTrue(plan.uploads)
     }

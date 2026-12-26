@@ -68,7 +68,9 @@ struct VaultIndex {
         // reopen the newest session in place and save the rest as separate copies.
         let separate = drafts.contains { $0.path == draft.path }
         if !recoverDrafts && separate { continue }
-        let path = recoverDrafts ? try disk.recover(draft, separate: separate) : draft.path
+        // Ink recovery only validates the draft, even on a read-only refresh.
+        let path = recoverDrafts || Self.isInk(draft.path)
+          ? try disk.recover(draft, separate: separate) : draft.path
         if recoverDrafts { restored.append(path) }
         guard path == draft.path else { continue }
         let ink = Self.isInk(path)
@@ -168,10 +170,8 @@ struct VaultIndex {
         } catch {
           warnings.append("Drawing unavailable · " + asset + " · " + error.localizedDescription)
         }
-      } else if asset.lowercased().hasSuffix(".canvas") {
-        warnings.append("Canvas · Review unsupported features before saving · " + asset)
       } else {
-        warnings.append("Preserved without editing · " + asset)
+        recordAssetWarning(asset)
       }
     }
     let plugins = disk.root.appending(path: ".obsidian/plugins")
@@ -309,16 +309,23 @@ struct VaultIndex {
 
   mutating func addAsset(_ path: String) {
     guard !assets.contains(path) else { return }
-    var folder = (path as NSString).deletingLastPathComponent
-    var added = false
-    while !folder.isEmpty && folder != "/" && !folders.contains(folder) {
-      folders.append(folder)
-      added = true
-      folder = (folder as NSString).deletingLastPathComponent
-    }
-    if added { rebuildTree() }
+    let oldCount = folders.count
+    addParents(of: path)
+    if folders.count != oldCount { rebuildTree() }
     assets.append(path)
     assetNames[Self.nameKey(path), default: []].append(path)
+    if !Self.isImage(path) && !Self.isAudio(path) {
+      recordAssetWarning(path)
+    }
+    relinkAll()
+  }
+
+  private mutating func recordAssetWarning(_ path: String) {
+    if path.lowercased().hasSuffix(".canvas") {
+      warnings.append("Canvas · Review unsupported features before saving · " + path)
+    } else {
+      warnings.append("Preserved without editing · " + path)
+    }
   }
 
   func target(_ link: NoteLink, from path: String) -> String? {
@@ -457,24 +464,26 @@ struct VaultIndex {
         if link.wiki && !rooted {
           name = after.shortest(
             dest, from: nextSource, includeExtension: raw.lowercased().hasSuffix(".md"))
-          if touchesDrawing {
-            // Escape wiki syntax and literal percent signs without changing spaces.
-            name =
-              name.addingPercentEncoding(withAllowedCharacters: allowed.union(.whitespaces)) ?? name
+          // Escape syntax without converting readable Unicode into URL bytes.
+          if touchesDrawing || name.contains(where: { "#[]|".contains($0) })
+            || (name.removingPercentEncoding ?? name) != name {
+            name = name.replacingOccurrences(of: "%", with: "%25")
           }
+          name = name.replacingOccurrences(of: "#", with: "%23")
+            .replacingOccurrences(of: "[", with: "%5B")
+            .replacingOccurrences(of: "]", with: "%5D")
+            .replacingOccurrences(of: "|", with: "%7C")
         } else {
           name = name.addingPercentEncoding(withAllowedCharacters: allowed) ?? name
         }
-        if touchesDrawing {
-          var check = link
+        var check = link
+        check.target = name + suffix
+        if after.target(check, from: nextSource) != dest {
+          // A same-folder candidate can shadow even a unique vault suffix.
+          name = "/" + (dest.addingPercentEncoding(withAllowedCharacters: allowed) ?? dest)
           check.target = name + suffix
-          if after.target(check, from: nextSource) != dest {
-            // A same-folder candidate can shadow even a unique vault suffix.
-            name = "/" + (dest.addingPercentEncoding(withAllowedCharacters: allowed) ?? dest)
-            check.target = name + suffix
-            guard after.target(check, from: nextSource) == dest else {
-              throw VaultIssue("Cannot safely rewrite the drawing link in " + source)
-            }
+          guard after.target(check, from: nextSource) == dest else {
+            throw VaultIssue("Cannot safely rewrite the link in " + source)
           }
         }
         updated.replaceCharacters(in: range, with: name + suffix)

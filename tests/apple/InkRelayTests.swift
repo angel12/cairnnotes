@@ -115,9 +115,7 @@ extension InkRelayTests {
     let fields = (ProcessInfo.processInfo.environment["CAIRN_TEST_PAIR"] ?? "")
       .components(separatedBy: ":")
     guard fields.count >= 8 else { throw XCTSkip("Use scripts/roundtrip.sh") }
-    let bytes = try Data(
-      contentsOf: XCTUnwrap(
-        Bundle(for: Self.self).url(forResource: "Example", withExtension: "cairnink")))
+    let bytes = try exampleInk()
     let saved = try InkDocument.read(bytes)
     let digest = VaultDisk.digest(bytes)
     let version = try XCTUnwrap(UUID(uuidString: "B41CB73E-FC0A-4870-8321-5199751C2031"))

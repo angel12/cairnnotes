@@ -692,11 +692,7 @@ mod tests {
     fn append(db: &Connection, seq: i64) {
         db.execute(
             "INSERT INTO ops(share,id,seq,envelope) VALUES(?1,?2,?3,randomblob(32))",
-            rusqlite::params![
-                "0123456789abcdef0123456789abcdef",
-                format!("{seq:032x}"),
-                seq
-            ],
+            rusqlite::params![SHARE, format!("{seq:032x}"), seq],
         )
         .unwrap();
     }
@@ -758,7 +754,7 @@ mod tests {
                 .iter()
                 .all(|p| !p.exists() && !manifest_path(p).exists())
         );
-        let kept: Vec<_> = applied.kept.iter().map(|(p, r)| (p.clone(), *r)).collect();
+        let kept = &applied.kept;
         assert!(kept.contains(&(pinned.clone(), "pinned")));
         assert!(kept.contains(&(
             before_retention.clone(),
@@ -773,12 +769,7 @@ mod tests {
     fn append_live(db: &Connection, seq: i64) {
         db.execute(
             "INSERT INTO live_ops_v1(share,room,seq,id,data) VALUES(?1,?2,?3,?4,randomblob(32))",
-            rusqlite::params![
-                "0123456789abcdef0123456789abcdef",
-                "ab".repeat(32),
-                seq,
-                format!("{seq:032x}")
-            ],
+            rusqlite::params![SHARE, "ab".repeat(32), seq, format!("{seq:032x}")],
         )
         .unwrap();
     }

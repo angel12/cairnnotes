@@ -8,10 +8,7 @@ final class InkAuthoringTests: XCTestCase {
   private let path = "Field notes/Trail #1.cairnink"
 
   private func vault(infiniteCanvas: Bool = false) throws -> VaultDisk {
-    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-    addTeardownBlock { try? FileManager.default.removeItem(at: root) }
-    let disk = VaultDisk(root: root, recoveryRoot: root.appending(path: ".recovery"))
+    let disk = try temporaryVault(recovery: ".recovery")
     try disk.createInk(path, infiniteCanvas: infiniteCanvas)
     return disk
   }

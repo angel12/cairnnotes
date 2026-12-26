@@ -37,12 +37,14 @@ enum Command {
     /// Rank passages by meaning and keyword overlap.
     Retrieve {
         query: String,
+        /// Maximum hits (1 to 20). All warnings are reported separately.
         #[arg(long, default_value_t = 5)]
         limit: usize,
     },
     /// Find notes similar to a saved note, excluding the source.
     Related {
         path: String,
+        /// Maximum hits (1 to 20). All warnings are reported separately.
         #[arg(long, default_value_t = 5)]
         limit: usize,
     },
@@ -63,7 +65,8 @@ enum Command {
         /// Byte offset to start from, such as a previous next_offset.
         #[arg(long, default_value_t = 0)]
         offset: usize,
-        /// Maximum bytes to print. Prints the rest of the note by default.
+        /// Byte limit. Prints the rest by default. If the first UTF-8 character
+        /// needs more bytes, prints that whole character.
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         limit: Option<u64>,
     },

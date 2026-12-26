@@ -1,34 +1,25 @@
 //! Canvas edits change only the bytes they must, in the layout Obsidian
 //! writes: tab-indented lists with one compact element per line.
+mod common;
+
 use cairn::{CanvasChange, edit_canvas, inspect_canvas};
+use common::move_card;
 
 const OBSIDIAN: &str = "{\n\t\"nodes\":[\n\t\t{\"id\":\"8132d4d1b5a5f2b4\",\"type\":\"text\",\"text\":\"# Camp\\n\\nMeet at **sunrise** 🌲\",\"x\":-260,\"y\":-140,\"width\":250,\"height\":120,\"color\":\"4\"},\n\t\t{\"id\":\"a0b1c2d3e4f50617\",\"type\":\"file\",\"file\":\"Pack list.md\",\"x\":40,\"y\":-140,\"width\":400,\"height\":400},\n\t\t{\"id\":\"f00d\",\"type\":\"link\",\"url\":\"https://example.com/山\",\"x\":-260,\"y\":40,\"width\":250,\"height\":60.0,\"plugin\":{\"big\":987654321987654321987654321}},\n\t\t{\"id\":\"g1\",\"type\":\"group\",\"label\":\"Trip\",\"x\":-300,\"y\":-200,\"width\":800,\"height\":700,\"background\":\"bg.png\",\"backgroundStyle\":\"cover\"}\n\t],\n\t\"edges\":[\n\t\t{\"id\":\"e1\",\"fromNode\":\"8132d4d1b5a5f2b4\",\"fromSide\":\"right\",\"toNode\":\"a0b1c2d3e4f50617\",\"toSide\":\"left\",\"label\":\"packs\"},\n\t\t{\"id\":\"e2\",\"fromNode\":\"f00d\",\"toNode\":\"8132d4d1b5a5f2b4\",\"toEnd\":\"none\"}\n\t]\n}";
 
-fn moved(source: &str, id: &str, x: i32, y: i32) -> String {
-    edit_canvas(
-        source,
-        CanvasChange::Move {
-            id: id.into(),
-            x,
-            y,
-        },
-    )
-    .unwrap()
-}
-
 #[test]
 fn moving_a_card_rewrites_only_its_coordinates() {
-    let changed = moved(OBSIDIAN, "f00d", -100, 55);
+    let changed = move_card(OBSIDIAN, "f00d", -100, 55);
     assert_eq!(
         changed,
         OBSIDIAN.replace("\"x\":-260,\"y\":40,", "\"x\":-100,\"y\":55,")
     );
     // Moving back restores the file byte for byte.
-    assert_eq!(moved(&changed, "f00d", -260, 40), OBSIDIAN);
+    assert_eq!(move_card(&changed, "f00d", -260, 40), OBSIDIAN);
     // So does the same round trip with a trailing newline.
     let newline = format!("{OBSIDIAN}\n");
     assert_eq!(
-        moved(&moved(&newline, "g1", 0, 0), "g1", -300, -200),
+        move_card(&move_card(&newline, "g1", 0, 0), "g1", -300, -200),
         newline
     );
 }
@@ -171,7 +162,7 @@ fn unsupported_elements_are_kept_and_skipped() {
     let wires: Vec<_> = scene.wires.iter().map(|w| w.id.as_str()).collect();
     assert_eq!(wires, ["e1", "e2"]);
     // Every edit still works, and every hidden element survives untouched.
-    let changed = moved(&source, "g1", 1, 2);
+    let changed = move_card(&source, "g1", 1, 2);
     assert_eq!(
         changed,
         source.replace("\"x\":-300,\"y\":-200,", "\"x\":1,\"y\":2,")
@@ -212,7 +203,7 @@ fn lenient_optional_fields_and_fractional_positions() {
     assert_eq!((a.caption.as_str(), a.color.as_str()), ("", ""));
     assert_eq!(scene.wires[0].label, "");
     // Moving to the rounded position changes nothing.
-    assert_eq!(moved(source, "a", 11, -3), source);
+    assert_eq!(move_card(source, "a", 11, -3), source);
     // A field the card lacks is appended after its last field.
     let labelled = edit_canvas(
         source,
@@ -235,7 +226,7 @@ fn lenient_optional_fields_and_fractional_positions() {
 fn pretty_printed_canvases_keep_their_layout() {
     let source = "{\n  \"edges\": [],\n  \"nodes\": [\n    {\n      \"height\": 50,\n      \"id\": \"a\",\n      \"text\": \"x\",\n      \"type\": \"text\",\n      \"width\": 50,\n      \"x\": 4,\n      \"y\": 7\n    }\n  ]\n}\n";
     assert_eq!(
-        moved(source, "a", 5, 7),
+        move_card(source, "a", 5, 7),
         source.replace("\"x\": 4", "\"x\": 5")
     );
     let inserted = edit_canvas(
@@ -307,4 +298,22 @@ fn ids_of_unreadable_elements_stay_reserved() {
         y: 0,
     };
     assert!(edit_canvas(source, insert).is_ok());
+}
+
+#[test]
+fn removal_distinguishes_wire_indices_from_card_endpoints() {
+    let hidden = r#"{"id":"e2", "plugin":1.00},{"id":"other","fromNode":"e2","toNode":"g1"},{"id":"g1","plugin":true}"#;
+    let visible = r#"{"id":"e2","fromNode":"f00d","toNode":"8132d4d1b5a5f2b4","toEnd":"none"}"#;
+    let duplicate = r#"{"id":"e2","fromNode":"f00d","toNode":"g1","extra": 42}"#;
+    let source = OBSIDIAN.replace(visible, &format!("{hidden},{visible},{duplicate}"));
+    let removed = edit_canvas(&source, CanvasChange::Remove { id: "e2".into() }).unwrap();
+    assert_eq!(
+        removed,
+        OBSIDIAN.replace(visible, &format!("{hidden},{duplicate}"))
+    );
+
+    let removed = edit_canvas(&source, CanvasChange::Remove { id: "g1".into() }).unwrap();
+    assert!(removed.contains(r#"{"id":"g1","plugin":true}"#));
+    assert!(!removed.contains(r#""toNode":"g1""#));
+    assert!(removed.contains(visible));
 }

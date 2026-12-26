@@ -234,7 +234,6 @@ struct InkPhoto: View {
   }
 
   func start(_ disk: VaultDisk, path: String) {
-    guard !active else { return }
     recover(disk, path: path)
     guard !active else { return }
     active = true
@@ -318,7 +317,6 @@ struct InkPhoto: View {
     if let released { Self.owners.removeObject(forKey: released as NSURL) }
     draft = nil
     active = false
-    completed = false
     if notify, let released, FileManager.default.fileExists(atPath: released.path) {
       NotificationCenter.default.post(
         name: Self.released, object: self, userInfo: ["draft": released])
@@ -343,7 +341,6 @@ struct InkPhoto: View {
       defer { lease.end() }
     #endif
     stopInput()
-    completed = false
     do {
       try insert(NoteAttachment(draft: draft))
       try FileManager.default.removeItem(at: draft)

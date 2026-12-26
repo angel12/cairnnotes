@@ -159,7 +159,6 @@ import XCTest
     XCTAssertGreaterThan(ada.frame.minX, 0)
     XCTAssertEqual(far.frame.minY, grace.frame.minY, "Offsets past the end clamp to the last line")
 
-    // A remote line above pushes every caret down without another showPeers call.
     let before = grace.frame.minY
     session.applyLiveText("zero\none\ntwo\nthree", selection: NSRange(location: 0, length: 0))
     session.showPeers([
@@ -221,7 +220,9 @@ import XCTest
     XCTAssertEqual(marks.count, 1, "The caret flag stays with the selection")
     let ada = try span("Ada")
     XCTAssertFalse(ada.isHidden)
-    XCTAssertEqual(ada.rects.count, 3, "One block per selected line: \(ada.rects)")
+    guard ada.rects.count == 3 else {
+      return XCTFail("One block per selected line: \(ada.rects)")
+    }
     XCTAssertLessThan(ada.rects[0].minY, ada.rects[1].minY)
     XCTAssertLessThan(ada.rects[1].minY, ada.rects[2].minY)
     XCTAssertGreaterThan(ada.rects[0].minX, ada.rects[1].minX, "First line starts mid-word")
@@ -239,7 +240,7 @@ import XCTest
     try await settle()
     XCTAssertTrue(try span("Ada") === ada)
     XCTAssertEqual(ada.rects.count, 1)
-    let word = ada.rects[0]
+    let word = try XCTUnwrap(ada.rects.first)
     XCTAssertEqual(word.maxY, second.maxY, accuracy: 1)
     XCTAssertEqual(word.minX, second.minX, accuracy: 1)
     XCTAssertLessThan(word.width, second.width, "A full line runs on past its last word")
@@ -249,8 +250,9 @@ import XCTest
     session.showPeers([LivePeer(id: "a", name: "Ada", offset: 9, length: 3)])
     try await settle()
     XCTAssertEqual(ada.rects.count, 1)
-    XCTAssertGreaterThan(ada.rects[0].minY, word.minY + 4)
-    XCTAssertEqual(ada.rects[0].width, word.width, accuracy: 1, "Still exactly `two`")
+    let moved = try XCTUnwrap(ada.rects.first)
+    XCTAssertGreaterThan(moved.minY, word.minY + 4)
+    XCTAssertEqual(moved.width, word.width, accuracy: 1, "Still exactly `two`")
 
     // Collapsing to a caret hides the selection but keeps the caret.
     session.showPeers([LivePeer(id: "a", name: "Ada", offset: 9)])
@@ -281,11 +283,13 @@ import XCTest
     let grace = try span("Grace")
     XCTAssertEqual(ada.rects.count, 1)
     XCTAssertEqual(grace.rects.count, 2, "Overlapping selections are each drawn in full")
-    XCTAssertTrue(ada.rects[0].intersects(grace.rects[0]))
+    let first = try XCTUnwrap(ada.rects.first)
+    XCTAssertTrue(first.intersects(try XCTUnwrap(grace.rects.first)))
     XCTAssertTrue(try span("Far").isHidden, "A selection past the end has nothing to cover")
     let tail = try span("Tail")
     XCTAssertEqual(tail.rects.count, 1, "An overlong selection clamps to the end of the note")
-    XCTAssertEqual(tail.rects[0].maxY, grace.rects[1].maxY, accuracy: 1)
+    XCTAssertEqual(
+      try XCTUnwrap(tail.rects.first).maxY, try XCTUnwrap(grace.rects.last).maxY, accuracy: 1)
     XCTAssertNotEqual(LiveMark.color(for: "Ada"), LiveMark.color(for: "Grace"))
 
     // Dropping one peer leaves the others where they were.
@@ -316,11 +320,14 @@ import XCTest
       let full = try span(all).rects
       XCTAssertEqual(full.count, 1, all)
       XCTAssertEqual(piece.count, 1, part)
-      XCTAssertEqual(piece.first?.minX ?? 0, full[0].minX, accuracy: 0.5, part)
-      XCTAssertEqual(piece.first?.width ?? 0, full[0].width, accuracy: 0.5, part)
+      let selected = try XCTUnwrap(piece.first, part)
+      let expected = try XCTUnwrap(full.first, all)
+      XCTAssertEqual(selected.minX, expected.minX, accuracy: 0.5, part)
+      XCTAssertEqual(selected.width, expected.width, accuracy: 0.5, part)
     }
     XCTAssertEqual(
-      try span("Whole").rects[0].maxX, try span("Family").rects[0].minX, accuracy: 1,
+      try XCTUnwrap(span("Whole").rects.first).maxX, try XCTUnwrap(span("Family").rects.first).minX,
+      accuracy: 1,
       "Neighbouring characters meet without overlap")
   }
 

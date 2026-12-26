@@ -1,8 +1,5 @@
 """Run the real vault client across process death and a cold database restore."""
-from contextlib import contextmanager
 import base64
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
 import json
 import os
 from pathlib import Path
@@ -14,24 +11,14 @@ import tempfile
 import time
 import unicodedata
 
-from admin_retention import copy_database
+from admin_retention import call, copy_database, server
+
+os.umask(0o077)
 
 
 def pair(admin, action, device, url):
     return subprocess.check_output(["python3", "deploy/pair.py", action, device,
                                     "--directory", admin, "--server", url], text=True)
-
-
-@contextmanager
-def host(database, admin):
-    with subprocess.Popen(["target/debug/cairn-server", database, admin/"grants.json"],
-                          env=dict(os.environ, CAIRN_PORT="0"), text=True, stdout=subprocess.PIPE) as p:
-        try:
-            url = p.stdout.readline().strip()
-            assert url.startswith("http://127.0.0.1:")
-            yield url
-        finally:
-            p.kill()
 
 
 # A standalone test host is assigned a random loopback port on each start.
@@ -77,7 +64,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert (admin/"grants.json").read_bytes() == grants
     for grant in credentials["devices"].values():
         assert "token" not in grant and grant["token_hash"] in (admin/"grants.json").read_text()
-    with host(db, admin) as url:
+    with server(db, admin/"grants.json") as url:
         with subprocess.Popen(["target/vault-sync-probe", source, "sync"],
                               stdin=subprocess.PIPE, text=True) as client:
             try:
@@ -98,7 +85,7 @@ with tempfile.TemporaryDirectory() as tmp:
     backup = root/"restored.sqlite"
     copy_database(db, backup)
     recovered = pair(admin, "issue", "recovered", "http://127.0.0.1:47392")
-    with host(backup, admin) as url:
+    with server(backup, admin/"grants.json") as url:
         assert "versions 1" in run(fresh, code_for(url, recovered))
         assert files(source/"Vault") == files(fresh/"Vault")
         assert not (fresh/"Vault"/".obsidian").exists()
@@ -118,7 +105,7 @@ with tempfile.TemporaryDirectory() as tmp:
     media.write_bytes(original)
     writer = pair(admin, "init", "writer", "http://127.0.0.1:47392")
     reader = pair(admin, "issue", "reader", "http://127.0.0.1:47392")
-    with host(root/"db", admin) as url:
+    with server(root/"db", admin/"grants.json") as url:
         code = code_for(url, writer)
         run(source, code)
         # Errors inside the coordinated batch must unwind without blocking later scans.
@@ -166,7 +153,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (vault/"Media.bin").write_bytes(attachment)
     (vault/"Note.md").write_text("published")
     writer = pair(admin, "init", "writer", "http://127.0.0.1:47392")
-    with host(root/"db", admin) as url:
+    with server(root/"db", admin/"grants.json") as url:
         code = code_for(url, writer)
         run(source, code, "interrupt-upload")
         journal, = (source/"State").rglob("pending.bin")
@@ -203,6 +190,10 @@ with tempfile.TemporaryDirectory() as tmp:
         assert (peer/"Vault"/"Note recovered 2.md").read_text() == "after download"
         assert (peer/"Vault"/"New.md").read_text() == "added"
         assert (peer/"Vault"/"Media.bin").read_bytes() == attachment
+        (vault/"New.md").rename(vault/"Journal.md")
+        run(source, code, "interrupt-upload")
+        assert "move New.md -> Journal.md" in run(source, code)
+        assert not journal.exists()
     print("Recovery passed: compact upload and download journals, deferred installs and racing edits")
 
 
@@ -229,7 +220,7 @@ with tempfile.TemporaryDirectory() as tmp:
                                        input=code, text=True, timeout=20)
 
     first = manage("init", "owner", "--shared-folder", "--server", "http://127.0.0.1:47392")
-    with host(root/"group.sqlite", admin) as url:
+    with server(root/"group.sqlite", admin/"grants.json") as url:
         first = code_for(url, first)
         def control(code, *args):
             return subprocess.check_output(["target/vault-sync-probe", owner, *args],
@@ -237,17 +228,12 @@ with tempfile.TemporaryDirectory() as tmp:
 
         def api(code, change=None, path="members", epoch=None):
             auth = json.loads(base64.b64decode(code))
-            headers = {"Authorization": "Bearer " + auth["token"], "X-Cairn-Scope": "folder",
-                       "Content-Type": "application/json"}
+            headers = {"X-Cairn-Scope": "folder", "Content-Type": "application/json"}
             if epoch is not None:
                 headers["X-Cairn-Epoch"] = str(epoch)
-            request = Request(url + "/v1/shares/" + auth["share"] + "/" + path,
-                              headers=headers, data=json.dumps(change).encode() if change else None)
-            try:
-                with urlopen(request, timeout=5) as response:
-                    return response.status, response.read()
-            except HTTPError as error:
-                return error.code, error.read()
+            body = json.dumps(change).encode() if change else None
+            return call(url, f"/v1/shares/{auth['share']}/{path}", auth["token"], body,
+                        method="POST" if change else "GET", headers=headers, timeout=5)[:2]
 
         expired = control(first, "invite", "expired", "viewer")
         with sqlite3.connect(root/"group.sqlite") as con:
@@ -375,7 +361,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (source/"Vault"/"Media.bin").write_bytes(os.urandom(900_000))
     (source/"Vault"/"Empty.md").touch()
     first = pair(admin, "init", "apple", "http://127.0.0.1:47392")
-    with host(database, admin) as url:
+    with server(database, admin/"grants.json") as url:
         writer = code_for(url, first)
         viewer = subprocess.check_output(["python3", "deploy/pair.py", "issue", "agent",
             "--viewer", "--directory", admin, "--server", url], text=True)
@@ -458,6 +444,8 @@ with tempfile.TemporaryDirectory() as tmp:
                     assert select.select([watcher.stdout], [], [], 10)[0]
                     if json.loads(watcher.stdout.readline())["status"] == "installed":
                         break
+                else:
+                    raise AssertionError("Watcher never reported installed")
                 assert files(replica/"Vault") == files(source/"Vault")
             finally:
                 watcher.kill()
@@ -502,7 +490,7 @@ with tempfile.TemporaryDirectory() as tmp:
     note = source/"Vault"/"Plan.md"
     note.write_text("one")
     (source/"Vault"/"Image.bin").write_bytes(os.urandom(420000))
-    with host(database, admin) as url:
+    with server(database, admin/"grants.json") as url:
         code = code_for(url, owner)
         run(source, code)
         note.write_text("two")
@@ -534,7 +522,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert con.execute("SELECT min(seq) FROM ops").fetchone() == (1,)
     cold = root/"cold"
     (cold/"Vault").mkdir(parents=True)
-    with host(database, admin) as url:
+    with server(database, admin/"grants.json") as url:
         assert "versions 2 " in run(cold, code_for(url, owner))
         assert files(cold/"Vault") == files(source/"Vault")
         (cold/"Vault"/"Plan.md").write_text("four")

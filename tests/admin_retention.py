@@ -47,13 +47,13 @@ def server(db, grants):
                 proc.kill()
 
 
-def call(url, path, token, body=None, method=None, headers=None):
+def call(url, path, token=None, body=None, method=None, headers=None, *, timeout=10):
     req = Request(url + path, data=body, method=method or ("GET" if body is None else "PUT"),
-                  headers={"Authorization": f"Bearer {token}"})
+                  headers={"Authorization": f"Bearer {token}"} if token else {})
     for name, value in (headers or {}).items():
         req.add_header(name, value)
     try:
-        with urlopen(req, timeout=10) as response:
+        with urlopen(req, timeout=timeout) as response:
             return response.status, response.read(), response.headers
     except HTTPError as error:
         return error.code, error.read(), error.headers
@@ -295,6 +295,8 @@ def main():
                                                for b in plan["blocked"]), plan["blocked"]
             assert call(url, f"/v1/shares/{private}/next/{snapshot}", reader, headers=capable)[0] == 204
             plan = admin_json("retention", "plan", "--db", db, "--grants", grants)
+            [eligible] = plan["items"]
+            assert eligible["kind"] == "snapshot-history" and eligible["target"] == base, eligible
             unused = digest(secrets.token_hex(32))
             assert call(url, f"/v1/shares/{private}/private-devices/{unused}", writer, method="PUT")[0] == 204
             # An unused pairing code blocks like an unclaimed invitation, until it expires.
@@ -308,8 +310,7 @@ def main():
             assert unused not in {c["hash"] for c in admin_json(
                 "access", "list", "--db", db, "--grants", grants, "--share", private)}
             plan = admin_json("retention", "plan", "--db", db, "--grants", grants)
-            [item] = plan["items"]
-            assert item["kind"] == "snapshot-history" and item["target"] == base
+            assert plan["items"] == [eligible], plan
             admin("retention", "apply", "--db", db, "--grants", grants, "--plan", plan["digest"],
                   "--backup-dir", backups)
             status, _, headers = call(url, f"/v1/shares/{private}/next/start", reader)
@@ -390,10 +391,15 @@ def main():
             # Compaction returns the space even while the server has the database open.
             sql(db, "CREATE TABLE filler AS SELECT randomblob(4000000) AS data")
             sql(db, "DROP TABLE filler")
+            sql(db, "PRAGMA wal_checkpoint(TRUNCATE)")
+            before_size = db.stat().st_size
+            assert before_size >= 4_000_000, before_size
             admin("compact", "--db", db)
-            assert db.stat().st_size < 4_000_000, db.stat().st_size
+            after_size = db.stat().st_size
+            assert after_size < 4_000_000, (before_size, after_size)
 
-        assert "No grant" not in admin("stats", "--db", db, "--grants", grants).stdout
+        shares = admin_json("stats", "--db", db, "--grants", grants)["shares"]
+        assert {s["share"]: s["kind"] for s in shares} == {private: "private", folder: "folder"}, shares
     print("admin retention: ok")
 
 

@@ -180,7 +180,7 @@ fn decode(data: &str) -> Result<Vec<u8>, Status> {
         .ok_or(Status::BAD_REQUEST)
 }
 
-fn head(db: &Connection, share: &str, room: &str) -> rusqlite::Result<i64> {
+pub(crate) fn head(db: &Connection, share: &str, room: &str) -> rusqlite::Result<i64> {
     db.query_row(
         "SELECT COALESCE(MAX(seq),0) FROM live_ops_v1 WHERE share=?1 AND room=?2",
         params![share, room],

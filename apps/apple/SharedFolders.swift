@@ -264,15 +264,13 @@ extension Library {
               root == vault, selection == selectionAtPreview {
               incomingNote = previousIncoming
             }
-            if result == .installed {
+            // Finder renames may already be on disk when we publish them.
+            let refresh = result == .installed || (result == .noLocalWrites && !preview.moves.isEmpty)
+            if refresh {
               if let rename, root == vault, selection == rename.from {
                 renamedNote = rename
               }
-              let prefix = entry.folder.isEmpty ? "" : entry.folder + "/"
-              let moves = Dictionary(uniqueKeysWithValues: preview.moves.map {
-                (prefix + $0.key, prefix + $0.value)
-              })
-              didInstallSync(vault, moves: moves)
+              didInstallSync(vault, folder: entry.folder, preview: preview, applied: preview.plan)
             }
             guard root == vault else { return }
             guard SavedPair.generation == snapshot else {
@@ -300,7 +298,7 @@ extension Library {
                   snapshot: snapshot)
               }
             }
-            if result == .installed, !once {
+            if refresh, !once {
               try await refreshSyncIndex(vault, account: account)
               break
             }

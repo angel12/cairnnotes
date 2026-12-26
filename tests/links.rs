@@ -7,16 +7,8 @@ fn destinations_are_source_ranges() {
         links.iter().map(|l| l.target.as_str()).collect::<Vec<_>>(),
         ["A#Map", "../B%20C.md#tag", "photo.png", "folder/a.jpg"]
     );
-    let utf16: Vec<_> = text.encode_utf16().collect();
     for link in &links {
-        assert_eq!(
-            String::from_utf16(
-                &utf16[link.destination as usize
-                    ..(link.destination + link.destination_length) as usize]
-            )
-            .unwrap(),
-            link.target
-        );
+        assert_eq!(destination_text(text, link), link.target);
     }
     assert!(links[2].embed && links[3].embed);
 }
@@ -188,6 +180,7 @@ fn escaped_and_entity_destinations_are_indexed() {
         ("[x](a&amp;b.md)\n", "a&b.md", "a&amp;b.md"),
         ("[x](<a\\>b.md>)\n", "a>b.md", "a\\>b.md"),
         ("[x](a\\(b.md \"t\")\n", "a(b.md", "a\\(b.md"),
+        ("[x](a\\)b.md)\n", "a)b.md", "a\\)b.md"),
         ("[x](a(b).md)\n", "a(b).md", "a(b).md"),
         ("![x](caf&eacute;.png)\n", "café.png", "caf&eacute;.png"),
     ] {

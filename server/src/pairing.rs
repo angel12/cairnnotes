@@ -202,21 +202,9 @@ pub fn prune(db: &Connection, grants: &[Grant], now: i64) -> rusqlite::Result<us
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::database;
 
     const SHARE: &str = "0123456789abcdef0123456789abcdef";
-
-    fn database() -> Connection {
-        let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(
-            "CREATE TABLE ops (
-              share TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL,
-              envelope BLOB NOT NULL, PRIMARY KEY(share,seq), UNIQUE(share,id)
-            ) STRICT;",
-        )
-        .unwrap();
-        crate::initialize(&db).unwrap();
-        db
-    }
 
     fn grant(hash: &str, write: bool) -> Grant {
         Grant {

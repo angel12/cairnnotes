@@ -78,9 +78,17 @@ pub struct Matches {
     pub next_offset: Option<usize>,
 }
 
+// Byte offsets just after each CommonMark line ending, preserving the original bytes.
+fn line_ends(body: &str) -> impl Iterator<Item = usize> + '_ {
+    body.match_indices(['\r', '\n']).filter_map(|(i, ch)| {
+        (ch == "\n" || body.as_bytes().get(i + 1) != Some(&b'\n')).then_some(i + 1)
+    })
+}
+
 impl Note {
-    /// Return up to `limit` bytes from `offset`, ending after a newline when one falls in
+    /// Aim for up to `limit` bytes from `offset`, ending after a newline when one falls in
     /// the second half of the range. `None` returns the rest of the note.
+    /// A shorter limit still returns one complete UTF-8 character when available.
     pub fn page(self, offset: usize, limit: Option<usize>) -> io::Result<NotePage> {
         let body = &self.body;
         let size = body.len();
@@ -92,24 +100,25 @@ impl Note {
         let end = match limit {
             Some(0) => return Err(io::Error::other("limit must be at least 1")),
             Some(limit) if offset.saturating_add(limit) < size => {
-                let window = &body[offset..body.floor_char_boundary(offset + limit)];
-                match window.rfind('\n').filter(|n| *n >= window.len() / 2) {
-                    Some(newline) => offset + newline + 1,
+                let mut end = body.floor_char_boundary(offset + limit);
+                if end == offset {
                     // Always make progress, even when the limit is shorter than a character.
-                    None if window.is_empty() => {
-                        offset + body[offset..].chars().next().map_or(0, char::len_utf8)
+                    body.ceil_char_boundary(offset + limit)
+                } else {
+                    // Leave CRLF together when doing so still returns a nonempty page.
+                    if end > offset + 1 && &body.as_bytes()[end - 1..=end] == b"\r\n" {
+                        end -= 1;
                     }
-                    None => offset + window.len(),
+                    line_ends(&body[offset..end])
+                        .last()
+                        .filter(|n| *n > (end - offset) / 2)
+                        .map_or(end, |n| offset + n)
                 }
             }
             _ => size,
         };
         Ok(NotePage {
-            start_line: body.as_bytes()[..offset]
-                .iter()
-                .filter(|b| **b == b'\n')
-                .count()
-                + 1,
+            start_line: line_ends(body).take_while(|end| *end <= offset).count() + 1,
             body: body[offset..end].to_owned(),
             next_offset: (end < size).then_some(end),
             path: self.path,
@@ -236,6 +245,7 @@ fn name_key(path: &str) -> String {
 pub(crate) fn spelling(dir: &File, part: &str) -> io::Result<Option<String>> {
     let key = link_key(part);
     let mut found = None;
+    let mut ambiguous = false;
     for entry in Dir::read_from(dir)? {
         let entry = entry?;
         let Ok(name) = entry.file_name().to_str() else {
@@ -245,13 +255,14 @@ pub(crate) fn spelling(dir: &File, part: &str) -> io::Result<Option<String>> {
             return Ok(Some(part.to_owned()));
         }
         if visible(name) && link_key(name) == key {
-            if found.is_some() {
-                return Err(io::Error::other(format!(
-                    "several names match {part} ignoring case; use the exact listed path"
-                )));
-            }
+            ambiguous |= found.is_some();
             found = Some(name.to_owned());
         }
+    }
+    if ambiguous {
+        return Err(io::Error::other(format!(
+            "several names match {part} ignoring case; use the exact listed path"
+        )));
     }
     Ok(found)
 }
@@ -335,11 +346,13 @@ impl Vault {
         if !metadata.is_file() || metadata.nlink() != 1 {
             return Err(io::Error::other("expected a regular, unshared file"));
         }
-        let mut body = String::new();
-        file.take(MAX_BYTES + 1).read_to_string(&mut body)?;
+        let mut body = Vec::new();
+        file.take(MAX_BYTES + 1).read_to_end(&mut body)?;
         if body.len() as u64 > MAX_BYTES {
             return Err(io::Error::other("note exceeds 4 MiB"));
         }
+        let body = String::from_utf8(body)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "note is not valid UTF-8"))?;
         Ok(Note {
             path: path.to_owned(),
             revision: sha256_hex(body.as_bytes()),

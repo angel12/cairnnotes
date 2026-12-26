@@ -18,14 +18,12 @@
 body,
 h1,
 h2,
-h3,
 p,
 form {
   margin: 0;
 }
 h1,
 h2,
-h3,
 .brand,
 strong {
   font-weight: 630;
@@ -38,25 +36,21 @@ h1 {
 h2 {
   font-size: 19px;
 }
-h3 {
-  font-size: 16px;
-}
 p,
-small,
-.sub {
+small {
   color: var(--dim);
 }
 p {
   margin-top: 6px;
 }
-small,
-.sub {
+small {
   display: block;
   font-size: 13px;
   letter-spacing: 0;
   font-weight: 400;
 }
-svg {
+button > svg,
+.symbol > svg {
   width: 19px;
   height: 19px;
   flex: none;
@@ -138,14 +132,11 @@ select {
   width: 100%;
   font-weight: 400;
 }
-textarea,
-code {
+textarea {
   font:
     13px/1.6 ui-monospace,
     monospace;
   overflow-wrap: anywhere;
-}
-textarea {
   resize: vertical;
   min-height: 100px;
 }
@@ -181,6 +172,7 @@ input[type="checkbox"] {
 .brand svg {
   width: 36px;
   height: 36px;
+  flex: none;
 }
 .login {
   display: grid;
@@ -493,9 +485,6 @@ dialog .actions {
 #notice.error {
   background: #902f2d;
 }
-#plan:empty {
-  display: none;
-}
 @media (max-width: 840px) {
   aside {
     position: static;
@@ -525,8 +514,7 @@ dialog .actions {
     grid-area: 1/2;
     padding: 0;
   }
-  .profile,
-  .foot > small {
+  .profile {
     display: none;
   }
   main {

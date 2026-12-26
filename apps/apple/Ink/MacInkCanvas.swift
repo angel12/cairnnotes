@@ -5,6 +5,9 @@
   extension InkDocument.Stroke {
     func hit(_ point: CGPoint) -> Bool {
       guard let stroke = try? pencilStroke() else { return false }
+      if let mask = stroke.mask, !mask.contains(point.applying(stroke.transform.inverted())) {
+        return false
+      }
       let radius = tool == .marker ? 14.0 : 7.0
       for sample in stroke.path.interpolatedPoints(by: .distance(3)) {
         let position = sample.location.applying(stroke.transform)

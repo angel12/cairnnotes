@@ -10,8 +10,8 @@
 //! the operations `similar::TextDiff` returns; once the budget is spent, every
 //! range still unresolved becomes one delete and one insert, just as
 //! `similar` does when its deadline passes.
+use similar::DiffOp;
 use similar::algorithms::{Capture, Compact, DiffHook, IdentifyDistinct, Replace};
-use similar::{DiffOp, DiffableStr};
 use std::ops::{Index, IndexMut, Range};
 
 /// Diff two token sequences, spending at most about `budget` comparisons.
@@ -81,16 +81,6 @@ pub(crate) fn unchanged(ops: &[DiffOp]) -> usize {
         .filter(|op| op.tag() == similar::DiffTag::Equal)
         .map(|op| op.old_range().len())
         .sum()
-}
-
-/// Word tokens as `similar::TextDiff::from_words` splits them.
-pub(crate) fn words(text: &str) -> Vec<&str> {
-    text.tokenize_words()
-}
-
-/// Character tokens as `similar::TextDiff::from_chars` splits them.
-pub(crate) fn chars(text: &str) -> Vec<&str> {
-    text.tokenize_chars()
 }
 
 fn capture<Old, New>(
@@ -357,7 +347,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use similar::TextDiff;
+    use similar::{DiffableStr, TextDiff};
 
     fn sample(seed: u64, len: usize) -> String {
         // Small alphabet so diffs have long common runs and many snakes.
@@ -381,12 +371,12 @@ mod tests {
             let b = sample(seed * 31 + 7, len + usize::try_from(seed % 13).unwrap_or(0));
             let chars = TextDiff::from_chars(a.as_str(), b.as_str());
             assert_eq!(
-                diff_tokens(&super::chars(&a), &super::chars(&b), u64::MAX),
+                diff_tokens(&a.tokenize_chars(), &b.tokenize_chars(), u64::MAX),
                 chars.ops()
             );
             let words = TextDiff::from_words(a.as_str(), b.as_str());
             assert_eq!(
-                diff_tokens(&super::words(&a), &super::words(&b), u64::MAX),
+                diff_tokens(&a.tokenize_words(), &b.tokenize_words(), u64::MAX),
                 words.ops()
             );
         }
@@ -397,7 +387,7 @@ mod tests {
     fn small_budgets_fall_back_to_replacements() {
         let a = sample(1, 2000);
         let b = sample(2, 2000);
-        let (old, new) = (super::chars(&a), super::chars(&b));
+        let (old, new) = (a.tokenize_chars(), b.tokenize_chars());
         for budget in [0, 1, 100, 10_000] {
             let mut rebuilt = String::new();
             for op in diff_tokens(&old, &new, budget) {

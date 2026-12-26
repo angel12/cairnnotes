@@ -39,10 +39,6 @@ fn transient(message: impl fmt::Display) -> anyhow::Error {
     Transient(message.to_string()).into()
 }
 
-fn is_transient(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<Transient>().is_some()
-}
-
 /// Seconds to wait before retry number `failures` (from 1), doubling up to a cap.
 fn backoff(interval: u64, failures: u32) -> u64 {
     let factor = 1u64
@@ -332,7 +328,7 @@ pub fn run(root: &Path, watch: Option<u64>, json: bool) -> Result<()> {
                 eprintln!("Last complete pull {}s ago", now().saturating_sub(at));
             }
             // Network and server outages pass; anything else needs a person.
-            let Some(seconds) = watch.filter(|_| is_transient(&error)) else {
+            let Some(seconds) = watch.filter(|_| error.is::<Transient>()) else {
                 return Err(error);
             };
             failures += 1;
@@ -425,17 +421,32 @@ mod tests {
             key: String::new(),
             share: share(),
         };
+        listener.set_nonblocking(true).unwrap();
         let handle = thread::spawn(move || {
+            let timeout = Duration::from_secs(5);
+            let deadline = std::time::Instant::now() + timeout;
             let mut requests = Vec::new();
             for response in responses {
-                let (mut stream, _) = listener.accept().unwrap();
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(std::time::Instant::now() < deadline, "missing sync request");
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(error) => panic!("accept failed: {error}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(timeout)).unwrap();
+                stream.set_write_timeout(Some(timeout)).unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0, "unexpected EOF");
                 requests.push(line.trim().to_owned());
                 while line != "\r\n" {
                     line.clear();
-                    reader.read_line(&mut line).unwrap();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0, "unexpected EOF");
                 }
                 if let Some(response) = response {
                     stream.write_all(&response).unwrap();
@@ -497,8 +508,12 @@ mod tests {
         let (result, archive, requests) = fetch(responses);
         result.unwrap();
         assert_eq!(archive.head, Some(id));
-        assert!(requests[0].ends_with("/next/start HTTP/1.1"));
-        assert!(requests[1].contains(&format!("/next/{} ", writer.records[0].0)));
+        let cursors =
+            std::iter::once("start").chain(writer.records.iter().map(|(id, _)| id.as_str()));
+        let expected: Vec<_> = cursors
+            .map(|cursor| format!("GET /v1/shares/{}/next/{cursor} HTTP/1.1", share()))
+            .collect();
+        assert_eq!(requests, expected);
     }
 
     #[test]
@@ -516,7 +531,7 @@ mod tests {
         ] {
             let (result, archive, _) = fetch(responses);
             let error = result.unwrap_err();
-            assert!(is_transient(&error), "{error:#}");
+            assert!(error.is::<Transient>(), "{error:#}");
             assert_eq!(archive.sequence(), 0);
         }
         // Nothing listening: connection refused.
@@ -538,7 +553,7 @@ mod tests {
             &mut false,
         )
         .unwrap_err();
-        assert!(is_transient(&error), "{error:#}");
+        assert!(error.is::<Transient>(), "{error:#}");
     }
 
     #[test]
@@ -566,7 +581,7 @@ mod tests {
         ] {
             let (result, _, _) = fetch(responses);
             let error = result.unwrap_err();
-            assert!(!is_transient(&error), "{error:#}");
+            assert!(!error.is::<Transient>(), "{error:#}");
         }
     }
 

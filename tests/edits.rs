@@ -23,14 +23,6 @@ fn prose(seed: u64, bytes: usize) -> String {
     text
 }
 
-/// The longest prefix of `text` of at most `bytes` bytes.
-fn cut(text: &str, mut bytes: usize) -> usize {
-    while !text.is_char_boundary(bytes) {
-        bytes -= 1;
-    }
-    bytes
-}
-
 /// Lines in a vocabulary `prose` never uses, so a diff cannot align them.
 fn pasted(lines: usize) -> String {
     (0..lines).map(|i| format!("PASTE-{i}\n")).collect()
@@ -58,7 +50,7 @@ fn sprinkle(text: &str, every: usize, marker: &str) -> String {
 fn large_pastes_and_rewrites_finish_quickly() {
     let note = prose(1, 2_000);
     let base = edit(&[], &note, "Note.md").unwrap();
-    let at = cut(&note, 1_000);
+    let at = note.floor_char_boundary(1_000);
     let with_paste = format!("{}{}{}", &note[..at], prose(2, 400_000), &note[at..]);
     let started = Instant::now();
     let after_paste = edit(&base.bytes, &with_paste, "Note.md").unwrap();
@@ -82,7 +74,10 @@ fn large_concurrent_edits_converge() {
     let note = prose(4, 60_000);
     let origin = edit(&[], &note, "Note.md").unwrap();
     let left_body = sprinkle(&note, 40, "·L");
-    let (keep, resume) = (cut(&note, 20_000), cut(&note, 30_000));
+    let (keep, resume) = (
+        note.floor_char_boundary(20_000),
+        note.floor_char_boundary(30_000),
+    );
     let block = pasted(500);
     let right_body = format!("{block}{}{}", &note[..keep], &note[resume..]);
     let left = edit(&origin.bytes, &left_body, "Note.md").unwrap();
@@ -186,6 +181,29 @@ fn replica_growth_per_edit_call_is_bounded() {
         (8..=24).contains(&per_call),
         "{per_call} bytes of metadata per edit call"
     );
+}
+
+#[test]
+fn adjacent_markdown_edits_must_preserve_word_boundaries() {
+    for (base, left, right, expected) in [
+        ("Meet at 3\n", "Meet at 3", "Meet at 3\n0 people\n", None),
+        ("山\r\n", "山", "山\r\n道", None),
+        (
+            "Meet at 3\n",
+            "Meet at 3 ",
+            "Meet at 3\n0 people\n",
+            Some("Meet at 3 0 people\n"),
+        ),
+        ("one two", "new two", "one\ttwo", Some("new\ttwo")),
+    ] {
+        for (a, b) in [(left, right), (right, left)] {
+            assert_eq!(
+                merge_markdown(base, a, b).as_deref(),
+                expected,
+                "{a:?} + {b:?}"
+            );
+        }
+    }
 }
 
 /// Issue #85: the word diffs in `merge_markdown` used a 200 ms deadline, so a

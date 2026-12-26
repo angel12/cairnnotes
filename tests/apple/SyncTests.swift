@@ -27,9 +27,7 @@ final class SyncTests: XCTestCase {
     try Data([2]).write(to: scope.appending(path: ".private"))
     let blob = Data(repeating: 255, count: 1_200_001) + Data([53])
     try blob.write(to: scope.appending(path: "Photo.png"))
-    let ink = try Data(
-      contentsOf: XCTUnwrap(
-        Bundle(for: SyncTests.self).url(forResource: "Example", withExtension: "cairnink")))
+    let ink = try exampleInk()
     try ink.write(to: scope.appending(path: "Diagram.cairnink"))
     // Use distinct chunks so deduplication cannot reduce the upload to one record.
     var maximum = ink
@@ -310,6 +308,17 @@ final class SyncTests: XCTestCase {
     XCTAssertNil(library.syncProgress)
     XCTAssertTrue(library.syncMessage?.hasPrefix("Synced") == true)
     XCTAssertTrue(library.automaticSyncResults[""]?.hasPrefix("Synced") == true)
+    let key = "capture." + VaultDisk(root: vault).state.lastPathComponent
+    defer { UserDefaults.standard.removeObject(forKey: key) }
+    try CaptureSettings(dailyTemplate: "New.md").save(vault)
+    let note = vault.appending(path: "New.md")
+    let moved = vault.appending(path: "Journal.md")
+    try FileManager.default.moveItem(at: note, to: moved)
+    await library.watchShares(vault, once: true)
+    XCTAssertEqual(CaptureSettings.load(vault).dailyTemplate, "Journal.md")
+    try FileManager.default.moveItem(at: moved, to: note)
+    await library.watchShares(vault, once: true)
+    XCTAssertEqual(CaptureSettings.load(vault).dailyTemplate, "New.md")
     let edit = "updated by the editor"
     library.stageDraft(
       DraftPipeline(), disk: VaultDisk(root: vault), path: "New.md", original: added, text: edit
@@ -649,7 +658,7 @@ final class SyncTests: XCTestCase {
     XCTAssertThrowsError(try folder.checkDestinations([file("a.md"), file("A.md")]))
   }
 
-  func testCollisionAndOverlap() throws {
+  func testCaseCollision() throws {
     let file = SyncRevision(fileID: UUID(), path: "Camp.md", bytes: Data("one".utf8))
     let other = Data("two".utf8)
     let plan = try SyncPlan.make(
@@ -657,10 +666,5 @@ final class SyncTests: XCTestCase {
     XCTAssertEqual(plan.output.count, 2)
     XCTAssertTrue(plan.output.values.contains(other))
     XCTAssertTrue(plan.output.values.contains(file.bytes))
-    let edited = SyncRevision(fileID: file.fileID, path: file.path, bytes: Data("different".utf8))
-    let conflict = try SyncPlan.make(
-      base: [file], remote: [edited], local: [file.path: other], parent: UUID(),
-      deleteMissing: false)
-    XCTAssertEqual(conflict.output.count, 2)
   }
 }

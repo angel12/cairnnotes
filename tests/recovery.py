@@ -1,5 +1,4 @@
 """Kill the local writer immediately after its durable draft checkpoint."""
-import hashlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -21,8 +20,7 @@ assert process.returncode == -9
 assert (vault / "Welcome.md").read_bytes() == Path("tests/fixtures/Vault/Welcome.md").read_bytes()
 subprocess.run(["target/local-probe", vault, "recover"], check=True)
 png, = vault.glob("Image-*.png")
-assert hashlib.sha256(png.read_bytes()).digest() == hashlib.sha256(
-    Path("tests/fixtures/Vault/Flag.png").read_bytes()).digest()
+assert png.read_bytes() == Path("tests/fixtures/Vault/Flag.png").read_bytes()
 print("Local vault:", vault)
 assert (root / "Recovery").is_dir()
 assert not list((root / "Recovery").rglob("*.draft"))

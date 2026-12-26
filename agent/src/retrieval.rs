@@ -1,5 +1,5 @@
 //! Rank saved passages. Only embedding vectors are cached, never a list of authorized paths.
-use crate::{Vault, model};
+use crate::{Vault, line_ends, model};
 use cairn::link_key;
 use model2vec_rs::model::StaticModel;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
@@ -61,10 +61,7 @@ fn headings(body: &str) -> Vec<(usize, String)> {
         match event {
             Event::Start(Tag::Heading { .. }) => {
                 let start = range.start.max(counted);
-                line += body.as_bytes()[counted..start]
-                    .iter()
-                    .filter(|b| **b == b'\n')
-                    .count();
+                line += line_ends(&body[counted..start]).count();
                 counted = start;
                 current = Some(String::new());
             }
@@ -95,26 +92,27 @@ fn passages(body: &str, mut emit: impl FnMut(Passage<'_>)) {
     let mut first = 1;
     let mut offset = 0;
     let mut last = 0;
-    for (i, line) in body.split_inclusive('\n').enumerate() {
+    let tail = (!body.is_empty() && !body.ends_with(['\r', '\n'])).then_some(body.len());
+    for (i, end) in line_ends(body).chain(tail).enumerate() {
+        let line = &body[offset..end];
         let line_no = i + 1;
         let trimmed = line.trim();
         let title = titles
             .next_if(|(at, _)| *at == line_no)
             .map(|(_, title)| title.trim());
-        let is_heading = title.is_some();
-        if is_heading || trimmed.is_empty() || offset + line.len() - start > MAX {
+        if title.is_some() || trimmed.is_empty() || end - start > MAX {
             if start < offset {
                 emit(Passage {
                     heading,
                     start: first,
                     end: i,
-                    text: &body[start..offset],
+                    text: body[start..offset].trim(),
                 });
             }
             start = offset;
             first = line_no;
         }
-        offset += line.len();
+        offset = end;
         last = line_no;
         if let Some(title) = title {
             heading = Some(&title[..title.floor_char_boundary(160)]).filter(|t| !t.is_empty());
@@ -129,14 +127,17 @@ fn passages(body: &str, mut emit: impl FnMut(Passage<'_>)) {
                 .rfind(char::is_whitespace)
                 .filter(|n| *n >= MAX / 2)
                 .map_or(boundary, |n| start + n);
-            emit(Passage {
-                heading,
-                start: first,
-                end: line_no,
-                text: &body[start..end],
-            });
-            start = end;
-            first = line_no;
+            let text = body[start..end].trim();
+            if !text.is_empty() {
+                emit(Passage {
+                    heading,
+                    start: line_no,
+                    end: line_no,
+                    text,
+                });
+            }
+            start = offset - body[end..offset].trim_start().len();
+            first = line_no + usize::from(start == offset);
         }
     }
     if start < offset {
@@ -144,7 +145,7 @@ fn passages(body: &str, mut emit: impl FnMut(Passage<'_>)) {
             heading,
             start: first,
             end: last,
-            text: &body[start..offset],
+            text: body[start..offset].trim(),
         });
     }
 }
@@ -272,7 +273,7 @@ impl Retriever {
                 let context = format!(
                     "{title}\n{}\n{}",
                     passage.heading.unwrap_or_default(),
-                    passage.text.trim()
+                    passage.text
                 );
                 let normalized = link_key(&context);
                 let tokens = terms(&normalized);
@@ -304,7 +305,7 @@ impl Retriever {
                         heading: passage.heading.map(str::to_owned),
                         start_line: passage.start,
                         end_line: passage.end,
-                        excerpt: passage.text.trim().to_owned(),
+                        excerpt: passage.text.to_owned(),
                         score,
                     });
                 }
@@ -340,7 +341,7 @@ mod tests {
                 p.heading.map(str::to_owned),
                 p.start,
                 p.end,
-                p.text.trim().to_owned(),
+                p.text.to_owned(),
             ))
         });
         result
@@ -387,28 +388,47 @@ mod tests {
         assert_eq!(parts.last().unwrap().1, 7);
     }
 
+    #[test]
+    fn citations_follow_each_markdown_line_ending() {
+        for newline in ["\n", "\r\n", "\r"] {
+            let body = [
+                "# One", "", "first", "# Two", "", "second", "# Three", "", "third",
+            ]
+            .join(newline);
+            let parts = split(&body);
+            assert_eq!(parts[3], (Some("Two".into()), 6, 6, "second".into()));
+            assert_eq!(parts[5], (Some("Three".into()), 9, 9, "third".into()));
+
+            let full = "x".repeat(768);
+            let body = format!("{full}{newline}banana");
+            assert_eq!(
+                split(&body),
+                [(None, 1, 1, full), (None, 2, 2, "banana".into())]
+            );
+        }
+    }
+
     proptest! {
         #[test]
         fn passages_cover_every_visible_byte_within_their_lines(
             body in proptest::collection::vec(
                 prop_oneof![
                     Just("`"), Just("~"), Just("#"), Just(" "), Just("    "), Just("\n"),
-                    Just("\r\n"), Just("é"), Just("🌲"), Just("word"), Just("> "), Just("---"),
+                    Just("\r"), Just("\r\n"), Just("é"), Just("🌲"), Just("word"), Just("> "), Just("---"),
                 ],
                 0..400,
             ).prop_map(|parts| parts.concat())
         ) {
-            let lines = body.split_inclusive('\n').count();
-            let line_of = |offset: usize| body.as_bytes()[..offset].iter().filter(|b| **b == b'\n').count() + 1;
+            let line_of = |offset: usize| body[..offset].replace("\r\n", "\n").matches(['\r','\n']).count() + 1;
             let mut covered = vec![false; body.len()];
             let mut previous = 0;
             passages(&body, |p| {
                 let at = p.text.as_ptr() as usize - body.as_ptr() as usize;
                 assert!(at >= previous, "passages overlap or go backwards");
                 assert!(!p.text.is_empty() && p.text.len() <= 768);
-                assert!(1 <= p.start && p.start <= p.end && p.end <= lines);
+                assert_eq!(p.text, p.text.trim());
                 assert_eq!(line_of(at), p.start);
-                assert!(line_of(at + p.text.len() - 1) <= p.end);
+                assert_eq!(line_of(at + p.text.len()), p.end);
                 assert!(p.heading.is_none_or(|h| !h.is_empty() && h.len() <= 160));
                 covered[at..at + p.text.len()].fill(true);
                 previous = at + p.text.len();

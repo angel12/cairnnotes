@@ -136,6 +136,11 @@ struct SyncArchive: Sendable {
     return start == bytes.endIndex
   }
 
+  // Journal recovery needs prior names, not the old attachment bytes.
+  func paths(in version: SyncVersion) async throws -> [(UUID, String)] {
+    try await manifest(version).map { ($0.id, $0.path) }
+  }
+
   func files(_ id: UUID?, matching path: String? = nil, local: [String: Data] = [:])
     async throws -> [SyncRevision]
   {
@@ -143,8 +148,7 @@ struct SyncArchive: Sendable {
     guard let version = history.first(where: { $0.id == id }) else {
       throw SyncFault.historyChanged
     }
-    let manifest = try await read(version.manifest)
-    let entries = try JSONDecoder().decode([Entry].self, from: manifest)
+    let entries = try await manifest(version)
     var result: [SyncRevision] = []
     var ids = Set<UUID>()
     var names = Set<String>()

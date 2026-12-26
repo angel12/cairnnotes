@@ -92,8 +92,9 @@ Take backups with `cairn-server admin backup create` while the server runs. It c
 
 ```sh
 docker compose -f deploy/compose.yaml exec -T cairn cairn-server admin backup create \
-  --db /data/log.sqlite --grants /run/cairn/grants.json --out /backups
-docker compose -f deploy/compose.yaml cp cairn:/backups ./cairn-backups
+  --db /data/log.sqlite --grants /run/cairn/grants.json --out /backups &&
+  destination=$(mktemp -d ./cairn-backups.XXXXXXXX) &&
+  docker compose -f deploy/compose.yaml cp cairn:/backups/. "$destination/"
 ```
 
 Move the copied directory to protected storage off the host. [Operations](operations.md#disaster-recovery) covers scheduling, restore and restore drills. Keep a separate offline recovery file. Do not copy `log.sqlite` with `cp` or `docker compose cp` while the server runs. A file copy is consistent only with the server stopped, and only together with any `log.sqlite-journal`, `log.sqlite-wal` or `log.sqlite-shm` file beside it.

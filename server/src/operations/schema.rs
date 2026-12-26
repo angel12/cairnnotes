@@ -27,11 +27,7 @@ pub fn is_denial(status: u16) -> bool {
 /// Must run after the `ops`, `live_ops_v1`, `checkpoints_v1`, `members_v1`,
 /// `live_rooms_v1` and `live_tombstones_v1` tables exist.
 pub fn initialize(db: &Connection) -> rusqlite::Result<()> {
-    let fresh_usage: bool = !db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='share_usage_v1')",
-        [],
-        |r| r.get(0),
-    )?;
+    let fresh_usage = !crate::admin::has_table(db, "share_usage_v1")?;
     db.execute_batch(&format!(
         "CREATE TABLE IF NOT EXISTS audit_v1 (
           at INTEGER NOT NULL, action TEXT NOT NULL, actor TEXT, share TEXT, status INTEGER NOT NULL

@@ -31,11 +31,20 @@ private struct LivePosition: Codable {
   let end: Data?
 }
 
-struct LiveCursor: Equatable {
+struct LivePeer: Equatable, Sendable {
   let id: String
   let name: String
+  /// Start of the peer's selection, in UTF-16 units. The caret is drawn here.
   let offset: Int
+  /// UTF-16 units selected from `offset`; zero for a bare caret.
   let length: Int
+
+  init(id: String, name: String, offset: Int, length: Int = 0) {
+    self.id = id
+    self.name = name
+    self.offset = offset
+    self.length = length
+  }
 }
 
 /// The relay orders encrypted deltas. Concurrent writes are merged against
@@ -66,7 +75,7 @@ struct LiveCursor: Equatable {
   private var refreshAt = ContinuousClock.now
   private var lastCaret: NSRange?
   private var lastPositions: [String] = []
-  private var lastCursors: [LiveCursor] = []
+  private var lastCursors: [LivePeer] = []
   private var confirmed: Replica
   private var working: Replica
   private var positions: [String] = []
@@ -330,7 +339,7 @@ struct LiveCursor: Equatable {
       endpoint.appending(path: "retire"), body: body, json: true, method: "POST")
   }
 
-  func cursors() -> [LiveCursor] {
+  func cursors() -> [LivePeer] {
     if lastPositions == positions { return lastCursors }
     lastPositions = positions
     var seen = Set<String>()
@@ -345,7 +354,7 @@ struct LiveCursor: Equatable {
       else { return nil }
       let end = position.end.flatMap { try? liveOffset(state: working.bytes, anchor: $0) } ?? offset
       guard end <= working.body.utf16.count else { return nil }
-      return LiveCursor(
+      return LivePeer(
         id: position.peer, name: String(position.name.filter { !$0.isNewline }.prefix(32)),
         offset: Int(min(offset, end)), length: abs(Int(end) - Int(offset)))
     }
@@ -444,9 +453,8 @@ struct LiveHistory: Sendable {
       // A legacy client or an explicit restore started a new lineage.
       return nil
     }
-    let room = Self.room(share: share, key: key, file: old, version: version)
-    let cache = state.appending(path: "live-" + room)
-    let cached = FileManager.default.fileExists(atPath: cache.path)
+    let cache = cache(for: old)
+    let cached = FileManager.default.fileExists(atPath: cache.url.path)
     if !cached, local == old.bytes {
       guard remote.document != nil else { return nil }
       // Never adopt a state whose text differs from the published file.
@@ -462,10 +470,9 @@ struct LiveHistory: Sendable {
     let base = try Self.replica(old, text: original)
     var localReplica = base
     if cached {
-      let box = try AES.GCM.SealedBox(combined: Data(contentsOf: cache))
-      let aad = Data("cairn/live/v1/\(share)/\(room)/cache".utf8)
+      let box = try AES.GCM.SealedBox(combined: Data(contentsOf: cache.url))
       let checkpoint = try JSONDecoder().decode(LiveCheckpoint.self,
-        from: AES.GCM.open(box, using: key, authenticating: aad))
+        from: AES.GCM.open(box, using: key, authenticating: cache.aad))
       let saved = try merge(state: base.bytes, remote: checkpoint.working)
       // A user may keep typing offline after saving a live edit. Diff from
       // the cached replica so the server and disk retain the same item IDs.

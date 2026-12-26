@@ -4,7 +4,6 @@ the audit tail, a short load run and a disaster-recovery restore.
 Run after `cargo build -p cairn-server`; CAIRN_SERVER overrides the binary.
 """
 from contextlib import contextmanager
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,28 +12,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+
+from admin_retention import call, digest
 
 os.umask(0o077)
 
 BINARY = os.environ.get("CAIRN_SERVER", "target/debug/cairn-server")
 ROOT = Path(__file__).resolve().parent.parent
-
-
-def digest(token):
-    return hashlib.sha256(token.encode()).hexdigest()
-
-
-def call(url, path, token=None, body=None, method=None):
-    req = Request(url + path, data=body, method=method or ("GET" if body is None else "PUT"))
-    if token is not None:
-        req.add_header("Authorization", f"Bearer {token}")
-    try:
-        with urlopen(req, timeout=10) as response:
-            return response.status, response.read(), response.headers
-    except HTTPError as error:
-        return error.code, error.read(), error.headers
 
 
 @contextmanager
@@ -138,13 +122,8 @@ def run(root):
         # Only the first frame fits in the remaining 100 bytes. Neither may commit.
         frames = b"".join(secrets.token_hex(16).encode() + (80).to_bytes(4, "big") + os.urandom(80)
                           for _ in range(2))
-        req = Request(f"{url}/v1/shares/{small}/parts", data=frames, method="PUT",
-                      headers={"Authorization": f"Bearer {token}", "X-Cairn-Retention": "1"})
-        try:
-            urlopen(req, timeout=10)
-            raise AssertionError("Batch exceeded quota")
-        except HTTPError as error:
-            assert error.code == 507
+        assert call(url, f"/v1/shares/{small}/parts", token, frames,
+                    headers={"X-Cairn-Retention": "1"})[0] == 507
         assert len(replay(url, small, token)) == 2
 
         # Health reflects the grants file the server re-reads.

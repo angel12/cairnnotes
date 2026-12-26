@@ -65,10 +65,6 @@ final class InkAppearanceTests: XCTestCase {
     #endif
   }
 
-  private func underDarkAppearance<T>(_ work: () throws -> T) throws -> T {
-    try under(dark: true, work)
-  }
-
   private func under<T>(dark: Bool, _ work: () throws -> T) throws -> T {
     #if os(macOS)
       var result: Result<T, Error>?
@@ -127,13 +123,31 @@ final class InkAppearanceTests: XCTestCase {
 
   func testOffscreenRenderStaysLightUnderDarkAppearance() async throws {
     let drawing = blackStroke()
-    let main = try underDarkAppearance {
+    let main = try under(dark: true) {
       try darkest(InkDocument.Page.bitmap(drawing, rect: rect, scale: 2))
     }
     XCTAssertLessThan(main, 64, "Black ink must stay black on the page in Dark Mode")
     let worker = try await Task.detached { [self] in
-      try underDarkAppearance { try darkest(InkDocument.Page.bitmap(drawing, rect: rect, scale: 2)) }
+      try under(dark: true) { try darkest(InkDocument.Page.bitmap(drawing, rect: rect, scale: 2)) }
     }.value
     XCTAssertLessThan(worker, 64, "Black ink must stay black when rendered off the main thread")
   }
 }
+
+#if os(macOS)
+  final class InkHitTests: XCTestCase {
+    func testMaskedMarkerHitsOnlyVisibleLobes() throws {
+      var page = try InkExperiment.document(InkExperiment.drawing()).pages[0]
+      page.strokes = [page.strokes[1]]
+      for offset in [0.0, 100.0] {
+        page.strokes[0].transform[4] = offset
+        let bounds = try page.strokes[0].pencilStroke().renderBounds
+        for cache in [nil, [bounds]] {
+          XCTAssertEqual(page.hitStroke(CGPoint(x: 60 + offset, y: 100), cachedBounds: cache), 0)
+          XCTAssertNil(page.hitStroke(CGPoint(x: 145 + offset, y: 100), cachedBounds: cache))
+          XCTAssertEqual(page.hitStroke(CGPoint(x: 220 + offset, y: 100), cachedBounds: cache), 0)
+        }
+      }
+    }
+  }
+#endif

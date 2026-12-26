@@ -30,6 +30,15 @@ struct CaptureSettings: Equatable, Sendable {
       forKey: Self.key(root))
   }
 
+  static func moved(_ moves: [String: String], root: URL) {
+    let storageKey = key(root)
+    guard var values = UserDefaults.standard.dictionary(forKey: storageKey),
+      let path = values["template"] as? String, let destination = moves[path]
+    else { return }
+    values["template"] = destination
+    UserDefaults.standard.set(values, forKey: storageKey)
+  }
+
   func templates(in paths: [String]) -> [String] {
     let prefix = templateFolder + "/"
     return paths.filter { $0.hasPrefix(prefix) }
@@ -131,7 +140,8 @@ struct CaptureSheet: View {
             Text("Date heading").tag("")
             ForEach(templates, id: \.self) { Text($0).tag($0) }
             if !settings.dailyTemplate.isEmpty && !templates.contains(settings.dailyTemplate) {
-              Text("Missing · " + settings.dailyTemplate).tag(settings.dailyTemplate)
+              let path = settings.dailyTemplate
+              Text(library.index.paths.contains(path) ? path : "Missing · " + path).tag(path)
             }
           }
         }

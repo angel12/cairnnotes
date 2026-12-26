@@ -3,11 +3,14 @@
 //! Shared folders deliver files and sync updates from other people. None of
 //! these entry points may panic, hang or allocate without bound on hostile
 //! input. Raise PROPTEST_CASES to search harder (CI uses a larger value).
+mod common;
+
 use cairn::{
     BaseInput, CanvasChange, base_table, base_views, edit, edit_canvas, index_note, inspect_canvas,
     live_anchor, live_delta, live_offset, live_seed, markdown_spans, markdown_tables, merge,
     merge_markdown, note_links, resolve, resolve_asset,
 };
+use common::move_card;
 use proptest::prelude::*;
 
 /// Text weighted toward Markdown syntax, link brackets and multibyte characters.
@@ -63,12 +66,13 @@ fn utf16_len(s: &str) -> u64 {
     s.encode_utf16().count() as u64
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(256),
-        ..ProptestConfig::default()
-    })]
+fn position(source: &str) -> (i32, i32) {
+    let scene = inspect_canvas(source).unwrap();
+    let card = &scene.cards[0];
+    (card.x, card.y)
+}
 
+proptest! {
     #[test]
     fn edit_rounds_keep_multibyte_bodies_exact(rounds in prop::collection::vec(unicode_body(), 1..8)) {
         let mut state = Vec::new();
@@ -201,14 +205,30 @@ proptest! {
                 prop_assert!(inspect_canvas(&output).is_ok());
             }
         }
-        // Moving a shown card away and back restores the file exactly.
         if let Some(card) = scene.cards.first() {
-            let away = edit_canvas(&source, CanvasChange::Move { id: card.id.clone(), x: 7, y: 8 }).unwrap();
-            let back = edit_canvas(&away, CanvasChange::Move { id: card.id.clone(), x: card.x, y: card.y }).unwrap();
-            if !source.contains('.') {
-                prop_assert_eq!(back, source);
-            }
+            let away = move_card(&source, &card.id, 7, 8);
+            prop_assert_eq!(position(&away), (7, 8));
+            let back = move_card(&away, &card.id, card.x, card.y);
+            prop_assert_eq!(position(&back), (card.x, card.y));
         }
+    }
+
+    #[test]
+    fn canvas_integer_moves_restore_exact_bytes(x in -9_999_999i32..10_000_000, y in -9_999_999i32..10_000_000) {
+        let source = format!(r#"{{"nodes":[{{"id":"a", "type":"text","text":"山 🌲","x": {x},"y": {y},"width":50,"height":9.5}}]}}"#);
+        let away = move_card(&source, "a", x + 1, y - 1);
+        prop_assert_eq!(position(&away), (x + 1, y - 1));
+        prop_assert_eq!(move_card(&away, "a", x, y), source);
+    }
+
+    #[test]
+    fn canvas_fractional_moves_restore_displayed_position(x in 0i32..10_000_000, y in 0i32..10_000_000) {
+        let source = format!(r#"{{"nodes":[{{"id":"a","type":"text","text":"山","x":{x}.5,"y":-{y}.5,"width":50,"height":50}}]}}"#);
+        let original = (x + 1, -y - 1);
+        prop_assert_eq!(position(&source), original);
+        let away = move_card(&source, "a", 0, 0);
+        prop_assert_eq!(position(&away), (0, 0));
+        prop_assert_eq!(position(&move_card(&away, "a", original.0, original.1)), original);
     }
 
     #[test]
@@ -220,12 +240,11 @@ proptest! {
     }
 
     #[test]
-    fn markdown_tables_are_bounded(source in markdownish()) {
-        let result = markdown_tables(&source);
-        prop_assert!(result.tables.len() <= 100);
-        for table in &result.tables {
-            prop_assert!(table.iter().map(Vec::len).sum::<usize>() <= 10_000);
-        }
+    fn markdown_cell_fragments_fit_the_byte_limit(source in markdownish(), size in 4080usize..4100) {
+        let input = format!("| h |\n|---|\n| {}{source} |\n", "x".repeat(size));
+        let result = markdown_tables(&input);
+        let cell = &result.tables[0][1][0];
+        prop_assert!((size.min(4093)..=4096).contains(&cell.len()));
     }
 
     #[test]
@@ -245,14 +264,11 @@ proptest! {
     }
 
     #[test]
-    fn three_way_merge_never_panics(base in markdownish(), local in markdownish(), remote in markdownish()) {
-        if let Some(merged) = merge_markdown(&base, &local, &remote) {
-            if local == base {
-                prop_assert_eq!(merged, remote);
-            } else if remote == base || local == remote {
-                prop_assert_eq!(merged, local);
-            }
-        }
+    fn three_way_merge_is_symmetric_and_preserves_uncontested_edits(base in markdownish(), local in markdownish(), remote in markdownish()) {
+        prop_assert_eq!(merge_markdown(&base, &local, &remote), merge_markdown(&base, &remote, &local));
+        prop_assert_eq!(merge_markdown(&base, &base, &remote), Some(remote));
+        prop_assert_eq!(merge_markdown(&base, &local, &base), Some(local.clone()));
+        prop_assert_eq!(merge_markdown(&base, &local, &local), Some(local));
     }
 
     #[test]
@@ -260,6 +276,16 @@ proptest! {
         let _ = base_views(&source);
         let inputs = vec![BaseInput { path: "A.md".into(), header, tags: vec![] }];
         let _ = base_table(&source, inputs, 0);
+    }
+}
+
+#[test]
+fn markdown_tables_stop_at_the_limit() {
+    for count in [99usize, 100, 101] {
+        let source = "| a |\n|---|\n| b |\n\n".repeat(count);
+        let result = markdown_tables(&source);
+        assert_eq!(result.tables.len(), count.min(100));
+        assert_eq!(result.notices.is_empty(), count <= 100);
     }
 }
 
@@ -505,11 +531,6 @@ fn linkish() -> impl Strategy<Value = String> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(256),
-        ..ProptestConfig::default()
-    })]
-
     /// Issue #72: the rename rewriter replaces destination ranges in reverse
     /// order, so they must be in bounds, on UTF-16 boundaries, inside their
     /// link and pairwise disjoint.

@@ -469,9 +469,8 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 }
 
 /// Human-readable byte count with binary units.
-pub fn format_bytes(bytes: impl Into<u64>) -> String {
+pub fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let bytes = bytes.into();
     let mut value = bytes as f64;
     let mut unit = 0;
     while value >= 1024.0 && unit + 1 < UNITS.len() {
