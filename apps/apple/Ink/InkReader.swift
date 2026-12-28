@@ -59,6 +59,7 @@ struct InkReader: View {
   @State private var preparing = false
   @State private var confirmTrash = false
   @State private var showingDraft = false
+  @State private var draftRevision = UUID()
   @State private var archiveDraft = false
   private var pending: Draft? { reference ? nil : library.index.drafts.first { $0.path == path } }
   private var draft: Draft? { showingDraft ? pending : nil }
@@ -471,7 +472,16 @@ struct InkReader: View {
     }
     .task(id: joining) { if joining { await joinDrawing() } }
     .task(id: previewID) { await viewPreview() }
-    .task(id: library.syncIndexRevision.uuidString + String(showingDraft)) {
+    .onChange(of: pending) { _, current in
+      // Another window may replace or discard the draft without touching the saved file.
+      guard showingDraft else { return }
+      document = nil
+      original = nil
+      issue = nil
+      if current == nil { showingDraft = false }
+      draftRevision = UUID()
+    }
+    .task(id: library.syncIndexRevision.uuidString + String(showingDraft) + draftRevision.uuidString) {
       clearPreview()
       let revision = library.syncIndexRevision
       let prior =

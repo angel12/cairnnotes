@@ -295,13 +295,23 @@ enum VaultAction: String, Identifiable {
   @Published var liveRevision = UUID()
   @Published var inkSyncRequest = UUID()
   static var pollingVaults = Set<String>()
-  private struct InstalledSnapshot {
-    let id = UUID()
+  // A window retains the moves since its last reload. The shared tip never
+  // retains older snapshots, so catching up or closing releases the backlog.
+  private final class InstalledSnapshot {
     let moves: [String: String]
+    var next: InstalledSnapshot?
+    init(moves: [String: String] = [:]) { self.moves = moves }
   }
   private static var installs: [String: InstalledSnapshot] = [:]
   @Published private(set) var syncIndexRevision = UUID()
-  private var indexedInstall: UUID?
+  private var indexedInstall: InstalledSnapshot?
+
+  private static func currentInstall(_ account: String) -> InstalledSnapshot {
+    if let current = installs[account] { return current }
+    let initial = InstalledSnapshot()
+    installs[account] = initial
+    return initial
+  }
 
   func didInstallSync(_ url: URL, folder: String, preview: SyncPreview, applied: SyncPlan) {
     // Conflict choices keep the preview target. Restoring a revision creates a new one.
@@ -310,10 +320,14 @@ enum VaultAction: String, Identifiable {
       ? Dictionary(uniqueKeysWithValues: preview.moves.map { (prefix + $0.key, prefix + $0.value) })
       : [:]
     if !moves.isEmpty { CaptureSettings.moved(moves, root: url) }
-    if let id = try? SyncIdentity.account(url) { Self.installs[id] = InstalledSnapshot(moves: moves) }
+    if let id = try? SyncIdentity.account(url) {
+      let installed = InstalledSnapshot(moves: moves)
+      Self.currentInstall(id).next = installed
+      Self.installs[id] = installed
+    }
   }
 
-  func needsSyncReload(_ id: String) -> Bool { indexedInstall != Self.installs[id]?.id }
+  func needsSyncReload(_ id: String) -> Bool { indexedInstall !== Self.installs[id] }
 
   // Completed checks belong to a connection. A different folder in the
   // same vault can still be local-only or waiting for its first check.
@@ -344,7 +358,7 @@ enum VaultAction: String, Identifiable {
     loading = true
     let scoped = url.startAccessingSecurityScopedResource()
     let isDemo = url == demo
-    let install = (try? SyncIdentity.account(url)).flatMap { Self.installs[$0]?.id }
+    let install = (try? SyncIdentity.account(url)).map { Self.currentInstall($0) }
     Task {
       defer {
         loading = false
@@ -457,14 +471,22 @@ enum VaultAction: String, Identifiable {
       try VaultIndex(VaultDisk(root: vault), recoverDrafts: false)
     }.value
     guard canSync(vault), selection == before, generation == syncGeneration, revision == priorRevision,
-      install.id == Self.installs[account]?.id else { return }
-    func follow(_ path: String) -> String { install.moves[path] ?? path }
+      install === Self.installs[account] else { return }
+    func follow(_ path: String) -> String {
+      var result = path
+      var step = indexedInstall == nil ? install : indexedInstall?.next
+      while let current = step {
+        result = current.moves[result] ?? result
+        step = current.next
+      }
+      return result
+    }
     let documents = Set(result.documents)
     tabs = tabs.map(follow).filter(documents.contains)
     reference = reference.map(follow).flatMap { documents.contains($0) ? $0 : nil }
     index = result
     capture = CaptureSettings.load(vault)
-    indexedInstall = install.id
+    indexedInstall = install
     if let before {
       let path = follow(before)
       selection = documents.contains(path) ? path : result.documents.first
@@ -540,7 +562,7 @@ enum VaultAction: String, Identifiable {
       }.value
       guard root == disk.root, before == indexRevision, !locked, !dirty, action == nil,
         !noteSheetOpen else { return }
-      index = updated
+      if updated.drafts != index.drafts || updated.drafts.isEmpty { index = updated }
     }
     let account = try SyncIdentity.account(disk.root)
     guard canSync(disk.root), !Self.pollingVaults.contains(account) else { return }

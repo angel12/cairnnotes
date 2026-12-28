@@ -31,6 +31,11 @@ final class TemplateSyncTests: XCTestCase {
     XCTAssertEqual(library.templates, [path])
 
     library.navigate(path)
+    let delayed = Library()
+    delayed.root = disk.root
+    try await delayed.refreshSyncIndex(disk.root, account: account)
+    delayed.navigate(path)
+    delayed.reference = path
     let next = "Forms/Journal.md"
     try disk.move(library.index.plan(from: path, to: next))
     library.didInstallSync(disk.root, folder: "Forms", preview: preview, applied: plan)
@@ -43,7 +48,18 @@ final class TemplateSyncTests: XCTestCase {
     XCTAssertEqual(library.templates, [next])
     XCTAssertEqual(library.capture.dailyTemplate, next)
 
-    try FileManager.default.removeItem(at: disk.file(next).url)
+    let finalPath = "Forms/Week.md"
+    let second = SyncPreview(
+      plan: plan, history: [], queued: 0, notices: [], access: .editor, needsBaseline: false,
+      liveSafe: false, moves: ["Journal.md": "Week.md"])
+    try disk.move(library.index.plan(from: next, to: finalPath))
+    library.didInstallSync(disk.root, folder: "Forms", preview: second, applied: plan)
+    try await delayed.refreshExternalChanges(disk)
+    XCTAssertEqual(delayed.selection, finalPath)
+    XCTAssertEqual(delayed.reference, finalPath)
+    XCTAssertTrue(delayed.tabs.contains(finalPath))
+
+    try FileManager.default.removeItem(at: disk.file(finalPath).url)
     library.didInstallSync(disk.root, folder: "Forms", preview: preview, applied: restore)
     try await library.refreshSyncIndex(disk.root, account: account)
     XCTAssertEqual(library.templates, [])
