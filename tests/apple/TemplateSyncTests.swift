@@ -30,10 +30,12 @@ final class TemplateSyncTests: XCTestCase {
     try await library.refreshSyncIndex(disk.root, account: account)
     XCTAssertEqual(library.templates, [path])
 
+    library.navigate(path)
     let next = "Forms/Journal.md"
     try disk.move(library.index.plan(from: path, to: next))
     library.didInstallSync(disk.root, folder: "Forms", preview: preview, applied: plan)
-    try await library.refreshSyncIndex(disk.root, account: account)
+    try await library.refreshExternalChanges(disk)
+    XCTAssertEqual(library.selection, next)
     XCTAssertEqual(library.templates, [next])
     XCTAssertEqual(library.capture.dailyTemplate, next)
 

@@ -161,6 +161,8 @@ struct VaultIndex {
         warnings.append("Draft retained for " + draft.path + " · " + error.localizedDescription)
       }
     }
+    // Take the baseline first so a file arriving during the scan triggers another pass.
+    stamps = try Self.inventory(disk.root)
     let report = try scanReport(root: disk.root.path)
     paths = report.paths
     warnings.append(contentsOf: report.warnings)
@@ -170,7 +172,6 @@ struct VaultIndex {
       return group.sorted()
     }
     let known = Set(paths)
-    stamps = try Self.inventory(disk.root)
     for relative in stamps.keys.sorted() {
       if relative.hasSuffix("/") {
         folders.append(String(relative.dropLast()))

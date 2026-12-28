@@ -19,7 +19,7 @@ extension VaultDisk {
         guard url.pathExtension == "version" else { return nil }
         let info = try url.resourceValues(forKeys: keys)
         guard info.isRegularFile == true, let date = info.contentModificationDate,
-          let size = info.fileSize else { throw NoteError.unsafePath }
+          let size = info.fileSize else { return nil }
         return NoteVersion(id: url.lastPathComponent, date: date, size: size)
       }.sorted { $0.date > $1.date }
   }
@@ -63,12 +63,23 @@ extension VaultDisk {
     }
   }
 
-  func saveNote(_ path: String, data: Data, expecting original: Data) throws {
+  @discardableResult
+  func saveNote(_ path: String, data: Data, expecting original: Data, restoring: Bool = false)
+    throws -> Bool
+  {
+    var retained = true
     let target = try file(path)
     guard FileManager.default.fileExists(atPath: target.url.path) else { throw NoteError.changed }
-    try target.replace(data, expecting: original) {
-      if data != original { try retain(original, path: path) }
+    try target.replace(data, expecting: original, writeLock: restoring ? Self.checkpointLock : nil) {
+      if restoring && hasDraft(path) { throw VaultIssue("Resolve drafts before restoring.") }
+      if data != original {
+        do { try retain(original, path: path) } catch {
+          if restoring { throw error }
+          retained = false
+        }
+      }
     }
+    return retained
   }
 
   func restore(_ version: NoteVersion, path: String, expecting original: Data) throws {
@@ -76,7 +87,26 @@ extension VaultDisk {
     guard original.count <= 4 * 1024 * 1024, !hasDraft(path) else {
       throw VaultIssue("Resolve drafts first. Restore supports notes up to 4 MiB.")
     }
-    try saveNote(path, data: bytes, expecting: original)
+    try saveNote(path, data: bytes, expecting: original, restoring: true)
+  }
+}
+
+extension DraftPipeline {
+  // Preserve the first pre-edit version, then at most one per five minutes
+  // of continuous autosaves. A different base starts a fresh window.
+  func saveWithHistory(_ disk: VaultDisk, path: String, data: Data, expecting original: Data,
+    now: ContinuousClock.Instant = .now) throws -> Bool {
+    let file = try disk.file(path)
+    if let window = historyWindow, window.url == file.url, window.lastSave == original,
+      now < window.until {
+      guard FileManager.default.fileExists(atPath: file.url.path) else { throw NoteError.changed }
+      try file.replace(data, expecting: original)
+      historyWindow = (file.url, data, window.until)
+      return true
+    }
+    let retained = try disk.saveNote(path, data: data, expecting: original)
+    if retained { historyWindow = (file.url, data, now.advanced(by: .seconds(300))) }
+    return retained
   }
 }
 

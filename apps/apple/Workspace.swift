@@ -168,6 +168,7 @@ enum VaultAction: String, Identifiable {
     guard let edit = activeDraft else { return true }
     var data = Data(edit.text.utf8)
     var text = edit.text
+    var historyAvailable = true
     let destination = renamedNote.flatMap { $0.from == edit.path ? $0.to : nil } ?? edit.path
     do {
       if installingRename == edit.path {
@@ -181,7 +182,8 @@ enum VaultAction: String, Identifiable {
           // Undo can restore the old buffer while the file has changed elsewhere.
           guard try file.read() == data else { throw NoteError.changed }
         } else {
-          try edit.disk.saveNote(destination, data: data, expecting: edit.original)
+          historyAvailable = try edit.pipeline.saveWithHistory(
+            edit.disk, path: destination, data: data, expecting: edit.original)
         }
       } catch NoteError.changed {
         guard let incomingNote, incomingNote.path == edit.path,
@@ -206,7 +208,8 @@ enum VaultAction: String, Identifiable {
         guard let merged = mergeMarkdown(base: base, local: text, remote: remote)
         else { throw NoteError.changed }
         data = Data(merged.utf8)
-        try edit.disk.saveNote(destination, data: data, expecting: incomingNote.after)
+        historyAvailable = try edit.pipeline.saveWithHistory(
+          edit.disk, path: destination, data: data, expecting: incomingNote.after)
         text = merged
       }
     } catch {
@@ -240,7 +243,7 @@ enum VaultAction: String, Identifiable {
     }
     if destination != edit.path { index.drafts.removeAll { $0.path == edit.path } }
     saved(path: destination, body: text)
-    var status = "Saved locally"
+    var status = historyAvailable ? "Saved locally" : "Saved · local history unavailable"
     do { try edit.pipeline.clear(disk: edit.disk, path: edit.path) } catch {
       status = "Saved · could not clear recovery draft · " + error.localizedDescription
     }
@@ -523,7 +526,21 @@ enum VaultAction: String, Identifiable {
   }
 
   func refreshExternalChanges(_ disk: VaultDisk) async throws {
-    guard canSync(disk.root) else { return }
+    guard root == disk.root, !locked, !dirty, action == nil, !noteSheetOpen else { return }
+    // Drafts can disappear without any vault file changing (for example, Discard
+    // in another window). Reconcile them before the sync eligibility check.
+    if !index.drafts.isEmpty {
+      let remaining = try index.drafts.compactMap { draft in
+        VaultIndex.isInk(draft.path) ? draft : try disk.currentDraft(draft)
+      }
+      if remaining != index.drafts { index.drafts = remaining }
+    }
+    let account = try SyncIdentity.account(disk.root)
+    guard canSync(disk.root), !Self.pollingVaults.contains(account) else { return }
+    if needsSyncReload(account) {
+      try await refreshSyncIndex(disk.root, account: account)
+      return
+    }
     let generation = syncGeneration
     let before = indexRevision
     let snapshot = index
@@ -532,7 +549,8 @@ enum VaultAction: String, Identifiable {
       try snapshot.changes(in: disk)
     }.value
     func stillCurrent() -> Bool {
-      canSync(disk.root) && generation == syncGeneration && before == indexRevision
+      !Self.pollingVaults.contains(account) && !needsSyncReload(account)
+        && canSync(disk.root) && generation == syncGeneration && before == indexRevision
         && selected == selection && composer?.liveComposing != true
     }
     guard stillCurrent() else { return }

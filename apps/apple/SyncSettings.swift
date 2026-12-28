@@ -826,6 +826,9 @@ struct SyncSettings: View {
         throw VaultIssue("Connection changed. Reopen sync.")
       }
       try saved.checkFolder(root)
+      let account = try SyncIdentity.account(root)
+      guard Library.pollingVaults.insert(account).inserted else { throw SyncFault.busy }
+      defer { Library.pollingVaults.remove(account) }
       try await engine.apply(selected)
       library.didInstallSync(root, folder: saved.folder, preview: preview, applied: selected)
       library.busy = false

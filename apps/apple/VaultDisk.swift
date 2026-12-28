@@ -410,7 +410,11 @@ struct VaultDisk: Sendable {
     try checkpoint(Self.draft(text, path: path, original: original, session: session))
   }
 
+  static let checkpointLock = NSLock()
+
   func checkpoint(_ draft: Draft) throws {
+    Self.checkpointLock.lock()
+    defer { Self.checkpointLock.unlock() }
     try prepareState()
     try Self.writePrivately(
       JSONEncoder().encode(draft), to: draftURL(draft.path, session: draft.session))
@@ -425,6 +429,16 @@ struct VaultDisk: Sendable {
   /// Sessions with an open drawing editor. Only they may remove their own draft,
   /// which can be the only copy of what they show as protected.
   static let openSessions = OSAllocatedUnfairLock(initialState: Set<String>())
+
+  func currentDraft(_ listed: Draft) throws -> Draft? {
+    let url = draftURL(listed.path, session: listed.session)
+    do {
+      let current = try JSONDecoder().decode(Draft.self, from: Data(contentsOf: url))
+      guard current.path.utf8.elementsEqual(listed.path.utf8), current.session == listed.session
+      else { throw NoteError.unsafePath }
+      return current
+    } catch CocoaError.fileReadNoSuchFile { return nil }
+  }
 
   /// The stored form of `draft`, or nil if it was removed or written again since.
   func stored(_ draft: Draft) throws -> Draft? {
@@ -665,6 +679,7 @@ struct VaultDisk: Sendable {
   /// Keys this editor's drafts, so another window's save of the same note
   /// cannot overwrite or remove them.
   let session = UUID().uuidString
+  var historyWindow: (url: URL, lastSave: Data, until: ContinuousClock.Instant)?
   /// Typing pause before the draft is checkpointed and the note saved.
   let debounce: Duration
   /// Longest an unbroken burst of typing goes without a draft checkpoint.

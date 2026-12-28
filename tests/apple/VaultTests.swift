@@ -3,6 +3,14 @@ import XCTest
 @testable import Cairn
 
 extension XCTestCase {
+  #if os(macOS)
+    static var isVirtualMachine: Bool {
+      var present: Int32 = 0
+      var size = MemoryLayout<Int32>.size
+      return sysctlbyname("kern.hv_vmm_present", &present, &size, nil, 0) == 0 && present == 1
+    }
+  #endif
+
   func bundledVault() throws -> VaultDisk {
     let source = try XCTUnwrap(Bundle.main.resourceURL).appending(path: "Vault")
     return try temporaryVault(recovery: ".test-state", copying: source)
@@ -66,6 +74,56 @@ final class VaultTests: XCTestCase {
     }
   }
 
+  @MainActor func testGroupedAutosavesAndUnavailableHistory() throws {
+    let disk = try bundledVault()
+    let path = "Welcome.md"
+    let file = try disk.file(path)
+    let first = try file.read()
+    let pipeline = DraftPipeline()
+    let start = ContinuousClock.now
+    for i in 0..<25 {
+      XCTAssertTrue(try pipeline.saveWithHistory(disk, path: path, data: Data("edit \(i)".utf8),
+        expecting: file.read(), now: start.advanced(by: .seconds(i))))
+    }
+    let versions = try disk.versions(path)
+    XCTAssertEqual(versions.count, 1)
+    XCTAssertEqual(try disk.contents(XCTUnwrap(versions.first), path: path), first)
+    XCTAssertTrue(try pipeline.saveWithHistory(disk, path: path, data: Data("later".utf8),
+      expecting: file.read(), now: start.advanced(by: .seconds(301))))
+    XCTAssertEqual(try disk.versions(path).count, 2)
+    let folder = disk.recovery.appending(path: "Versions")
+    try FileManager.default.removeItem(at: folder)
+    try Data().write(to: folder)
+    let latest = Data("still saved".utf8)
+    XCTAssertFalse(try disk.saveNote(path, data: latest, expecting: file.read()))
+    XCTAssertEqual(try file.read(), latest)
+  }
+
+  @MainActor func testCanvasOwnershipAndDiscardFromAnotherWindow() async throws {
+    let disk = try bundledVault()
+    let path = try CollectionFile.canvas.create("Shared", in: disk.root)
+    let second = BoardLease()
+    do {
+      let first = BoardLease()
+      try first.claim(disk, path: path)
+      try withExtendedLifetime(first) {
+        XCTAssertThrowsError(try second.claim(disk, path: path))
+        var board = try CanvasBuffer(disk: disk, path: path)
+        try board.apply(.insert(id: "0000000000000001", kind: "text", content: "A", x: 0, y: 0))
+        _ = try board.protect(disk, path: path)
+      }
+    }
+    try second.claim(disk, path: path)
+    let library = Library()
+    library.root = disk.root
+    library.index = try VaultIndex(disk)
+    XCTAssertFalse(library.canSync(disk.root))
+    var resumed = try CanvasBuffer(disk: disk, path: path)
+    try resumed.discard(disk, path: path)
+    try await library.refreshExternalChanges(disk)
+    XCTAssertTrue(library.canSync(disk.root))
+  }
+
   func testBoundedLocalVersionsAndGuardedRestore() throws {
     let disk = try bundledVault()
     let path = "Welcome.md"
@@ -90,8 +148,24 @@ final class VaultTests: XCTestCase {
     XCTAssertEqual(try file.read(), previous)
     let undo = try XCTUnwrap(disk.versions(path).first)
     XCTAssertEqual(try disk.contents(undo, path: path), latest)
-    let excluded = try disk.recovery.resourceValues(forKeys: [.isExcludedFromBackupKey])
-    XCTAssertEqual(excluded.isExcludedFromBackup, true)
+    func excluded(_ url: URL) throws -> Bool {
+      let fresh = URL(fileURLWithPath: url.path)
+      return try XCTUnwrap(fresh.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup)
+    }
+    var expected = true
+    #if os(macOS)
+      // Hosted volumes can report false even for an explicitly excluded folder.
+      if Self.isVirtualMachine {
+        var control = disk.recovery.deletingLastPathComponent().appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: control, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: control) }
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try control.setResourceValues(values)
+        expected = try excluded(control)
+      }
+    #endif
+    XCTAssertEqual(try excluded(disk.recovery), expected)
     try Data("tampered".utf8).write(to: disk.recovery.appending(path: "Versions/" + undo.id))
     XCTAssertThrowsError(try disk.restore(undo, path: path, expecting: previous))
     XCTAssertEqual(try file.read(), previous)

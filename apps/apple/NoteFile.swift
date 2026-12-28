@@ -68,7 +68,7 @@ struct NoteFile {
     return try NoteFile.coordinated(result, error: error)
   }
 
-  func replace(_ data: Data, expecting original: Data, beforeWrite: () throws -> Void = {}) throws {
+  func replace(_ data: Data, expecting original: Data, writeLock: NSLock? = nil, beforeWrite: () throws -> Void = {}) throws {
     try validate(url)
     var error: NSError?
     var result: Result<Void, Error>?
@@ -77,6 +77,8 @@ struct NoteFile {
       result = Result {
         try validate(file)
         guard try Data(contentsOf: file) == original else { throw NoteError.changed }
+        writeLock?.lock()
+        defer { writeLock?.unlock() }
         try beforeWrite()
         try data.write(to: file, options: .atomic)
       }

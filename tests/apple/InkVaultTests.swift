@@ -5,13 +5,6 @@ import XCTest
 @testable import Cairn
 
 final class InkVaultTests: XCTestCase {
-  #if os(macOS)
-    private static let isVirtualMachine: Bool = {
-      var present: Int32 = 0
-      var size = MemoryLayout<Int32>.size
-      return sysctlbyname("kern.hv_vmm_present", &present, &size, nil, 0) == 0 && present == 1
-    }()
-  #endif
   private let drawing = "Field/Creek.cairnink"
   private let summary = "Notes/Summary.md"
 
