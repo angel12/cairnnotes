@@ -460,6 +460,9 @@ struct NoteView: View {
           .keyboardShortcut("s")
         #endif
         .disabled(!dirty || busy)
+      Button("Local versions…", systemImage: "clock.arrow.circlepath") {
+        library.action = .versions
+      }.disabled(dirty || library.locked || syncPending || original == nil)
       Button("Private sync…", systemImage: "lock.icloud") { library.action = .sync }
         .disabled(dirty || library.locked)
       #if DEBUG
@@ -916,7 +919,7 @@ struct NoteView: View {
   func replace(_ data: Data) throws {
     guard let original else { throw NoteError.unavailable }
     let destination = library.renamedNote.flatMap { $0.from == path ? $0.to : nil } ?? path
-    try disk.file(destination).replace(data, expecting: original)
+    try disk.saveNote(destination, data: data, expecting: original)
     self.original = data
     dirty = false
     let saved = String(decoding: data, as: UTF8.self)

@@ -2,6 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum VaultAction: String, Identifiable {
+  case versions = "Local versions"
   case manageVaults = "Manage vaults"
   case agents = "AI Agents"
   case graph = "Graph"
@@ -180,7 +181,7 @@ enum VaultAction: String, Identifiable {
           // Undo can restore the old buffer while the file has changed elsewhere.
           guard try file.read() == data else { throw NoteError.changed }
         } else {
-          try file.replace(data, expecting: edit.original)
+          try edit.disk.saveNote(destination, data: data, expecting: edit.original)
         }
       } catch NoteError.changed {
         guard let incomingNote, incomingNote.path == edit.path,
@@ -205,7 +206,7 @@ enum VaultAction: String, Identifiable {
         guard let merged = mergeMarkdown(base: base, local: text, remote: remote)
         else { throw NoteError.changed }
         data = Data(merged.utf8)
-        try file.replace(data, expecting: incomingNote.after)
+        try edit.disk.saveNote(destination, data: data, expecting: incomingNote.after)
         text = merged
       }
     } catch {
@@ -521,6 +522,43 @@ enum VaultAction: String, Identifiable {
     }
   }
 
+  func refreshExternalChanges(_ disk: VaultDisk) async throws {
+    guard canSync(disk.root) else { return }
+    let generation = syncGeneration
+    let before = indexRevision
+    let snapshot = index
+    let selected = selection
+    let change = try await Task.detached(priority: .utility) {
+      try snapshot.changes(in: disk)
+    }.value
+    func stillCurrent() -> Bool {
+      canSync(disk.root) && generation == syncGeneration && before == indexRevision
+        && selected == selection && composer?.liveComposing != true
+    }
+    guard stillCurrent() else { return }
+    switch change {
+    case .unchanged: return
+    case .rebuild:
+      // Refresh without taking the editor offline or publishing another window's drafts.
+      let result = try await Task.detached(priority: .utility) {
+        try VaultIndex(disk, recoverDrafts: false)
+      }.value
+      guard stillCurrent() else { return }
+      let documents = Set(result.documents)
+      index = result
+      templates = capture.templates(in: index.paths)
+      tabs.removeAll { !documents.contains($0) }
+      if let reference, !documents.contains(reference) { self.reference = nil }
+      if let selected, !documents.contains(selected) { selection = result.documents.first }
+    case .notes(let current, let updates):
+      index.refresh(current, notes: updates)
+      if updates.isEmpty { return }
+    }
+    revision = UUID()
+    syncGeneration = UUID()
+    syncIndexRevision = UUID()
+  }
+
   func saved(path: String, body: String) {
     syncGeneration = UUID()
     if let folder = automaticSyncFolder(for: path) {
@@ -531,6 +569,7 @@ enum VaultAction: String, Identifiable {
   }
 
   func openDraft(_ path: String) {
+    if path.lowercased().hasSuffix(".canvas") { action = .collections; return }
     guard !VaultIndex.isInk(path), index.text[path] == nil else {
       navigate(path)
       return
@@ -737,6 +776,16 @@ struct Workspace: View {
         library.error = error.localizedDescription
       }
     }
+    .task(id: scenePhase == .active ? library.root : nil) {
+      guard scenePhase == .active, let root = library.root else { return }
+      while !Task.isCancelled {
+        do {
+          try await Task.sleep(for: .seconds(library.index.stamps.count > 3000 ? 15 : 5))
+          try await library.refreshExternalChanges(VaultDisk(root: root))
+        } catch is CancellationError { return }
+        catch { continue } // Retry transient provider failures on the next pass.
+      }
+    }
     .task(id: polling ? library.root?.absoluteString.appending("/" + String(syncInterval) + library.inkSyncRequest.uuidString) : nil) {
       if polling, let vault = library.root {
         await library.watchShares(vault, interval: .seconds(max(5, syncInterval)))
@@ -753,7 +802,10 @@ struct Workspace: View {
       .onAppear { library.windowAppeared() }
     #endif
     .sheet(item: $library.action, onDismiss: { prefix = "" }) { action in
-      if action == .manageVaults {
+      if action == .versions, let root = library.root, let path = library.selection,
+        let body = library.index.text[path] {
+        NoteHistory(library: library, disk: VaultDisk(root: root), path: path, original: Data(body.utf8))
+      } else if action == .manageVaults {
         ManageVaults(history: history, current: library.currentPath) { entry in
           library.reopen(entry, history: history)
         }

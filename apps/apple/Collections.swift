@@ -59,7 +59,8 @@ struct CollectionsView: View {
         }
         ForEach(CollectionFile.allCases, id: \.self) { type in
           Section(type.title) {
-            let files = library.index.assets.filter {
+            let pending = Set(library.index.drafts.map(\.path))
+            let files = Set(library.index.assets).union(pending).filter {
               $0.lowercased().hasSuffix("." + type.rawValue)
             }.sorted()
             if files.isEmpty { Text("No files yet").foregroundStyle(.secondary) }
@@ -67,7 +68,7 @@ struct CollectionsView: View {
               Button {
                 show(path)
               } label: {
-                Label(path, systemImage: type.symbol)
+                Label(path, systemImage: pending.contains(path) ? "exclamationmark.arrow.circlepath" : type.symbol)
               }
             }
           }

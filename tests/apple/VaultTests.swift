@@ -27,6 +27,75 @@ extension XCTestCase {
 }
 
 final class VaultTests: XCTestCase {
+  @MainActor func testForegroundChangesAndUnsavedBuffer() async throws {
+    let disk = try bundledVault()
+    let library = Library()
+    library.root = disk.root
+    library.index = try VaultIndex(disk)
+    let path = "Welcome.md"
+    library.navigate(path)
+    let initial = library.editorRevision
+    let other = try disk.file("North/Camp.md")
+    try Data("updated [[Welcome]]".utf8).write(to: other.url, options: .atomic)
+    try await library.refreshExternalChanges(disk)
+    XCTAssertEqual(library.editorRevision, initial)
+    XCTAssertTrue(library.index.backlinks(path).contains("North/Camp.md"))
+    let file = try disk.file(path)
+    try disk.create("Added.md", data: Data("new file".utf8))
+    try await library.refreshExternalChanges(disk)
+    XCTAssertEqual(library.index.text["Added.md"], "new file")
+    XCTAssertEqual(library.selection, path)
+    XCTAssertEqual(library.editorRevision, initial)
+    let priorRefresh = library.syncIndexRevision
+    let base = Data("external #fresh".utf8)
+    try base.write(to: file.url, options: .atomic)
+    try await library.refreshExternalChanges(disk)
+    XCTAssertNotEqual(library.syncIndexRevision, priorRefresh)
+    XCTAssertEqual(library.index.search("tag:fresh"), [path])
+    library.stageDraft(DraftPipeline(), disk: disk, path: path, original: base, text: "mine") {
+      _, _, _ in
+    }
+    try FileManager.default.removeItem(at: file.url)
+    try await library.refreshExternalChanges(disk)
+    XCTAssertEqual(library.draftText, "mine")
+    XCTAssertTrue(library.autosave())
+    XCTAssertTrue(disk.hasDraft(path))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: file.url.path))
+    guard case .rebuild = try library.index.changes(in: disk) else {
+      return XCTFail("Missing files must invalidate the tree")
+    }
+  }
+
+  func testBoundedLocalVersionsAndGuardedRestore() throws {
+    let disk = try bundledVault()
+    let path = "Welcome.md"
+    let file = try disk.file(path)
+    for i in 1...24 {
+      try disk.saveNote(path, data: Data("revision \(i)".utf8), expecting: file.read())
+    }
+    let latest = try file.read()
+    let versions = try disk.versions(path)
+    XCTAssertEqual(versions.count, 20)
+    let version = try XCTUnwrap(versions.first)
+    let previous = try disk.contents(version, path: path)
+    XCTAssertEqual(previous, Data("revision 23".utf8))
+    XCTAssertThrowsError(try disk.contents(version, path: "North/Camp.md"))
+    XCTAssertThrowsError(try bundledVault().contents(version, path: path))
+    try disk.checkpoint("pending", path: path, original: latest)
+    XCTAssertThrowsError(try disk.restore(version, path: path, expecting: latest))
+    try disk.clear(path)
+    XCTAssertThrowsError(try disk.restore(version, path: path, expecting: previous))
+    XCTAssertEqual(try file.read(), latest)
+    try disk.restore(version, path: path, expecting: latest)
+    XCTAssertEqual(try file.read(), previous)
+    let undo = try XCTUnwrap(disk.versions(path).first)
+    XCTAssertEqual(try disk.contents(undo, path: path), latest)
+    let excluded = try disk.recovery.resourceValues(forKeys: [.isExcludedFromBackupKey])
+    XCTAssertEqual(excluded.isExcludedFromBackup, true)
+    try Data("tampered".utf8).write(to: disk.recovery.appending(path: "Versions/" + undo.id))
+    XCTAssertThrowsError(try disk.restore(undo, path: path, expecting: previous))
+    XCTAssertEqual(try file.read(), previous)
+  }
   #if os(macOS)
     @MainActor func testAgentReloadUpdatesOnlyWindowsContainingChangedNote() async throws {
       let disk = try bundledVault()

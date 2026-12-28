@@ -269,6 +269,34 @@ struct VaultDisk: Sendable {
     }
   }
 
+  // The background indexer may retire an already-saved checkpoint while a
+  // window is editing. Compare and replace it under the same lock.
+  private static let canvasLock = NSLock()
+
+  func replaceCanvasDraft(_ path: String, expecting previous: Draft?, with next: Draft?) throws {
+    try Self.canvasLock.withLock {
+      let current = try pendingDraft(path)
+      guard current == previous else { throw NoteError.changed }
+      if let current, let previous, !current.body.utf8.elementsEqual(previous.body.utf8) {
+        throw NoteError.changed
+      }
+      if let next {
+        try checkpoint(next)
+      } else {
+        try clear(path)
+      }
+    }
+  }
+
+  func pendingDraft(_ path: String) throws -> Draft? {
+    let url = draftURL(path)
+    do {
+      let value = try JSONDecoder().decode(Draft.self, from: Data(contentsOf: url))
+      guard value.path.utf8.elementsEqual(path.utf8) else { throw NoteError.unsafePath }
+      return value
+    } catch CocoaError.fileReadNoSuchFile { return nil }
+  }
+
   static func draft(_ text: String, path: String, original: Data, session: String? = nil) -> Draft {
     Draft(path: path, base: digest(original), body: text, session: session)
   }
@@ -335,7 +363,7 @@ struct VaultDisk: Sendable {
   /// Drafts and move journals hold plaintext note bodies. Keep them out of
   /// device backups (the vault itself is the backed-up copy) and unreadable
   /// while the device is locked unless already open.
-  private func prepareState() throws {
+  func prepareState() throws {
     try fm.createDirectory(at: recovery, withIntermediateDirectories: true)
     try Self.excludeFromBackup(recovery)
   }
@@ -487,6 +515,12 @@ struct VaultDisk: Sendable {
   // `separate` recovers into a copy even when the note is unchanged, for a
   // second session's draft of a note another draft already reopens in place.
   func recover(_ draft: Draft, separate: Bool = false) throws -> String {
+    // A board may be missing or changed. Only the editor may publish a recovered copy.
+    if draft.path.lowercased().hasSuffix(".canvas") {
+      _ = try file(draft.path)
+      _ = try inspectCanvas(source: draft.body)
+      return draft.path
+    }
     // Ink conflicts are resolved on explicit Save, after checking write access.
     if draft.path.lowercased().hasSuffix(".cairnink") {
       do { _ = try inspectInk(data: Data(draft.body.utf8)) } catch Failure.Invalid(let reason) {
