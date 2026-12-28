@@ -287,8 +287,8 @@ enum VaultAction: String, Identifiable {
   private(set) var editorRevision = UUID()
   @Published var anchor: String?
   @Published var inkJump: InkJump?
-  /// UTF-16 offset of a task marker the editor should reveal once.
-  @Published var markerJump: Int?
+  /// A to-do whose marker the editor should reveal once.
+  @Published var markerJump: Todo?
   var newDrawing: String?
   var syncGeneration = UUID()
   weak var liveSession: LiveSync?
@@ -309,7 +309,13 @@ enum VaultAction: String, Identifiable {
     let moves = applied.target == preview.plan.target
       ? Dictionary(uniqueKeysWithValues: preview.moves.map { (prefix + $0.key, prefix + $0.value) })
       : [:]
-    if !moves.isEmpty { WorkspaceSettings.moved(moves, root: url) }
+    if !moves.isEmpty { CaptureSettings.moved(moves, root: url) }
+    if applied.target == preview.plan.target {
+      let renamed = preview.plan.deviceMoves.map { (prefix + $0.key, prefix + $0.value) }
+      if !renamed.isEmpty {
+        WorkspaceSettings.moved(Dictionary(uniqueKeysWithValues: renamed), root: url)
+      }
+    }
     if let id = try? SyncIdentity.account(url) { Self.installs[id] = InstalledSnapshot(moves: moves) }
   }
 

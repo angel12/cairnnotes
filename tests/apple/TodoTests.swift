@@ -70,7 +70,6 @@ final class TodoTests: XCTestCase {
     XCTAssertThrowsError(try library.toggle(item))
     XCTAssertEqual(try file.read(), outside)
     // The list now shows the note as it is on disk, so a second try works.
-    XCTAssertThrowsError(try library.toggle(item))
     try library.toggle(todo("Draft", in: library.index))
     XCTAssertEqual(try file.read(), Data("New first line\n- [x] Draft\n".utf8))
   }
@@ -102,13 +101,32 @@ final class TodoTests: XCTestCase {
     // An edit still waiting for autosave is saved along with the toggle.
     session.insert("e")
     XCTAssertTrue(library.dirty)
-    XCTAssertTrue(library.autosave())
+    XCTAssertThrowsError(try library.toggle(todo("Review", in: library.index)), "Older offsets")
+    XCTAssertFalse(library.dirty)
     try library.toggle(todo("Review", in: library.index))
     let expected = "- [ ] Dreaft\n  - [x] Review\n"
     XCTAssertEqual(session.liveText, expected)
     XCTAssertEqual(session.liveSelection, NSRange(location: 9, length: 0))
     XCTAssertEqual(try disk.file(path).read(), Data(expected.utf8))
     XCTAssertFalse(library.dirty)
+
+    // A change on disk is refused before the editor is touched, so no draft is left.
+    let outside = Data("- [ ] Elsewhere\n".utf8)
+    try disk.file(path).replace(outside, expecting: Data(expected.utf8))
+    XCTAssertThrowsError(try library.toggle(todo("Review", in: library.index)))
+    XCTAssertEqual(session.liveText, expected)
+    XCTAssertFalse(library.dirty)
+    XCTAssertTrue(library.index.drafts.isEmpty)
+    XCTAssertEqual(try disk.file(path).read(), outside)
+  }
+
+  @MainActor func testToggleKeepsAByteOrderMark() throws {
+    let disk = try temporaryVault()
+    let mark = Data([0xEF, 0xBB, 0xBF])
+    try disk.create("Windows.md", data: mark + Data("- [ ] Export\r\n".utf8))
+    let library = try library(disk)
+    try library.toggle(todo("Export", in: library.index))
+    XCTAssertEqual(try disk.file("Windows.md").read(), mark + Data("- [x] Export\r\n".utf8))
   }
 
   @MainActor func testUnsavedDraftBlocksToggle() throws {
@@ -142,6 +160,20 @@ final class TodoTests: XCTestCase {
       moved.todos, TodoScope(everything: false, folders: ["Work"], notes: ["Lists/Inbox.md"]))
   }
 
+  func testDeviceMovesSkipRenamesAlreadyMadeHere() throws {
+    func file(_ path: String, _ id: UUID) -> SyncRevision {
+      SyncRevision(fileID: id, path: path, bytes: Data(id.uuidString.utf8))
+    }
+    let (a, b, c) = (UUID(), UUID(), UUID())
+    let base = [file("A.md", a), file("B.md", b), file("Remote.md", c)]
+    // Renamed here: B to C, then A to B. Renamed elsewhere: Remote to Far.
+    let plan = try SyncPlan.make(
+      base: base, remote: [base[0], base[1], file("Far.md", c)],
+      local: ["B.md": base[0].bytes, "C.md": base[1].bytes, "Remote.md": base[2].bytes],
+      parent: UUID(), deleteMissing: true, moved: ["A.md": "B.md", "B.md": "C.md"])
+    XCTAssertEqual(plan.deviceMoves, ["Remote.md": "Far.md"])
+  }
+
   #if os(macOS)
     @MainActor private func host<V: View>(_ view: V) -> NSWindow {
       let window = NSWindow(
@@ -162,7 +194,7 @@ final class TodoTests: XCTestCase {
         NotePanes(library: library, root: disk.root, path: "Work/Plan.md")
           .environmentObject(SidebarInset()))
       defer { window.orderOut(nil) }
-      library.markerJump = marker
+      library.markerJump = item
       for _ in 0..<500 where library.markerJump != nil {
         try await Task.sleep(for: .milliseconds(10))
       }

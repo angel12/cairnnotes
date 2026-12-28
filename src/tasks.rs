@@ -1,4 +1,5 @@
 //! Markdown checkboxes with the context a combined to-do list needs.
+use crate::markdown::task_marker;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
 /// A checkbox list item.
@@ -50,8 +51,9 @@ pub fn note_tasks(source: &str) -> Vec<NoteTask> {
             Event::End(TagEnd::Heading(_)) => in_heading = false,
             Event::TaskListMarker(checked) => {
                 // Markers arrive in document order, so count only the gap.
-                units += source[cursor..range.start].encode_utf16().count() as u64;
-                cursor = range.start;
+                let start = task_marker(source, range).start;
+                units += source[cursor..start].encode_utf16().count() as u64;
+                cursor = start;
                 current = Some(NoteTask {
                     text: String::new(),
                     checked,

@@ -101,6 +101,12 @@ struct SyncPlan: Codable, Sendable {
     return moves
   }
 
+  /// Renames this plan makes on this device. Unlike `moves`, this leaves out
+  /// renames already made here, whose saved paths were updated at the time.
+  var deviceMoves: [String: String] {
+    moves(from: (localIDs ?? [:]).map { ($0.value, $0.key) })
+  }
+
   /// Files this plan moves from the device to Trash. A move keeps its bytes at
   /// the new path and is not counted.
   func removals(moving moves: [String: String]) -> Int {

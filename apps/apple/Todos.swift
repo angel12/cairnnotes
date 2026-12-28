@@ -28,24 +28,39 @@ struct Todo: Identifiable, Equatable, Sendable {
   }
   let path: String
   let task: NoteTask
+  /// The note text the offset belongs to.
+  let source: String
   var id: ID { ID(path: path, marker: task.marker) }
 }
 
-struct TodoGroup: Identifiable, Equatable, Sendable {
+struct TodoGroup: Identifiable, Sendable {
   let path: String
+  let source: String
   let items: [Todo]
   var id: String { path }
 }
 
 extension VaultIndex {
+  func todos(note path: String) -> TodoGroup? {
+    guard hasTasks(path), let body = text[path] else { return nil }
+    let items = noteTasks(source: body).map { Todo(path: path, task: $0, source: body) }
+    return items.isEmpty ? nil : TodoGroup(path: path, source: body, items: items)
+  }
+
   /// Checkboxes in scope, grouped by note. `excluding` applies only to all notes.
-  func todos(in scope: TodoScope, excluding: Set<String> = []) -> [TodoGroup] {
-    paths.compactMap { path in
-      guard hasTasks(path), let body = text[path],
+  /// Notes unchanged since `previous` are not parsed again.
+  func todos(
+    in scope: TodoScope, excluding: Set<String> = [], previous: [TodoGroup] = []
+  ) -> [TodoGroup] {
+    let known = Dictionary(uniqueKeysWithValues: previous.map { ($0.path, $0) })
+    return paths.compactMap { path in
+      guard !Task.isCancelled,
         scope.everything ? !excluding.contains(path) : scope.includes(note: path)
       else { return nil }
-      let items = noteTasks(source: body).map { Todo(path: path, task: $0) }
-      return items.isEmpty ? nil : TodoGroup(path: path, items: items)
+      if let group = known[path], text[path]?.utf8.elementsEqual(group.source.utf8) == true {
+        return group
+      }
+      return todos(note: path)
     }
   }
 }
@@ -60,10 +75,31 @@ extension Library {
     guard !index.drafts.contains(where: { $0.path == path }) else {
       throw VaultIssue("Save or discard the draft of “" + path + "” first.")
     }
+    let disk = VaultDisk(root: root)
+    guard !disk.hasDraft(path) else {
+      throw VaultIssue("“" + path + "” has unsaved edits in another window or a kept draft.")
+    }
+    #if os(macOS)
+      guard !Self.agentReviewBlocked(root, target: path) else {
+        throw VaultIssue("Another window is still saving. Try again in a moment.")
+      }
+    #endif
     let stale = VaultIssue("“" + path + "” changed. Check the updated list and try again.")
-    guard let body = index.text[path], noteTasks(source: body).contains(todo.task),
+    guard let body = index.text[path], body.utf8.elementsEqual(todo.source.utf8),
       let marker = Int(exactly: todo.task.marker)
     else { throw stale }
+    let file = try disk.file(path)
+    let data = try file.read()
+    guard let current = String(data: data, encoding: .utf8) else { throw NoteError.invalidText }
+    guard current.utf8.elementsEqual(body.utf8) else {
+      if path == selection {
+        // The editor still holds the older text, and may be waiting for a sync refresh.
+        throw VaultIssue("“" + path + "” changed on disk. Close To-dos and refresh the vault.")
+      }
+      // Edited outside Cairn since the last refresh; list what is there now.
+      index.saved(path: path, body: current)
+      throw stale
+    }
     let state = NSRange(location: marker + 1, length: 1)
     let updated = (body as NSString).replacingCharacters(in: state, with: todo.task.checked ? " " : "x")
     if path == selection, let composer {
@@ -77,14 +113,9 @@ extension Library {
       }
       return
     }
-    let file = try VaultDisk(root: root).file(path)
-    let data = try file.read()
-    guard data == Data(body.utf8) else {
-      // Edited outside Cairn since the last refresh; list what is there now.
-      if let current = String(data: data, encoding: .utf8) { index.saved(path: path, body: current) }
-      throw stale
-    }
-    try file.replace(Data(updated.utf8), expecting: data)
+    // Decoding drops a byte-order mark; keep it in the file.
+    let mark = data.prefix(max(0, data.count - body.utf8.count))
+    try file.replace(mark + Data(updated.utf8), expecting: data)
     saved(path: path, body: updated)
   }
 }
@@ -125,7 +156,7 @@ struct TodosView: View {
           && (query.isEmpty || item.task.text.localizedCaseInsensitiveContains(query)
             || group.path.localizedCaseInsensitiveContains(query))
       }
-      return items.isEmpty ? nil : TodoGroup(path: group.path, items: items)
+      return items.isEmpty ? nil : TodoGroup(path: group.path, source: group.source, items: items)
     }
   }
 
@@ -163,10 +194,15 @@ struct TodosView: View {
       .onChange(of: filter) { touched = [] }
       .task(id: Request(revision: library.indexRevision, scope: scope)) {
         let work = Task.detached(priority: .userInitiated) {
-          [index = library.index, scope, templates = Set(library.templates)] in
-          index.todos(in: scope, excluding: templates)
+          [index = library.index, scope, templates = Set(library.templates), previous = groups ?? []]
+          in
+          index.todos(in: scope, excluding: templates, previous: previous)
         }
-        let next = await work.value
+        let next = await withTaskCancellationHandler {
+          await work.value
+        } onCancel: {
+          work.cancel()
+        }
         if !Task.isCancelled { groups = next }
       }
     }.frame(minWidth: 320, idealWidth: 620, minHeight: 440, idealHeight: 640)
@@ -231,18 +267,28 @@ struct TodosView: View {
           touched.insert(todo.id)
           error = nil
         } catch { self.error = error.localizedDescription }
+        // Show the note as it is now, without waiting for the next scan.
+        if let i = groups?.firstIndex(where: { $0.path == todo.path }) {
+          if let group = library.index.todos(note: todo.path) {
+            groups?[i] = group
+          } else {
+            groups?.remove(at: i)
+          }
+        }
       } label: {
         Image(systemName: task.checked ? "checkmark.circle.fill" : "circle")
           .foregroundStyle(task.checked ? Color.green : Color.secondary).imageScale(.large)
-          .contentShape(Rectangle())
+          .padding(8).contentShape(Rectangle())
       }
+      .padding(-8)
       .accessibilityLabel(title)
       .accessibilityValue(task.checked ? "Done" : "Open")
       .disabled(library.locked)
       Button {
-        library.action = nil
         library.navigate(todo.path)
-        if library.selection == todo.path { library.markerJump = Int(exactly: task.marker) }
+        guard library.selection == todo.path else { return }
+        library.markerJump = todo
+        library.action = nil
       } label: {
         VStack(alignment: .leading, spacing: 2) {
           Text(verbatim: title).strikethrough(task.checked).lineLimit(4)
@@ -253,6 +299,7 @@ struct TodosView: View {
         }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
       }
       .accessibilityHint("Opens the note")
+      .disabled(library.locked)
     }
     .buttonStyle(.plain)
     .padding(.leading, CGFloat(min(task.depth, 4)) * 20)

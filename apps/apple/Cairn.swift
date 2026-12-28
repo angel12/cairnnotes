@@ -231,11 +231,16 @@ struct NoteView: View {
         }
       }
     }
-    .onChange(of: library.markerJump, initial: true) { _, marker in
-      if let marker {
+    .onChange(of: library.markerJump, initial: true) { _, todo in
+      if let todo {
         DispatchQueue.main.async {
-          guard library.selection == path, library.markerJump == marker else { return }
-          editor.reveal(NSRange(location: marker, length: 0))
+          guard library.selection == path, library.markerJump == todo else { return }
+          // Offsets only fit the text they were read from.
+          if editor.liveText.utf8.elementsEqual(todo.source.utf8),
+            let marker = Int(exactly: todo.task.marker)
+          {
+            editor.reveal(NSRange(location: marker, length: 0))
+          }
           library.markerJump = nil
         }
       }

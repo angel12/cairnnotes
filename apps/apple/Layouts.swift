@@ -27,9 +27,11 @@ struct WorkspaceSettings: Codable {
     "workspace."
       + ((try? SyncIdentity.account(root)) ?? VaultDisk(root: root).state.lastPathComponent)
   }
-  static func moved(_ plan: MovePlan, root: URL) { moved([plan.from: plan.to], root: root) }
+  static func moved(_ plan: MovePlan, root: URL) {
+    CaptureSettings.moved([plan.from: plan.to], root: root)
+    moved([plan.from: plan.to], root: root)
+  }
   static func moved(_ moves: [String: String], root: URL) {
-    CaptureSettings.moved(moves, root: root)
     let storageKey = key(root)
     guard let data = UserDefaults.standard.data(forKey: storageKey),
       var settings = try? JSONDecoder().decode(Self.self, from: data)

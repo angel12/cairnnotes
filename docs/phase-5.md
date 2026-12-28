@@ -44,7 +44,7 @@ Inline math delimiters must touch the expression, and a closing dollar sign cann
 
 ## Personal workspace
 
-**Bookmarks and workspaces** (⌃⌘L) saves note paths, searches, and named sets of tabs, reference note, selection and search text. Missing notes are skipped when loading a layout. Bookmarks do not follow renames. These preferences stay on this device, separate from Obsidian settings. Choose System, Light or Dark and assign different Control-Command letters to the three new workspace shortcuts. Theme and shortcuts apply across vaults.
+**Bookmarks and workspaces** (⌃⌘L) saves note paths, searches, and named sets of tabs, reference note, selection and search text. Missing notes are skipped when loading a layout. Bookmarks and layouts follow notes renamed in Cairn or by private sync from another device, but not notes renamed in Finder. These preferences stay on this device, separate from Obsidian settings. Choose System, Light or Dark and assign different Control-Command letters to the three new workspace shortcuts. Theme and shortcuts apply across vaults.
 
 Search supports uppercase `OR` between groups of terms, `links:Camp` for outgoing targets, `linkedby:Welcome` for incoming sources and `is:orphan` for notes with no indexed incoming or outgoing links. Quoted "OR" or a standalone OR searches for the word. Empty groups beside OR are ignored. Link filters match parts of resolved paths. No nested boolean expressions or regular expressions.
 

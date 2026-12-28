@@ -156,7 +156,10 @@ pub fn markdown_spans(source: &str) -> Vec<MarkdownSpan> {
                 }
                 continue;
             }
-            Event::TaskListMarker(checked) => (Style::Task { checked }, 0),
+            Event::TaskListMarker(checked) => {
+                emit(task_marker(source, range), Style::Task { checked });
+                continue;
+            }
             Event::Start(Tag::Link { link_type, .. }) => {
                 emit(range, Style::Link);
                 let label = match link_type {
@@ -190,6 +193,13 @@ pub fn markdown_spans(source: &str) -> Vec<MarkdownSpan> {
         }
     }
     spans
+}
+
+/// The `[ ]` of a task marker. After extra tabs, pulldown-cmark's range also
+/// covers the whitespace before it.
+pub(crate) fn task_marker(source: &str, range: Range<usize>) -> Range<usize> {
+    let indent = source[range.clone()].find('[').unwrap_or(0);
+    range.start + indent..range.end
 }
 
 /// Tables for the read-only viewer, plus notices when limits cut them short.
