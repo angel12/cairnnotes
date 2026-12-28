@@ -231,6 +231,15 @@ struct NoteView: View {
         }
       }
     }
+    .onChange(of: library.markerJump, initial: true) { _, marker in
+      if let marker {
+        DispatchQueue.main.async {
+          guard library.selection == path, library.markerJump == marker else { return }
+          editor.reveal(NSRange(location: marker, length: 0))
+          library.markerJump = nil
+        }
+      }
+    }
     .confirmationDialog("Move this note to Trash?", isPresented: $confirmTrash) {
       Button("Move to Trash", role: .destructive) {
         let record = library.syncAction(from: path)
@@ -382,6 +391,7 @@ struct NoteView: View {
     switch command {
     case .reader: library.action = .reader
     case .graph: library.action = .graph
+    case .todos: library.action = .todos
     case .collections: library.action = .collections
     case .layouts: library.action = .layouts
     case .quick: library.action = .quick

@@ -13,6 +13,22 @@ use cairn::{
 use common::move_card;
 use proptest::prelude::*;
 
+/// Every listed task points at the marker the editor would toggle.
+fn assert_tasks_match_spans(source: &str) {
+    let tasks: Vec<_> = cairn::note_tasks(source)
+        .iter()
+        .map(|task| (task.marker, task.checked))
+        .collect();
+    let spans: Vec<_> = markdown_spans(source)
+        .iter()
+        .filter_map(|span| match span.style {
+            cairn::MarkdownStyle::Task { checked } => Some((span.start, checked)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tasks, spans);
+}
+
 /// Text weighted toward Markdown syntax, link brackets and multibyte characters.
 fn markdownish() -> impl Strategy<Value = String> {
     let piece = prop_oneof![
@@ -252,6 +268,7 @@ proptest! {
         let notes = vec!["A.md".to_owned(), "Folder/B.md".to_owned(), "Folder/Deep/C.md".to_owned()];
         let _ = note_links(&source);
         let _ = index_note(&source);
+        assert_tasks_match_spans(&source);
         for found in [
             resolve(&notes, "Folder/B.md", &link),
             resolve_asset(&notes, "Folder/B.md", &link),
@@ -373,6 +390,7 @@ fn pathological_markdown_finishes() {
         let _ = markdown_tables(source);
         let _ = note_links(source);
         let _ = index_note(source);
+        assert_tasks_match_spans(source);
     }
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
 }

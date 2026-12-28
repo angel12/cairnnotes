@@ -1,0 +1,94 @@
+//! Markdown checkboxes with the context a combined to-do list needs.
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
+/// A checkbox list item.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct NoteTask {
+    /// The item's first paragraph without Markdown syntax, on one line.
+    pub text: String,
+    pub checked: bool,
+    /// UTF-16 offset of the marker's `[`. The state character follows it.
+    pub marker: u64,
+    /// Enclosing list items.
+    pub depth: u32,
+    /// The closest heading above the item, or empty.
+    pub heading: String,
+}
+
+/// List checkboxes in document order, skipping code and YAML.
+#[uniffi::export]
+pub fn note_tasks(source: &str) -> Vec<NoteTask> {
+    let options = Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+        | Options::ENABLE_WIKILINKS;
+    let mut tasks = Vec::new();
+    let mut heading = String::new();
+    let mut in_heading = false;
+    // The item whose first paragraph is still being read.
+    let mut current: Option<NoteTask> = None;
+    let mut depth = 0u32;
+    let (mut cursor, mut units) = (0, 0);
+    for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
+        // Any block boundary ends the item's own text; inline tags do not.
+        let boundary = match &event {
+            Event::Start(tag) => !is_inline(&tag.to_end()),
+            Event::End(tag) => !is_inline(tag),
+            Event::TaskListMarker(_) | Event::Rule => true,
+            _ => false,
+        };
+        if boundary {
+            tasks.extend(current.take().map(finish));
+        }
+        match event {
+            Event::Start(Tag::Item) => depth += 1,
+            Event::End(TagEnd::Item) => depth = depth.saturating_sub(1),
+            Event::Start(Tag::Heading { .. }) => {
+                heading.clear();
+                in_heading = true;
+            }
+            Event::End(TagEnd::Heading(_)) => in_heading = false,
+            Event::TaskListMarker(checked) => {
+                // Markers arrive in document order, so count only the gap.
+                units += source[cursor..range.start].encode_utf16().count() as u64;
+                cursor = range.start;
+                current = Some(NoteTask {
+                    text: String::new(),
+                    checked,
+                    marker: units,
+                    depth: depth.saturating_sub(1),
+                    heading: heading.clone(),
+                });
+            }
+            Event::Text(text) | Event::Code(text) => {
+                if let Some(task) = current.as_mut() {
+                    task.text.push_str(&text);
+                } else if in_heading {
+                    heading.push_str(&text);
+                }
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                if let Some(task) = current.as_mut() {
+                    task.text.push(' ');
+                } else if in_heading {
+                    heading.push(' ');
+                }
+            }
+            _ => {}
+        }
+    }
+    tasks.extend(current.map(finish));
+    tasks
+}
+
+fn is_inline(tag: &TagEnd) -> bool {
+    matches!(
+        tag,
+        TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link | TagEnd::Image
+    )
+}
+
+fn finish(mut task: NoteTask) -> NoteTask {
+    task.text = task.text.trim().to_owned();
+    task
+}

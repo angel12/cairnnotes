@@ -5,6 +5,7 @@ enum VaultAction: String, Identifiable {
   case manageVaults = "Manage vaults"
   case agents = "AI Agents"
   case graph = "Graph"
+  case todos = "To-dos"
   case collections = "Canvas and Bases"
   case layouts = "Workspaces"
   case reader = "Reading view"
@@ -66,7 +67,7 @@ enum VaultAction: String, Identifiable {
       if !search.isEmpty { scheduleSearch() }
     }
   }
-  private var indexRevision = 0
+  private(set) var indexRevision = 0
   private(set) var currentPath: String?
   @Published var root: URL? {
     didSet { if root != oldValue { currentPath = root.map(RecentVault.path) } }
@@ -78,6 +79,7 @@ enum VaultAction: String, Identifiable {
       if oldValue != selection {
         newDrawing = nil
         inkJump = nil
+        markerJump = nil
         incomingNote = nil
         renamedNote = nil
       }
@@ -285,6 +287,8 @@ enum VaultAction: String, Identifiable {
   private(set) var editorRevision = UUID()
   @Published var anchor: String?
   @Published var inkJump: InkJump?
+  /// UTF-16 offset of a task marker the editor should reveal once.
+  @Published var markerJump: Int?
   var newDrawing: String?
   var syncGeneration = UUID()
   weak var liveSession: LiveSync?
@@ -305,7 +309,7 @@ enum VaultAction: String, Identifiable {
     let moves = applied.target == preview.plan.target
       ? Dictionary(uniqueKeysWithValues: preview.moves.map { (prefix + $0.key, prefix + $0.value) })
       : [:]
-    if !moves.isEmpty { CaptureSettings.moved(moves, root: url) }
+    if !moves.isEmpty { WorkspaceSettings.moved(moves, root: url) }
     if let id = try? SyncIdentity.account(url) { Self.installs[id] = InstalledSnapshot(moves: moves) }
   }
 
@@ -710,6 +714,8 @@ struct Workspace: View {
       HStack {
         Button("Graph") { library.navigationShortcut { library.action = .graph } }
           .keyboardShortcut(KeyEquivalent(graphKey.first ?? "g"), modifiers: [.control, .command])
+        Button("To-dos") { library.navigationShortcut { library.action = .todos } }
+          .keyboardShortcut("t", modifiers: [.control, .command])
         Button("Workspaces") { library.navigationShortcut { library.action = .layouts } }
           .keyboardShortcut(KeyEquivalent(layoutKey.first ?? "l"), modifiers: [.control, .command])
         Button("Canvas and Bases") { library.navigationShortcut { library.action = .collections } }
@@ -763,6 +769,8 @@ struct Workspace: View {
         #endif
       } else if action == .graph {
         GraphView(library: library)
+      } else if action == .todos, let root = library.root {
+        TodosView(library: library, root: root)
       } else if action == .collections, let root = library.root {
         CollectionsView(library: library, root: root)
       } else if action == .layouts, let root = library.root {

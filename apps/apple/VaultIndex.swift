@@ -366,6 +366,8 @@ struct VaultIndex {
     outgoing[path] = targets
   }
 
+  func hasTasks(_ path: String) -> Bool { tasks[path] != nil }
+
   func noteTags(_ path: String) -> [String] { tags[path]?.sorted() ?? [] }
 
   func backlinks(_ path: String) -> [String] {

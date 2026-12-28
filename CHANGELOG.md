@@ -4,6 +4,8 @@ This file lists changes that matter to people who run or build Cairn. The server
 
 ## Unreleased
 
+- To-dos (⌃⌘T) collects the checkboxes from all notes, or from the notes and folders you choose, in one list. Checking an item updates the note it came from.
+- Bookmarks and saved workspaces now follow notes renamed by private sync, not only notes renamed on the same device.
 - The Mac and iOS apps now use `com.spencermcguire.cairnnotes`. Save recovered drafts before switching builds, then reopen your vaults, pair each device and sign in again. See the [migration instructions](docs/private-sync.md#moving-from-the-comcairnnotesphasezero-builds).
 - Cairn is now licensed under the Apache License 2.0.
 - Draw together now shows other participants' finished strokes right away, before their save reaches the server, and picks up new commits as soon as a participant announces them instead of on a fixed poll.
