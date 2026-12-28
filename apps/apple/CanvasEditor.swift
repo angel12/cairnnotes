@@ -356,7 +356,7 @@ struct BoardView: View {
     // Another window may own a newer draft. Closing this one must leave it intact.
     let current = try disk.pendingDraft(path)
     let owned = current == buffer?.checkpoint
-    if owned { try buffer?.discard(disk, path: path) }
+    if owned || current == nil { try buffer?.discard(disk, path: path) }
     library.index.drafts.removeAll { $0.path == path }
     if !owned, let current { library.index.drafts.append(current) }
   }

@@ -444,7 +444,10 @@ enum VaultAction: String, Identifiable {
 
   // Build the incoming index without entering the loading state. A new edit,
   // navigation, or install during the scan takes precedence over this result.
-  func refreshSyncIndex(_ vault: URL, account: String) async throws {
+  func refreshSyncIndex(_ vault: URL, account: String, alreadyPolling: Bool = false) async throws {
+    // Hold the install slot until publication, including reloads started by another window.
+    guard alreadyPolling || Self.pollingVaults.insert(account).inserted else { return }
+    defer { if !alreadyPolling { Self.pollingVaults.remove(account) } }
     guard canSync(vault) else { return }
     guard let install = Self.installs[account] else { return }
     let priorRevision = revision
@@ -527,13 +530,17 @@ enum VaultAction: String, Identifiable {
 
   func refreshExternalChanges(_ disk: VaultDisk) async throws {
     guard root == disk.root, !locked, !dirty, action == nil, !noteSheetOpen else { return }
-    // Drafts can disappear without any vault file changing (for example, Discard
-    // in another window). Reconcile them before the sync eligibility check.
-    if !index.drafts.isEmpty {
-      let remaining = try index.drafts.compactMap { draft in
-        VaultIndex.isInk(draft.path) ? draft : try disk.currentDraft(draft)
-      }
-      if remaining != index.drafts { index.drafts = remaining }
+    // Sessions can be created, adopted or discarded without changing a vault file.
+    if !index.drafts.isEmpty || !index.draftsUnchanged(in: disk.root) {
+      let before = indexRevision
+      let updated = await Task.detached(priority: .utility) { [index] in
+        var copy = index
+        copy.reconcileDrafts(disk)
+        return copy
+      }.value
+      guard root == disk.root, before == indexRevision, !locked, !dirty, action == nil,
+        !noteSheetOpen else { return }
+      index = updated
     }
     let account = try SyncIdentity.account(disk.root)
     guard canSync(disk.root), !Self.pollingVaults.contains(account) else { return }

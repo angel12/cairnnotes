@@ -276,6 +276,8 @@ struct VaultDisk: Sendable {
   func replaceCanvasDraft(_ path: String, expecting previous: Draft?, with next: Draft?) throws {
     try Self.canvasLock.withLock {
       let current = try pendingDraft(path)
+      // A concurrent scan may have already retired this saved checkpoint.
+      if current == nil && next == nil { return }
       guard current == previous else { throw NoteError.changed }
       if let current, let previous, !current.body.utf8.elementsEqual(previous.body.utf8) {
         throw NoteError.changed

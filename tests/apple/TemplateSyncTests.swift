@@ -34,6 +34,10 @@ final class TemplateSyncTests: XCTestCase {
     let next = "Forms/Journal.md"
     try disk.move(library.index.plan(from: path, to: next))
     library.didInstallSync(disk.root, folder: "Forms", preview: preview, applied: plan)
+    Library.pollingVaults.insert(account)
+    try await library.refreshSyncIndex(disk.root, account: account)
+    Library.pollingVaults.remove(account)
+    XCTAssertEqual(library.selection, path)
     try await library.refreshExternalChanges(disk)
     XCTAssertEqual(library.selection, next)
     XCTAssertEqual(library.templates, [next])

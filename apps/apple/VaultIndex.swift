@@ -116,10 +116,37 @@ struct VaultIndex {
   var incompatibleDrawings: [String: String] = [:]
   var tree: [VaultNode] = []
 
-  init() {}
-  init(_ disk: VaultDisk, recoverDrafts: Bool = true) throws {
-    drawingDisk = disk
-    if recoverDrafts { disk.finishMove(warnings: &warnings) }
+  // Checkpoints are atomically replaced. Compare file identities so live sync
+  // can catch new sessions without decoding drawings on the main actor.
+  private var draftFiles: [String: UInt64] = [:]
+
+  private static func checkpoints(_ disk: VaultDisk) throws -> [String: UInt64] {
+    let fm = FileManager.default
+    guard fm.fileExists(atPath: disk.recovery.path) else { return [:] }
+    var files: [String: UInt64] = [:]
+    for name in try fm.contentsOfDirectory(atPath: disk.recovery.path) where name.hasSuffix(".draft") {
+      let attributes = try fm.attributesOfItem(atPath: disk.recovery.appending(path: name).path)
+      guard let number = attributes[.systemFileNumber] as? NSNumber else { throw NoteError.unavailable }
+      files[name] = number.uint64Value
+    }
+    return files
+  }
+
+  func draftsUnchanged(in root: URL) -> Bool {
+    let disk = drawingDisk.flatMap { $0.root == root ? $0 : nil } ?? VaultDisk(root: root)
+    guard let files = try? Self.checkpoints(disk) else { return false }
+    return files.isEmpty || files == draftFiles
+  }
+
+  mutating func reconcileDrafts(_ disk: VaultDisk) {
+    var snapshot = VaultIndex()
+    _ = snapshot.readDrafts(disk, recoverDrafts: false)
+    draftFiles = snapshot.draftFiles
+    drafts = snapshot.drafts
+  }
+
+  private mutating func readDrafts(_ disk: VaultDisk, recoverDrafts: Bool) -> [String: String] {
+    draftFiles = (try? Self.checkpoints(disk)) ?? [:]
     var unreadable: [String: String] = [:]
     for draft in disk.drafts(warnings: &warnings, unreadable: { unreadable[$0] = $1 }) {
       do {
@@ -161,6 +188,14 @@ struct VaultIndex {
         warnings.append("Draft retained for " + draft.path + " · " + error.localizedDescription)
       }
     }
+    return unreadable
+  }
+
+  init() {}
+  init(_ disk: VaultDisk, recoverDrafts: Bool = true) throws {
+    drawingDisk = disk
+    if recoverDrafts { disk.finishMove(warnings: &warnings) }
+    let unreadable = readDrafts(disk, recoverDrafts: recoverDrafts)
     // Take the baseline first so a file arriving during the scan triggers another pass.
     stamps = try Self.inventory(disk.root)
     let report = try scanReport(root: disk.root.path)

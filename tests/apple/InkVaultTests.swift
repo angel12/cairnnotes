@@ -339,6 +339,33 @@ final class InkVaultTests: XCTestCase {
     XCTAssertThrowsError(try NoteAttachment(photo: Data()))
   }
 
+  @MainActor func testDrawingDraftAdoptedAndDiscardedInAnotherWindow() async throws {
+    let disk = try vault()
+    let library = Library()
+    library.root = disk.root
+    library.index = try VaultIndex(disk)
+    let original = try disk.file(drawing).read()
+    var doc = try InkDocument.read(original)
+    doc.pages.append(.blank())
+    var draft = Draft(
+      path: drawing, base: "next", body: String(decoding: try doc.encoded(), as: UTF8.self),
+      priorInkBase: VaultDisk.digest(original))
+    try disk.checkpoint(draft)
+    XCTAssertFalse(library.canSync(disk.root))
+    try await library.refreshExternalChanges(disk)
+    XCTAssertEqual(library.index.drafts.first?.base, VaultDisk.digest(original))
+    draft.session = UUID().uuidString
+    try disk.checkpoint(draft)
+    try disk.clear(drawing)
+    try await library.refreshExternalChanges(disk)
+    XCTAssertEqual(library.index.drafts.first?.session, draft.session)
+    XCTAssertFalse(library.canSync(disk.root))
+    try disk.clear(drawing, session: draft.session)
+    try await library.refreshExternalChanges(disk)
+    XCTAssertTrue(library.index.drafts.isEmpty)
+    XCTAssertTrue(library.canSync(disk.root))
+  }
+
   func testInterruptedDrawingInstallRecognizesOnlyTheTwoExpectedBases() throws {
     let disk = try vault()
     let file = try disk.file(drawing)

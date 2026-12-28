@@ -299,7 +299,7 @@ extension Library {
               }
             }
             if refresh, !once {
-              try await refreshSyncIndex(vault, account: account)
+              try await refreshSyncIndex(vault, account: account, alreadyPolling: true)
               break
             }
           } catch {
@@ -329,7 +329,7 @@ extension Library {
   func canSync(_ vault: URL, now: ContinuousClock.Instant = .now) -> Bool {
     now >= resumeLiveSyncAt && !Task.isCancelled && root == vault && !locked && !dirty
       && !noteSheetOpen && action == nil
-      && index.drafts.isEmpty && error == nil
+      && index.drafts.isEmpty && error == nil && index.draftsUnchanged(in: vault)
   }
 }
 
