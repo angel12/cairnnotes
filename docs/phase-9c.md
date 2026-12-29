@@ -22,7 +22,7 @@ Expand a fenced query in Reading view to see up to 50 results from the saved ind
 ```
 ````
 
-The [search test](../tests/apple/NavigationTests.swift) uses three notes. A disposable Obsidian desktop vault used the same content and a fourth note containing the queries, excluded with `-file:Welcome`. Both apps returned the following paths and matching lines.
+The [search test](../tests/apple/NavigationTests.swift) starts with three notes for the comparison below and adds two more for the path-filter checks. A disposable Obsidian desktop vault used the original three notes and a fourth note containing the queries, excluded with `-file:Welcome`. Both apps returned the following paths and matching lines.
 
 | Search | Matches and context |
 | --- | --- |
