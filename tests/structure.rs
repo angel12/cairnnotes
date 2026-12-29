@@ -173,6 +173,29 @@ fn quoted_list_keeps_rename_offsets_across_multiline_comments() {
 }
 
 #[test]
+fn comments_keep_list_continuations() {
+    for item in [
+        "- %%note%%",
+        "- [ ] %%note%%",
+        "- x %%d\n    draft\n    %% tail",
+        "> 10. %%draft\n>     [[Secret]]\n>     %%",
+    ] {
+        let prefix = if item.starts_with('>') { "> " } else { "" };
+        let source =
+            format!("{item}\n{prefix}\n{prefix}    [[Visible]]\n{prefix}\n{prefix}    - [ ] Go");
+        let links = index_note(&source).links;
+        assert_eq!(links.len(), 1, "{source}");
+        assert_eq!(links[0].target, "Visible");
+        assert_eq!(links[0].destination, source.find("Visible").unwrap() as u64);
+        let tasks = note_tasks(&source);
+        let child = tasks.last().unwrap();
+        assert_eq!((child.text.as_str(), child.depth), ("Go", 1));
+        assert_eq!(child.marker, source.rfind("[ ]").unwrap() as u64);
+        assert!(!reading_source(&source).contains('\u{a0}'));
+    }
+}
+
+#[test]
 fn comments_preserve_visible_markdown_flanking() {
     for s in [
         "*word %%note%%*",
@@ -222,6 +245,7 @@ fn html_lookalikes_cannot_swallow_later_comments() {
 #[test]
 fn raw_html_respects_markdown_containers() {
     for source in [
+        "- step\n\n     <pre>\n\n\t\t</pre> %%\n  [[Secret]]\n  %%\n\n  [[Visible]]",
         "<pre>\n\n    a\n    </pre> %%\n[[Secret]]\n%%\n\n[[Visible]]",
         "10. Step\n\n    <pre>\n    first\n\n    second\n    </pre>\n\n    %%[[Secret]]%% [[Visible]]",
         "<div>\n<script>\n\nconst tag = \"</script\u{a0}>\";\n\nconst s = \"%%\";\n</script>\n</div>\n\n%%[[Secret]]%% [[Visible]]",

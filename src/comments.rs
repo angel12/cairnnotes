@@ -24,11 +24,30 @@ fn prose(source: &str) -> Cow<'_, str> {
         // Keep the container prefix, but mask extra indentation so it
         // cannot turn prose after a closing tag into indented code.
         let mut column = indent;
+        let mut pad = false;
         for byte in &mut bytes[range] {
             match *byte {
-                b'\r' | b'\n' => column = 0,
+                b'\r' | b'\n' => {
+                    column = 0;
+                    pad = false;
+                }
+                _ if pad && column < indent => {
+                    *byte = b' ';
+                    column += 1;
+                }
                 b' ' | b'>' if column < indent => column += 1,
-                b'\t' if column < indent => column += 4 - column % 4,
+                b'\t' if column < indent => {
+                    let next = column + 4 - column % 4;
+                    if next > indent {
+                        // The tab crosses the boundary. Use masked bytes
+                        // to reach the exact column with spaces instead.
+                        pad = true;
+                        *byte = b' ';
+                        column += 1;
+                    } else {
+                        column = next;
+                    }
+                }
                 _ => {
                     column = indent;
                     *byte = b'x';
@@ -137,18 +156,29 @@ fn prose(source: &str) -> Cow<'_, str> {
     Cow::Owned(String::from_utf8(bytes).expect("HTML ranges cover complete characters"))
 }
 
-fn comments(source: &str) -> Vec<(Range<usize>, usize)> {
+pub(crate) struct Comment {
+    pub range: Range<usize>,
+    quotes: usize,
+    in_item: bool,
+}
+
+fn comments(source: &str) -> Vec<Comment> {
     let mut out = Vec::new();
     if !source.contains("%%") {
         return out;
     }
     let input = prose(source);
     let mut opening = None;
+    let mut items = Vec::new();
     let mut quotes = 0;
     let mut shared_quotes = 0;
     let mut literal_end = 0;
     for (event, range) in Parser::new_ext(&input, super::structure::options()).into_offset_iter() {
         match event {
+            Event::Start(Tag::Item) => items.push(range.start),
+            Event::End(TagEnd::Item) => {
+                items.pop();
+            }
             Event::Start(Tag::BlockQuote(_)) => quotes += 1,
             Event::End(TagEnd::BlockQuote(_)) => {
                 quotes -= 1;
@@ -169,7 +199,11 @@ fn comments(source: &str) -> Vec<(Range<usize>, usize)> {
                         continue;
                     }
                     if let Some(start) = opening.take() {
-                        out.push((start..at + 2, shared_quotes));
+                        out.push(Comment {
+                            range: start..at + 2,
+                            quotes: shared_quotes,
+                            in_item: items.first().is_some_and(|&item| item <= start),
+                        });
                     } else {
                         opening = Some(at);
                         shared_quotes = quotes;
@@ -184,13 +218,24 @@ fn comments(source: &str) -> Vec<(Range<usize>, usize)> {
 
 pub(crate) struct Markdown<'a> {
     pub text: Cow<'a, str>,
-    pub comments: Vec<(Range<usize>, usize)>,
+    pub comments: Vec<Comment>,
     // Visible byte boundary and cumulative bytes removed there.
     gaps: Vec<(usize, usize)>,
 }
 
 impl<'a> Markdown<'a> {
     pub fn new(source: &'a str) -> Self {
+        Self::build(source, true)
+    }
+
+    pub fn reading(source: &'a str) -> String {
+        Self::build(source, false).text.into_owned()
+    }
+
+    fn build(source: &'a str, parsing: bool) -> Self {
+        static EMPTY_ITEM: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"^[ >\t]*(?:[-+*]|[0-9]{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?$").unwrap()
+        });
         let comments = comments(source);
         let mut gaps = Vec::new();
         let text = if comments.is_empty() {
@@ -198,9 +243,23 @@ impl<'a> Markdown<'a> {
         } else {
             let mut out = String::with_capacity(source.len());
             let mut cursor = 0;
-            for (range, depth) in &comments {
+            for comment in &comments {
+                let range = &comment.range;
                 out.push_str(&source[cursor..range.start]);
                 cursor = range.start;
+                // CommonMark ends an empty list item at a blank line. Use
+                // the two bytes of the opener as parser-only whitespace.
+                if parsing
+                    && comment.in_item
+                    && (source[range.clone()].contains(['\r', '\n'])
+                        || source[range.end..]
+                            .trim_start_matches([' ', '\t'])
+                            .starts_with(['\r', '\n']))
+                    && EMPTY_ITEM.is_match(out.rsplit(['\r', '\n']).next().unwrap())
+                {
+                    out.push('\u{a0}');
+                    cursor += 2;
+                }
                 for (i, _) in source[range.clone()].match_indices(['\r', '\n']) {
                     let at = range.start + i;
                     if at > cursor {
@@ -210,12 +269,18 @@ impl<'a> Markdown<'a> {
                     cursor = at + 1;
                     // Blank lines without their quote markers end the quote
                     // and can turn the next list continuation into code.
-                    for _ in 0..*depth {
+                    for _ in 0..comment.quotes {
                         let rest = source[cursor..range.end].trim_start_matches([' ', '\t']);
                         let Some(after) = rest.strip_prefix('>') else {
                             break;
                         };
                         let end = range.end - after.len();
+                        out.push_str(&source[cursor..end]);
+                        cursor = end;
+                    }
+                    if comment.in_item {
+                        let rest = source[cursor..range.end].trim_start_matches([' ', '\t']);
+                        let end = range.end - rest.len();
                         out.push_str(&source[cursor..end]);
                         cursor = end;
                     }

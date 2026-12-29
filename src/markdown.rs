@@ -199,7 +199,8 @@ pub fn markdown_spans(source: &str) -> Vec<MarkdownSpan> {
             emit(end - edge..end, Style::Delimiter);
         }
     }
-    for (range, _) in doc.comments {
+    for comment in doc.comments {
+        let range = comment.range;
         let start = position(range.start);
         spans.push(MarkdownSpan {
             start,

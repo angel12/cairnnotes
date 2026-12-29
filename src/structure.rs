@@ -10,7 +10,7 @@ pub(crate) fn options() -> Options {
 
 #[uniffi::export]
 pub fn reading_source(source: &str) -> String {
-    Markdown::new(source).text.into_owned()
+    Markdown::reading(source)
 }
 
 #[derive(uniffi::Enum, Debug, PartialEq, Eq)]
