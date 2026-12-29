@@ -98,8 +98,8 @@ indirect enum NoteQuery {
             else { throw invalid }
             token = String(token[token.index(after: colon)...])
           }
-          if token.hasPrefix("/") && token.count > 1
-            && (token.hasSuffix("/")
+          if token.hasPrefix("/")
+            && (token.dropFirst().hasSuffix("/")
               || tokens[i...].prefix(while: { !$0.contains(":") }).contains(where: {
                 $0.hasSuffix("/")
               }))

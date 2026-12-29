@@ -23,8 +23,9 @@ final class NavigationTests: XCTestCase {
       ReadingBlock.parse("```query\n" + query + "\n```", path: "Map.md", index: index),
       [.query(query)])
     XCTAssertTrue(index.search("task:x").isEmpty)
+    XCTAssertNil(index.searchPage("/").issue)
     for invalid in [
-      "Lake OR", "/Lake shore/", "[region:/west/]", "(unclosed", "[region", "unknown:term",
+      "Lake OR", "/ Lake/ OR Forest", "[region:/west/]", "(unclosed", "[region", "unknown:term",
       "/regex/", "/Lake OR Forest/", "is:missing",
     ] {
       XCTAssertNotNil(index.searchPage(invalid).issue, invalid)
