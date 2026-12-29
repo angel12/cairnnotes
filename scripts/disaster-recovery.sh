@@ -63,7 +63,7 @@ restore() {
   else
     echo "warning: the backup holds no grants; copy grants.json into $target before serving" >&2
   fi
-  echo "Restored into $target: serve with $SERVER $target/cairn.sqlite $target/grants.json"
+  echo "Restored into $target. Review current grants and revocations before serving."
 }
 
 drill() {
@@ -75,7 +75,9 @@ drill() {
   local backup=${out#Verified backup: }
   restore "$backup" "$work/restored"
   local log="$work/server.log"
-  CAIRN_PORT=0 CAIRN_WEB_ORIGIN="" "$SERVER" "$work/restored/cairn.sqlite" "$work/restored/grants.json" >"$log" 2>&1 &
+  # Exercise the restored quotas and keep the copy local even in a service shell.
+  CAIRN_BIND=127.0.0.1 CAIRN_PORT=0 CAIRN_WEB_ORIGIN="" CAIRN_QUOTAS="" CAIRN_METRICS_TOKEN="" \
+    "$SERVER" "$work/restored/cairn.sqlite" "$work/restored/grants.json" >"$log" 2>&1 &
   server_pid=$!
   local url=""
   for _ in $(seq 50); do
@@ -84,7 +86,7 @@ drill() {
     sleep 0.1
   done
   [ -n "$url" ] || die "restored server did not start: $(cat "$log")"
-  local health; health=$(curl -fsS "$url/healthz") || die "restored server is unhealthy"
+  local health; health=$(curl -q --noproxy "*" -fsS "$url/healthz") || die "restored server is unhealthy"
   [ "$health" = "ok" ] || die "unexpected health answer: $health"
   echo "Drill passed: restored server at $url is healthy"
   cleanup

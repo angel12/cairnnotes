@@ -42,6 +42,7 @@ Track three promises independently for every format. Can we **preserve** it unto
 | 8B · [Large vault performance](performance.md#phase-8b--incremental-index-updates) | Search and add notes or attachments without reprocessing unrelated links | Compare incremental results with a rebuild. Measure indexing, search, update latency and memory at 1k, 10k and 50k notes |
 | 8C · [Sync performance](performance.md#phase-8c--automatic-sync) | Keep editing during automatic sync and avoid repeated work on idle polls | Measure idle and changed polls, memory, network traffic and device energy. Verify edits, recovery and revision changes against a fresh client |
 | 8D · [Server reliability and storage limits](operations.md#storage-quotas) | Bound combined payload growth, monitor capacity and keep sync available during maintenance | Verify quota enforcement across shares, rollback, restore, backup under load and device access changes |
+| 8E · [Production readiness](phase-8e.md) | Upgrade a paired server and keep using an existing vault across Apple devices | Rehearse rollback, compare restored data, verify background and offline sync on physical devices and complete a week of daily use |
 
 After the local alpha, run the core tests on Windows and Linux and build a Kotlin binding smoke test. Choose desktop shells after measuring editor portability. Avoid tying the other clients to Apple services.
 

@@ -93,6 +93,33 @@ with tempfile.TemporaryDirectory() as tmp:
     print("Vault restore passed: interrupted transfer, fresh credentials, links and attachment bytes")
 
 
+# Both clients quit with the same baseline. Edit the same word while both
+# are offline, then reconnect in each order without re-pairing.
+for order in [(0, 1), (1, 0)]:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        admin = root/"admin"
+        clients = [root/"one", root/"two"]
+        edits = [b"Meet at 4pm", b"Meet at 3am"]
+        for client in clients:
+            (client/"Vault").mkdir(parents=True)
+        (clients[0]/"Vault"/"Plan.md").write_bytes(b"Meet at 3pm")
+        local = "http://127.0.0.1:47392"
+        codes = [pair(admin, "init", "one", local), pair(admin, "issue", "two", local)]
+        with server(root/"db", admin/"grants.json") as url:
+            for client, code in zip(clients, codes):
+                run(client, code_for(url, code))
+                assert files(client/"Vault") == {"Plan.md": b"Meet at 3pm"}
+            for client, edit in zip(clients, edits):
+                (client/"Vault"/"Plan.md").write_bytes(edit)
+            for i in (*order, order[0]):
+                run(clients[i], code_for(url, codes[i]))
+            for client in clients:
+                assert files(client/"Vault") == {"Plan.md": edits[order[0]],
+                                                 "Plan recovered 1.md": edits[order[1]]}
+print("Offline conflict passed: both reconnect orders preserve both versions")
+
+
 # Each invocation opens a new client. A bad or outdated index must never
 # hide a commit or cause local edits to be treated as the installed baseline.
 with tempfile.TemporaryDirectory() as tmp:
