@@ -659,9 +659,23 @@ enum VaultAction: String, Identifiable {
       let documents = Set(result.documents)
       index = result
       templates = capture.templates(in: index.paths)
-      tabs.removeAll { !documents.contains($0) }
-      if let reference, !documents.contains(reference) { self.reference = nil }
-      if let selected, !documents.contains(selected) { selection = result.documents.first }
+      // Swift considers canonically equivalent names equal, even when the
+      // filesystem requires the exact spelling returned by the new scan.
+      func storedPath(_ path: String) -> String? {
+        documents.firstIndex(of: path).map { documents[$0] }
+      }
+      tabs = tabs.compactMap(storedPath)
+      reference = reference.flatMap(storedPath)
+      if let selected {
+        if let stored = storedPath(selected) {
+          if !stored.utf8.elementsEqual(selected.utf8) {
+            editorRevision = UUID()
+            selection = stored
+          }
+        } else {
+          selection = result.documents.first
+        }
+      }
     case .notes(let updated, let contentChanged):
       index = updated
       if !contentChanged { return }

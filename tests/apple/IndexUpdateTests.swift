@@ -237,6 +237,25 @@ final class IndexUpdateTests: XCTestCase {
     XCTAssertNil(index.changedPaths(in: current))
   }
 
+  @MainActor func testRebuildAdoptsStoredFilenameSpelling() async throws {
+    let disk = try temporaryVault()
+    try disk.create("Café.md")
+    let library = Library()
+    library.root = disk.root
+    library.index = try VaultIndex(disk)
+    let actual = try XCTUnwrap(library.index.paths.first)
+    let prior = actual.utf8.elementsEqual("Café.md".utf8) ? "Cafe\u{301}.md" : "Café.md"
+    library.navigate(prior)
+    library.reference = prior
+    let editor = library.editorRevision
+    try disk.create("External.md")
+    try await library.refreshExternalChanges(disk)
+    for path in [library.selection, library.tabs.first, library.reference] {
+      XCTAssertTrue(try XCTUnwrap(path).utf8.elementsEqual(actual.utf8))
+    }
+    XCTAssertNotEqual(library.editorRevision, editor)
+  }
+
   func testBatchedReadsKeepFailuresOrderedAndResolveAcrossBatches() throws {
     let disk = try temporaryVault()
     let broken = ["000.md", "063.md", "064.md", "127.md"]
