@@ -18,7 +18,7 @@ The baseline at `ab29e8a` already contains these safeguards. Keep the tests when
 | Reports | Evidence and limits |
 | --- | --- |
 | #163 | The active editor receives a delayed image embed only when the vault, note and editor revision still match. [Native tests](../tests/apple/NativeTests.swift) exercise completion after a tab round trip. A different, locked, read-only or composing editor keeps its text unchanged. The attachment remains on disk. |
-| #165 | [Creation tests](../tests/apple/IndexUpdateTests.swift) create `notes/x.md` under an existing `Notes` folder on a case-insensitive volume and check the selection requested for the rescan. The original file-exists error was not reproduced. |
+| #165 | [Creation tests](../tests/apple/IndexUpdateTests.swift) create `notes/x.md` under an existing `Notes` folder on a case-insensitive volume and check the selection requested for the rescan. On a case-sensitive volume they check for a spelling hint and no duplicate folder. The original file-exists error was not reproduced. |
 | #162 | [Reading tests](../tests/apple/ReadingFenceTests.swift) check that linked image labels navigate to the enclosing vault note and fragment. Reading view uses alt text or the destination name. It does not open external URLs. |
 | #82, #154 | [Link tests](../tests/links.rs) cover escaped and entity-encoded inline destinations. Reference-style links remain a manual check after renames. [Vault tests](../tests/apple/VaultTests.swift) cover foreground refresh with unsaved edits. |
 | #176, #179 | [Ink tests](../src/ink.rs) check opposite page expansions and escaped extension keys. |

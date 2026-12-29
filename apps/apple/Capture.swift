@@ -86,7 +86,7 @@ extension VaultDisk {
       }
       text = stamp.render(source, for: path)
     }
-    try installNew(path, data: Data(text.utf8))
+    try installNew(path, data: Data(text.utf8), checkFolderCase: true)
   }
 
   func dailyNote(_ settings: CaptureSettings, stamp: NoteStamp) throws -> String {
