@@ -1,8 +1,39 @@
+import SwiftUI
 import XCTest
 
 @testable import Cairn
 
 final class ReadingFenceTests: XCTestCase {
+  func testStructuredReadingAndSourceFallbacks() throws {
+    let index = VaultIndex()
+    let source = "- Parent\r\n    - [x] ==**Camp**==\r\n\r\n> [!tip]+ **Weather**\r\n> Windy"
+    XCTAssertEqual(
+      ReadingBlock.parse(source, path: "A.md", index: index),
+      [
+        .item(0, "•", "Parent"), .item(4, "☑", "==**Camp**=="),
+        .callout("**Weather**", "Windy", true),
+      ])
+    let line = ReadingLine("==**Camp**==", index: index, path: "A.md")
+    XCTAssertEqual(String(line.text.characters), "Camp")
+    XCTAssertNotNil(line.text.backgroundColor)
+    XCTAssertTrue(line.text.inlinePresentationIntent?.contains(.stronglyEmphasized) == true)
+    XCTAssertEqual(
+      ReadingMath.inline(#"$\pi r^2 \approx 3$ and $\binom{n}{k}$"#),
+      #"π r² ≈ 3 and $\binom{n}{k}$"#)
+    let chart = "```mermaid\nflowchart LR\nA[Camp] -->|walk| B[Lake]\n```"
+    XCTAssertEqual(
+      ReadingBlock.parse(chart, path: "A.md", index: index),
+      [
+        .diagram([FlowStep(from: "Camp", to: "Lake", vertical: false, edge: "walk")])
+      ])
+    for literal in [
+      "    - code", "> [!note]\n> > [!tip]", #"$$\binom{n}{k}$$"#,
+      "```mermaid\nflowchart LR\nA --> B\nclick B callback\n```",
+    ] {
+      XCTAssertEqual(ReadingBlock.parse(literal, path: "A.md", index: index), [.literal(literal)])
+    }
+  }
+
   func testBacktickSpanLeavesFollowingHeadingAndProseVisible() {
     let span = "```abc```"
     let index = VaultIndex()

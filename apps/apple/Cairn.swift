@@ -86,8 +86,8 @@ struct NoteView: View {
   @State private var showingCommands = false
   @State private var pendingCommand: NoteCommand?
   @State private var properties: Properties?
-  @State private var showingTables = false
-  @State private var tables: [[[String]]] = []
+  @State private var tableSheet: TableSheet?
+  @State private var pendingCell: TableEdit?
   @StateObject private var recorder = NoteRecorder()
   @State private var editingAudioLinks: [NoteLink] = []
   private var recordings: [String] {
@@ -156,7 +156,7 @@ struct NoteView: View {
     #endif
     .background { shortcuts }
     .onChange(
-      of: showingOutline || showingCommands || properties != nil || showingTables
+      of: showingOutline || showingCommands || properties != nil || tableSheet != nil
         || previewImage != nil
         || confirmTrash
     ) { _, presented in
@@ -179,7 +179,10 @@ struct NoteView: View {
     .sheet(item: $properties) { model in
       PropertySheet(properties: model) { updated, length in
         let range = NSRange(location: 0, length: length)
-        guard bodyText.utf8.starts(with: model.header.utf8), available(.properties) else {
+        guard available(.properties), editor.view.isEditable, !editor.liveComposing,
+          let current = try? Properties(editor.liveText),
+          current.header.utf8.elementsEqual(model.header.utf8)
+        else {
           library.error = "The note changed. Reopen Properties to try again."
           return
         }
@@ -193,7 +196,28 @@ struct NoteView: View {
         editor.applyOutline(folds, jump: jump, source: outlineSource)
       }
     }
-    .sheet(isPresented: $showingTables) { TableViewer(tables: tables) }
+    .sheet(
+      item: $tableSheet,
+      onDismiss: {
+        guard let edit = pendingCell else { return }
+        pendingCell = nil
+        guard !busy, !syncPending, !library.loading, original != nil,
+          edit.apply(to: editor)
+        else {
+          library.error =
+            "The note changed or is unavailable. Reopen Tables to edit the current version."
+          return
+        }
+      }
+    ) { sheet in
+      TableViewer(sheet: sheet) { edit in
+        guard editor.view.isEditable, !editor.liveComposing,
+          edit.source.utf8.elementsEqual(editor.liveText.utf8)
+        else { return false }
+        pendingCell = edit
+        return true
+      }
+    }
     .task(id: bodyText) {
       guard dirty else { editingAudioLinks = links.filter(\.embed); return }
       guard bodyText.utf8.count > 32_000 else { return }
@@ -546,7 +570,14 @@ struct NoteView: View {
               status = "Template unavailable · " + name
               return
             }
-            editor.insert(NoteStamp().render(source, for: path))
+            guard available(.properties), editor.view.isEditable, !editor.liveComposing else { return }
+            do {
+              let (text, range) = try Properties.insertion(
+                template: NoteStamp().render(source, for: path), source: editor.liveText,
+                selection: editor.liveSelection)
+              editor.expandFolds(at: range)
+              editor.insert(text, at: range)
+            } catch { library.error = error.localizedDescription }
           }
         }
         Divider()
@@ -565,16 +596,15 @@ struct NoteView: View {
         }
       }.disabled(busy || syncPending || original == nil)
       if bodyText.contains("|") {
-        Button("View tables", systemImage: "tablecells") {
-          let result = markdownTables(source: bodyText)
-          tables = result.tables
-          if tables.isEmpty {
+        Button("Tables", systemImage: "tablecells") {
+          let source = editor.liveText
+          let result = markdownTables(source: source)
+          if result.tables.isEmpty {
             status = result.notices.first ?? "No Markdown tables found."
           } else {
-            if !result.notices.isEmpty { status = result.notices.joined(separator: " ") }
-            showingTables = true
+            tableSheet = TableSheet(source: source, result: result)
           }
-        }
+        }.disabled(busy || syncPending || original == nil || editor.liveComposing)
       }
       Divider()
       if dirty {

@@ -105,7 +105,9 @@ final class MarkdownTests: XCTestCase {
     editor.refresh()
     editor.showMatch(NSRange(location: 2, length: 6))
     XCTAssertNotNil(storage.attribute(.backgroundColor, at: 2, effectiveRange: nil))
-    XCTAssertGreaterThan(try XCTUnwrap(storage.attribute(.font, at: 2, effectiveRange: nil) as? EditorFont).pointSize, 1)
+    XCTAssertGreaterThan(
+      try XCTUnwrap(storage.attribute(.font, at: 2, effectiveRange: nil) as? EditorFont).pointSize,
+      1)
     editor.showMatch(nil)
     XCTAssertNil(storage.attribute(.backgroundColor, at: 2, effectiveRange: nil))
   }
@@ -121,6 +123,88 @@ final class MarkdownTests: XCTestCase {
     XCTAssertTrue(NoteMatches(source, query: "", matchCase: false).ranges.isEmpty)
     XCTAssertTrue(NoteMatches(source, query: "👩", matchCase: false).ranges.isEmpty)
     XCTAssertEqual(NoteMatches(source, query: "é", matchCase: false).ranges.first?.length, 2)
+  }
+
+  func testBlockPropertiesAndTemplateMerge() throws {
+    let header =
+      "---\r\ntags: # keep\r\n  - 'trail/day'\r\n  - hike  # trip\r\nwhen: 2026-01-02T09:30\r\nx: 007\r\n---\r\n"
+    var form = try Properties(header)
+    XCTAssertEqual(form.fields.map(\.kind), [.tags, .dateTime, .text])
+    XCTAssertEqual(try form.rendered(), header)
+    form.fields[0].value = "trail/day, #peak"
+    form.fields[1].value = "2026-01-02T20:10:05"
+    XCTAssertEqual(
+      try form.rendered(),
+      header.replacingOccurrences(of: "hike", with: "\"peak\"")
+        .replacingOccurrences(of: "09:30", with: "20:10:05"))
+    form.fields[1].value = "2026-02-30T25:00"
+    XCTAssertThrowsError(try form.rendered())
+    form.fields[1].value = "2026-01-02T09:30"
+    form.fields[0].value = "bad tag"
+    XCTAssertThrowsError(try form.rendered())
+    let note = header + "🌲 old end"
+    let selection = (note as NSString).range(of: "old")
+    let template = "---\nTags: [other]\naliases:\n  - Camp\n---\nNew"
+    let (replacement, range) = try Properties.insertion(
+      template: template, source: note, selection: selection)
+    let merged = (note as NSString).replacingCharacters(in: range, with: replacement)
+    XCTAssertEqual(
+      merged,
+      header.replacingOccurrences(of: "007", with: "007\r\naliases:\r\n  - Camp") + "🌲 New end")
+    XCTAssertThrowsError(
+      try Properties.insertion(
+        template: template, source: note, selection: NSRange(location: 1, length: 5)))
+    XCTAssertThrowsError(
+      try Properties.insertion(
+        template: "---\nx:\n  nested: value\n---\n", source: note, selection: selection))
+  }
+
+  @MainActor func testTableCellUndoAndConcurrentEdit() throws {
+    let source = "🌲\r\n\r\n| Name | Link |\r\n| :--- | ---: |\r\n|  **山**  | [[Camp\\|Base]] |\r\n"
+    let session = EditorSession()
+    let view = session.view
+    #if os(macOS)
+      let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 500, height: 500), styleMask: .titled,
+        backing: .buffered, defer: false)
+      window.contentView = view
+      window.makeKeyAndOrderFront(nil)
+      defer { window.orderOut(nil) }
+      view.string = source
+    #else
+      let window = try XCTUnwrap(
+        UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first?.keyWindow)
+      view.frame = window.bounds
+      window.addSubview(view)
+      defer { view.removeFromSuperview() }
+      view.text = source
+      view.becomeFirstResponder()
+    #endif
+    let cell = try XCTUnwrap(markdownTableCell(source: source, table: 0, row: 1, column: 0))
+    XCTAssertEqual(cell.text, "**山**")
+    let edit = try XCTUnwrap(
+      TableEdit(source: source, cell: cell, value: "A\\|B", table: 0, row: 1, column: 0))
+    let undo = try XCTUnwrap(view.undoManager)
+    undo.removeAllActions()
+    XCTAssertTrue(edit.apply(to: session))
+    let expected = source.replacingOccurrences(of: "**山**", with: "A\\|B")
+    XCTAssertEqual(Data(session.liveText.utf8), Data(expected.utf8))
+    XCTAssertFalse(edit.apply(to: session))
+    undo.undo()
+    XCTAssertEqual(Data(session.liveText.utf8), Data(source.utf8))
+    let clear = try XCTUnwrap(
+      TableEdit(source: source, cell: cell, value: "", table: 0, row: 1, column: 0))
+    let patch = try XCTUnwrap(
+      markdownTableChange(
+        source: source, table: 0, byColumn: true, index: 1, action: .moveEarlier))
+    let move = TableEdit(source: source, patch: patch)
+    XCTAssertTrue(move.apply(to: session))
+    XCTAssertTrue(session.liveText.contains("| [[Camp\\|Base]] |  **山**  |"))
+    undo.undo()
+    XCTAssertEqual(Data(session.liveText.utf8), Data(source.utf8))
+    XCTAssertTrue(clear.apply(to: session))
+    XCTAssertFalse(move.apply(to: session))
+    XCTAssertEqual(session.liveText, source.replacingOccurrences(of: "**山**", with: ""))
   }
 
   @MainActor func testReplaceAllIsOneUndoAndStaleMatchesCannotWrite() throws {

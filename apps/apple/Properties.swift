@@ -3,13 +3,62 @@ import SwiftUI
 // Only replace frontmatter. Unedited rows keep their original spelling and comments.
 struct Properties: Identifiable {
   let id = UUID()
-  enum Kind: String, CaseIterable { case text, number, checkbox, date, list }
+  enum Kind: String, CaseIterable {
+    case text, number, checkbox, date
+    case dateTime = "date & time"
+    case list, tags
+  }
   struct Field: Identifiable {
     let id = UUID()
     var key = ""
     var kind = Kind.text
     var value = ""
     var suffix = ""
+    var block: [Item] = []
+    struct Item {
+      let raw: String
+      let prefix: String
+      let value: String
+      let comment: String
+    }
+
+    var isList: Bool { kind == .list || kind == .tags }
+
+    func items() throws -> [String] {
+      let values = value.components(separatedBy: ",").map {
+        $0.trimmingCharacters(in: .whitespaces)
+      }.filter { !$0.isEmpty }
+      guard kind == .tags || key.lowercased() == "tags" else { return values }
+      return try values.map { item in
+        let tag = item.hasPrefix("#") ? String(item.dropFirst()) : item
+        guard tag.wholeMatch(of: #/[\p{L}\p{N}_-]+(?:/[\p{L}\p{N}_-]+)*/#) != nil,
+          !tag.allSatisfy(\.isNumber)
+        else { throw VaultIssue("Invalid tag · " + item) }
+        return tag
+      }
+    }
+
+    func renderBlock(_ newline: String) throws -> String {
+      let values = try items()
+      guard !block.dropFirst(values.count).contains(where: { !$0.comment.isEmpty }) else {
+        throw VaultIssue("Remove commented list items in Source to preserve their comments.")
+      }
+      if values.isEmpty { return key + ": []" + suffix }
+      var lines = [key + ":" + suffix]
+      for (i, value) in values.enumerated() {
+        let old = block.indices.contains(i) ? block[i] : nil
+        if let old, old.value.utf8.elementsEqual(value.utf8) {
+          lines.append(old.raw)
+        } else {
+          let encoder = JSONEncoder()
+          encoder.outputFormatting = .withoutEscapingSlashes
+          let token = String(decoding: try encoder.encode(value), as: UTF8.self)
+          lines.append(
+            (old?.prefix ?? block.first?.prefix ?? "  - ") + token + (old?.comment ?? ""))
+        }
+      }
+      return lines.joined(separator: newline)
+    }
 
     func validateKey() throws {
       guard !key.isEmpty, key.allSatisfy({ $0.isLetter || $0.isNumber || "_- ".contains($0) }),
@@ -36,11 +85,13 @@ struct Properties: Identifiable {
       case .date:
         guard Self.validDate(value) else { throw VaultIssue("Use YYYY-MM-DD for " + key) }
         encoded = value
-      case .list:
-        let items = value.components(separatedBy: ",").map {
-          $0.trimmingCharacters(in: .whitespaces)
-        }.filter { !$0.isEmpty }
-        encoded = String(decoding: try encoder.encode(items), as: UTF8.self)
+      case .dateTime:
+        guard Self.validTime(value) else {
+          throw VaultIssue("Use YYYY-MM-DDTHH:mm or include seconds for " + key)
+        }
+        encoded = value
+      case .tags, .list:
+        encoded = String(decoding: try encoder.encode(items()), as: UTF8.self)
       }
       return key + ": " + encoded + suffix
     }
@@ -52,6 +103,12 @@ struct Properties: Identifiable {
       formatter.dateFormat = "yyyy-MM-dd"
       return formatter
     }()
+
+    static func validTime(_ value: String) -> Bool {
+      value.wholeMatch(
+        of: #/[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9])?/#) != nil
+        && validDate(String(value.prefix(10)))
+    }
 
     static func validDate(_ value: String) -> Bool {
       guard value.wholeMatch(of: #/[0-9]{4}-[0-9]{2}-[0-9]{2}/#) != nil else { return false }
@@ -67,11 +124,13 @@ struct Properties: Identifiable {
   private(set) var header = ""
   var length: Int { header.utf16.count }
   private static let unsupported = VaultIssue(
-    "Edit this frontmatter in Source. The form supports simple, single-line properties.")
+    "Edit this frontmatter in Source. The form supports simple properties and flat lists.")
 
   init(_ source: String) throws {
     let first = source.prefix(while: { !$0.isNewline })
-    if source.hasPrefix("\u{feff}") || first.hasPrefix("--- #") { throw Self.unsupported }
+    if source.hasPrefix("\u{feff}") || first.firstMatch(of: #/^---[ \t]+#/#) != nil {
+      throw Self.unsupported
+    }
     if source.dropFirst(first.count).first == "\r\n" { newline = "\r\n" }
     closing = "---" + newline
     guard first.trimmingCharacters(in: .whitespaces) == "---" else { return }
@@ -128,7 +187,44 @@ struct Properties: Identifiable {
       guard !quoted else { throw Self.unsupported }
       value = value.trimmingCharacters(in: .whitespaces)
       field.value = value
-      if value.hasPrefix("\"") {
+      var rawRow = line
+      if value.isEmpty {
+        while let next = remaining.first, !next.isNewline {
+          let raw = String(remaining.prefix(while: { !$0.isNewline }))
+          guard
+            let match = raw.wholeMatch(
+              of:
+                #/( *- +)("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[\p{L}\p{N}_./+-][\p{L}\p{N}_./+ -]*?)([ \t]+#.*)?/#
+            )
+          else { break }
+          let token = String(match.2)
+          let item: String
+          if token.hasPrefix("\"") {
+            guard let text = try? JSONDecoder().decode(String.self, from: Data(token.utf8)) else {
+              throw Self.unsupported
+            }
+            item = text
+          } else if token.hasPrefix("'") {
+            item = String(token.dropFirst().dropLast()).replacingOccurrences(of: "''", with: "'")
+          } else {
+            item = token
+          }
+          guard !item.isEmpty, !item.contains(","), !item.contains(where: \.isNewline),
+            item == item.trimmingCharacters(in: .whitespaces),
+            field.block.first.map({ $0.prefix == String(match.1) }) ?? true
+          else { throw Self.unsupported }
+          field.block.append(
+            .init(raw: raw, prefix: String(match.1), value: item, comment: String(match.3 ?? "")))
+          remaining.removeFirst(raw.count)
+          guard remaining.first == Character(newline) else { throw Self.unsupported }
+          remaining.removeFirst()
+          rawRow += newline + raw
+        }
+      }
+      if !field.block.isEmpty {
+        field.kind = key.lowercased() == "tags" ? .tags : .list
+        field.value = field.block.map(\.value).joined(separator: ", ")
+      } else if value.hasPrefix("\"") {
         guard let decoded = try? JSONDecoder().decode(String.self, from: Data(value.utf8)) else {
           throw Self.unsupported
         }
@@ -147,19 +243,52 @@ struct Properties: Identifiable {
         field.kind = .list
       } else if ["true", "false"].contains(value) {
         field.kind = .checkbox
+      } else if Field.validTime(value) {
+        field.kind = .dateTime
       } else if Field.validDate(value) {
         field.kind = .date
       } else if value.wholeMatch(of: #/-?(0|[1-9][0-9]*)(\.[0-9]+)?/#) != nil {
         field.kind = .number
+      } else if value.contains(": ") || value.hasPrefix("- ") || value.hasPrefix("? ") {
+        throw Self.unsupported
       } else if let first = value.first, "'|>!&*{[%@".contains(first) {
         throw Self.unsupported
       }
       try field.validateKey()
       fields.append(field)
-      rows.append((field.id, line))
+      rows.append((field.id, rawRow))
       original[field.id] = field
     }
     throw Self.unsupported
+  }
+
+  // Merge raw rows in template order. Destination properties win by name.
+  static func insertion(template: String, source: String, selection: NSRange) throws -> (
+    String, NSRange
+  ) {
+    guard let selected = Range(selection, in: source) else { throw unsupported }
+    let incoming = try Properties(template)
+    guard !incoming.header.isEmpty else { return (template, selection) }
+    let current = try Properties(source)
+    let existing = Set(current.fields.map { $0.key.lowercased() })
+    var lines = current.rows.map { $0.1 }
+    for (id, row) in incoming.rows {
+      if let id, let field = incoming.original[id], existing.contains(field.key.lowercased()) {
+        continue
+      }
+      lines.append(row.replacingOccurrences(of: incoming.newline, with: current.newline))
+    }
+    let nl = current.newline
+    let header = (["---"] + lines + ["---"]).joined(separator: nl) + nl
+    let body = template.dropFirst(incoming.header.count).replacingOccurrences(
+      of: incoming.newline, with: nl)
+    let start = source.index(source.startIndex, offsetBy: current.header.count)
+    if selected.lowerBound < start && !selected.isEmpty {
+      throw VaultIssue("Select text below the properties before inserting this template.")
+    }
+    let from = max(selected.lowerBound, start)
+    let end = max(selected.upperBound, start)
+    return (header + source[start..<from] + body, NSRange(source.startIndex..<end, in: source))
   }
 
   func rendered() throws -> String {
@@ -172,8 +301,11 @@ struct Properties: Identifiable {
       }
       let old = original[field.id]
       try field.validateKey()
-      if old?.kind != field.kind || old?.value != field.value {
-        edited[field.id] = try field.encoded()
+      if old?.kind != field.kind || !(old?.value.utf8.elementsEqual(field.value.utf8) ?? false) {
+        if !field.block.isEmpty && !field.isList {
+          throw VaultIssue("Change block list types in Source.")
+        }
+        edited[field.id] = try field.block.isEmpty ? field.encoded() : field.renderBlock(newline)
       }
     }
     let kept = Dictionary(uniqueKeysWithValues: fields.map { ($0.id, $0) })
@@ -225,8 +357,10 @@ struct PropertySheet: View {
                   get: { field.value == "true" }, set: { field.value = $0 ? "true" : "false" }))
             } else {
               TextField(
-                field.kind == .list
-                  ? "Comma-separated values" : field.kind == .date ? "YYYY-MM-DD" : "Value",
+                field.isList
+                  ? "Comma-separated values"
+                  : field.kind == .date
+                    ? "YYYY-MM-DD" : field.kind == .dateTime ? "YYYY-MM-DDTHH:mm" : "Value",
                 text: $field.value)
             }
           }

@@ -18,7 +18,10 @@ pub use structure::{NotePoint, PointKind, note_structure, reading_source};
 mod tasks;
 mod yaml;
 pub use links::{NoteIndex, NoteLink, index_note, link_key, note_links, resolve, resolve_asset};
-pub use markdown::{MarkdownSpan, MarkdownStyle, MarkdownTables, markdown_spans, markdown_tables};
+pub use markdown::{
+    MarkdownSpan, MarkdownStyle, MarkdownTables, TableAction, TableCellSource, markdown_spans,
+    markdown_table_cell, markdown_table_change, markdown_tables, valid_table_cell,
+};
 use similar::DiffableStr;
 use std::path::Path;
 pub use tasks::{NoteTask, note_tasks};

@@ -155,8 +155,11 @@ pub fn markdown_spans(source: &str) -> Vec<MarkdownSpan> {
             }
             Event::Start(Tag::BlockQuote(_)) => (Style::Quote, 0),
             Event::Start(Tag::Item) => {
-                if let Some(i) = raw.find(char::is_whitespace) {
-                    emit(start..start + i, Style::ListMarker);
+                // The item range can include indentation left over from its parent.
+                let item = raw.trim_start_matches([' ', '\t']);
+                let marker = start + raw.len() - item.len();
+                if let Some(i) = item.find(char::is_whitespace) {
+                    emit(marker..marker + i, Style::ListMarker);
                 }
                 continue;
             }
@@ -218,7 +221,7 @@ pub(crate) fn task_marker(source: &str, range: Range<usize>) -> Range<usize> {
     range.start + indent..range.end
 }
 
-/// Tables for the read-only viewer, plus notices when limits cut them short.
+/// Tables for the table viewer, plus notices when limits cut them short.
 #[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
 pub struct MarkdownTables {
     pub tables: Vec<Vec<Vec<String>>>,
@@ -319,15 +322,19 @@ fn table_budget_prefix(source: &str) -> usize {
     source.len()
 }
 
-/// Extract text cells for the read-only table viewer, ignoring fenced examples.
+/// Extract text cells for the table viewer, ignoring fenced examples.
 /// Shared folders can deliver hostile Markdown, so tables, cells per table,
 /// total cells read and cell length are all capped; a notice reports each cut.
 #[uniffi::export]
 pub fn markdown_tables(source: &str) -> MarkdownTables {
-    let visible = source
-        .contains("%%")
-        .then(|| crate::structure::reading_source(source));
-    let source = visible.as_deref().unwrap_or(source);
+    read_tables(source, None).0
+}
+
+fn read_tables(source: &str, target: Option<usize>) -> (MarkdownTables, Option<Range<usize>>) {
+    let doc = crate::comments::Markdown::new(source);
+    let source = doc.text.as_ref();
+    let mut selected = None;
+    let mut depth = 0;
     let options = Options::ENABLE_TABLES | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
     let mut result = MarkdownTables::default();
     let readable = table_budget_prefix(source);
@@ -362,9 +369,17 @@ pub fn markdown_tables(source: &str) -> MarkdownTables {
         }
         result.tables.push(rows);
     };
-    for event in Parser::new_ext(&source[..readable], options) {
+    for (event, range) in Parser::new_ext(&source[..readable], options).into_offset_iter() {
+        match &event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth -= 1,
+            _ => {}
+        }
         match event {
             Event::Start(Tag::Table(_)) => {
+                if target == Some(result.tables.len()) && depth == 1 && !doc.touches_gap(&range) {
+                    selected = Some(doc.original(range));
+                }
                 cells = 0;
                 truncated = false;
             }
@@ -416,7 +431,207 @@ pub fn markdown_tables(source: &str) -> MarkdownTables {
             "Stopped reading tables after about {MAX_CELL_EVENTS} cells."
         ));
     }
-    result
+    (result, selected)
+}
+
+/// Raw Markdown and the exact native editor range, excluding cell padding.
+#[derive(Debug, uniffi::Record)]
+pub struct TableCellSource {
+    pub text: String,
+    pub start: u64,
+    pub length: u64,
+}
+
+// Require explicit outer pipes and reject ambiguous backslash runs. The
+// viewer may pad short rows or discard extra cells. Neither is safe to edit.
+fn cell_ranges(line: &str, width: usize) -> Option<Vec<Range<usize>>> {
+    let line = line.trim_end_matches([' ', '\t']);
+    if !line.starts_with('|') {
+        return None;
+    }
+    let mut start = 1;
+    let mut cells = Vec::new();
+    for (i, _) in line.match_indices('|').skip(1) {
+        if line[..i].ends_with("\\\\") {
+            return None;
+        }
+        if !line[..i].ends_with('\\') {
+            let raw = &line[start..i];
+            if cells.len() >= width
+                || raw.len() > MAX_CELL_BYTES
+                || raw.matches("[[").count() != raw.matches("]]").count()
+            {
+                return None;
+            }
+            cells.push(start..i);
+            start = i + 1;
+        }
+    }
+    (cells.len() == width && start == line.len()).then_some(cells)
+}
+
+#[derive(Clone, Copy, Debug, uniffi::Enum)]
+pub enum TableAction {
+    InsertBefore,
+    InsertAfter,
+    MoveEarlier,
+    MoveLater,
+    Remove,
+}
+
+// Keep the original Markdown slices, including padding. The separator is a
+// physical row: it moves with columns but is never a selectable body row.
+struct Grid<'a> {
+    range: Range<usize>,
+    lines: Vec<&'a str>,
+    cells: Vec<Vec<Range<usize>>>,
+}
+
+impl<'a> Grid<'a> {
+    fn parse(source: &'a str, table: usize) -> Option<Self> {
+        let (view, range) = read_tables(source, Some(table));
+        let range = range?;
+        let grid = view.tables.get(table)?;
+        let width = grid.first()?.len();
+        if !view.notices.is_empty() || width == 0 {
+            return None;
+        }
+        let lines: Vec<_> = source[range.clone()].lines().collect();
+        if lines.len() != grid.len() + 1 {
+            return None;
+        }
+        let cells = lines
+            .iter()
+            .map(|s| cell_ranges(s, width))
+            .collect::<Option<_>>()?;
+        Some(Self {
+            range,
+            lines,
+            cells,
+        })
+    }
+}
+
+#[uniffi::export]
+pub fn markdown_table_cell(
+    source: &str,
+    table: u32,
+    row: u32,
+    column: u32,
+) -> Option<TableCellSource> {
+    let grid = Grid::parse(source, table as usize)?;
+    let line = (row as usize).checked_add(usize::from(row != 0))?;
+    let range = grid.cells.get(line)?.get(column as usize)?.clone();
+    let raw = &grid.lines[line][range.clone()];
+    let text = raw.trim_matches([' ', '\t']);
+    let start = grid.range.start
+        + source[grid.range.clone()]
+            .split_inclusive('\n')
+            .take(line)
+            .map(str::len)
+            .sum::<usize>()
+        + range.start
+        + raw.len()
+        - raw.trim_start_matches([' ', '\t']).len();
+    Some(TableCellSource {
+        text: text.to_owned(),
+        start: source[..start].encode_utf16().count() as u64,
+        length: text.encode_utf16().count() as u64,
+    })
+}
+
+fn rearrange<T>(items: &mut Vec<T>, index: usize, action: TableAction, blank: T) -> Option<()> {
+    items.get(index)?;
+    match action {
+        TableAction::InsertBefore => items.insert(index, blank),
+        TableAction::InsertAfter => items.insert(index + 1, blank),
+        TableAction::MoveEarlier if index > 0 => items.swap(index, index - 1),
+        TableAction::MoveLater if index + 1 < items.len() => items.swap(index, index + 1),
+        TableAction::Remove if items.len() > 1 => {
+            items.remove(index);
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// One native replacement for the selected table. No other note bytes change.
+#[uniffi::export]
+pub fn markdown_table_change(
+    source: &str,
+    table: u32,
+    by_column: bool,
+    index: u32,
+    action: TableAction,
+) -> Option<TableCellSource> {
+    let table = table as usize;
+    let grid = Grid::parse(source, table)?;
+    let index = index as usize;
+    let original = &source[grid.range.clone()];
+    let newline = if original.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    if original
+        .split_inclusive('\n')
+        .any(|l| l.ends_with('\n') && !l.ends_with(newline))
+    {
+        return None;
+    }
+    let width = grid.cells[0].len();
+    let mut lines = Vec::new();
+    if by_column {
+        for (i, (line, ranges)) in grid.lines.iter().zip(&grid.cells).enumerate() {
+            let mut cells: Vec<_> = ranges.iter().map(|r| &line[r.clone()]).collect();
+            let suffix = &line[ranges.last()?.end..];
+            rearrange(
+                &mut cells,
+                index,
+                action,
+                if i == 1 { " --- " } else { " " },
+            )?;
+            lines.push(format!("|{}{suffix}", cells.join("|")));
+        }
+    } else {
+        let mut body = grid.lines[2..].to_vec();
+        let blank = format!("|{}", " |".repeat(width));
+        if index == 0 && matches!(action, TableAction::InsertAfter) {
+            body.insert(0, &blank);
+        } else {
+            rearrange(&mut body, index.checked_sub(1)?, action, blank.as_str())?;
+        }
+        lines.extend(grid.lines[..2].iter().chain(&body).map(|s| s.to_string()));
+    }
+    let mut text = lines.join(newline);
+    if original.ends_with('\n') {
+        text.push_str(newline);
+    }
+    if text == original {
+        return None;
+    }
+    let mut candidate = source.to_owned();
+    candidate.replace_range(grid.range.clone(), &text);
+    let next = Grid::parse(&candidate, table)?;
+    if next.range != (grid.range.start..grid.range.start + text.len())
+        || next.lines.len() != lines.len()
+    {
+        return None;
+    }
+    Some(TableCellSource {
+        start: source[..grid.range.start].encode_utf16().count() as u64,
+        length: original.encode_utf16().count() as u64,
+        text,
+    })
+}
+
+#[uniffi::export]
+pub fn valid_table_cell(text: &str) -> bool {
+    text.len() <= MAX_CELL_BYTES
+        && !text.contains(['\r', '\n', '\0'])
+        && !text.contains("%%")
+        && !text.ends_with('\\')
+        && cell_ranges(&format!("|{text}|"), 1).is_some()
 }
 
 #[cfg(test)]
