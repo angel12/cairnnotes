@@ -102,6 +102,9 @@ struct VaultIndex {
   private var assetNames: [String: [String]] = [:]
   private var tags: [String: Set<String>] = [:]
   private var tasks: [String: Set<Bool>] = [:]
+  // Include unresolved and ambiguous links. Adding a matching basename can
+  // change their targets even though they have no backlinks yet.
+  private var sourcesByName: [String: Set<String>] = [:]
   private var incoming: [String: Set<String>] = [:]
   private var outgoing: [String: Set<String>] = [:]
   var restored: [String] = []
@@ -408,7 +411,7 @@ struct VaultIndex {
     if !Self.isImage(path) && !Self.isAudio(path) {
       recordAssetWarning(path)
     }
-    relinkAll()
+    relink(sourcesByName[Self.nameKey(path)] ?? [])
   }
 
   private mutating func recordAssetWarning(_ path: String) {
@@ -419,10 +422,17 @@ struct VaultIndex {
     }
   }
 
-  func target(_ link: NoteLink, from path: String) -> String? {
+  private static func referenceName(_ link: NoteLink) -> String? {
     let raw = link.target.components(separatedBy: "#")[0].trimmingCharacters(in: .whitespaces)
-    if raw.isEmpty { return path }
-    var name = Self.nameKey(raw.removingPercentEncoding ?? raw)
+    return raw.isEmpty ? nil : nameKey(raw.removingPercentEncoding ?? raw)
+  }
+
+  func target(_ link: NoteLink, from path: String) -> String? {
+    guard let name = Self.referenceName(link) else { return path }
+    return target(link, named: name, from: path)
+  }
+
+  private func target(_ link: NoteLink, named name: String, from path: String) -> String? {
     if let candidates = assetNames[name],
       let asset = resolveAsset(paths: candidates, source: path, link: link.target)
     {
@@ -430,8 +440,8 @@ struct VaultIndex {
     }
     // A missing or ambiguous drawing must never fall through to Name.cairnink.md.
     if Self.isInk(name) { return nil }
-    if !name.hasSuffix(".md") { name += ".md" }
-    guard let candidates = byName[name] else { return nil }
+    let noteName = name.hasSuffix(".md") ? name : name + ".md"
+    guard let candidates = byName[noteName] else { return nil }
     return resolve(notes: candidates, source: path, link: link.target)
   }
 
@@ -449,8 +459,22 @@ struct VaultIndex {
   }
 
   private mutating func recordLinks(_ parsed: [NoteLink], path: String) {
-    links[path] = parsed
-    let targets = Set(parsed.compactMap { target($0, from: path) }).subtracting([path])
+    let previous = links.updateValue(parsed, forKey: path)
+    var removed = Set(previous?.compactMap(Self.referenceName) ?? [])
+    var targets = Set<String>()
+    for link in parsed {
+      guard let name = Self.referenceName(link) else { continue }
+      if removed.remove(name) == nil { sourcesByName[name, default: []].insert(path) }
+      if let dest = target(link, named: name, from: path), dest != path { targets.insert(dest) }
+    }
+    for name in removed {
+      sourcesByName[name]?.remove(path)
+      if sourcesByName[name]?.isEmpty == true { sourcesByName[name] = nil }
+    }
+    updateTargets(targets, path: path)
+  }
+
+  private mutating func updateTargets(_ targets: Set<String>, path: String) {
     let old = outgoing[path] ?? []
     for dest in old.subtracting(targets) { incoming[dest]?.remove(path) }
     for dest in targets.subtracting(old) { incoming[dest, default: []].insert(path) }
@@ -621,24 +645,27 @@ struct VaultIndex {
 // fully known (#125). Each must leave the index equal to a full rebuild;
 // `matchesRebuild` lets tests compare the two.
 extension VaultIndex {
-  /// A note created on disk since this index was built. The note's name can
-  /// change how other notes' links resolve, so every link is resolved again
-  /// from the parsed links already in memory (no disk reads).
+  /// A new Markdown note can affect both explicit and extensionless links.
   mutating func addNote(_ path: String, body: String) {
+    let name = Self.nameKey(path)
     if !paths.contains(path) {
       // Match the Rust scan's byte-wise sort.
       let at = paths.firstIndex { !$0.utf8.lexicographicallyPrecedes(path.utf8) } ?? paths.endIndex
       paths.insert(path, at: at)
-      byName[Self.nameKey(path), default: []].append(path)
-      byName[Self.nameKey(path)]?.sort { $0.utf8.lexicographicallyPrecedes($1.utf8) }
-      sharedNoteNames = byName.keys.sorted().compactMap { key in
-        guard let group = byName[key], group.count > 1 else { return nil }
-        return group.sorted()
+      byName[name, default: []].append(path)
+      if byName[name, default: []].count > 1 {
+        byName[name]?.sort { $0.utf8.lexicographicallyPrecedes($1.utf8) }
+        sharedNoteNames = byName.keys.sorted().compactMap { key in
+          guard let group = byName[key], group.count > 1 else { return nil }
+          return group.sorted()
+        }
       }
     }
     addParents(of: path)
     rebuildTree()
-    relinkAll()
+    var affected = sourcesByName[name] ?? []
+    if name.hasSuffix(".md") { affected.formUnion(sourcesByName[String(name.dropLast(3))] ?? []) }
+    relink(affected)
     saved(path: path, body: body)
   }
 
@@ -685,8 +712,11 @@ extension VaultIndex {
     return stored.joined(separator: "/")
   }
 
-  private mutating func relinkAll() {
-    for (path, parsed) in links { recordLinks(parsed, path: path) }
+  private mutating func relink(_ sources: Set<String>) {
+    for path in sources {
+      let targets = (links[path] ?? []).compactMap { target($0, from: path) }
+      updateTargets(Set(targets).subtracting([path]), path: path)
+    }
   }
 
   /// Compares everything a rebuild derives from disk. Enumeration order of
@@ -711,6 +741,7 @@ extension VaultIndex {
     check("links", links.mapValues { $0.map(\.target) } == other.links.mapValues { $0.map(\.target) })
     check("tags", tags == other.tags)
     check("tasks", tasks == other.tasks)
+    check("sourcesByName", sourcesByName == other.sourcesByName)
     check("incoming", sets(incoming) == sets(other.incoming))
     check("outgoing", sets(outgoing) == sets(other.outgoing))
     check("byName", sorted(byName) == sorted(other.byName))

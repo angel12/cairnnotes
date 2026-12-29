@@ -46,6 +46,33 @@ final class IndexUpdateTests: XCTestCase {
     XCTAssertEqual(index.sharedNoteNames.count, 2)
   }
 
+  func testSavedLinksFollowNewNamesAndAssetPrecedence() throws {
+    let disk = try temporaryVault()
+    let original = Data("[[Old]] [[Old]] [[Keep]]".utf8)
+    try disk.create("Ref.md", data: original)
+    var index = try VaultIndex(disk)
+    let edited = "[[Keep]] [[Keep#Here]] [next](New%20Name.MD#Here) ![[map.png]]"
+    try disk.file("Ref.md").replace(Data(edited.utf8), expecting: original)
+    index.saved(path: "Ref.md", body: edited)
+    try assertMatchesRebuild(index, disk)
+
+    for path in ["Old.md", "Keep.md", "New Name.md", "map.png.md"] {
+      try disk.create(path)
+      index.addNote(path, body: "")
+    }
+    XCTAssertEqual(index.backlinks("Old.md"), [])
+    for path in ["Keep.md", "New Name.md", "map.png.md"] {
+      XCTAssertEqual(index.backlinks(path), ["Ref.md"])
+    }
+    try assertMatchesRebuild(index, disk)
+
+    try disk.create("map.png")
+    index.addAsset("map.png")
+    XCTAssertEqual(index.backlinks("map.png.md"), [])
+    XCTAssertEqual(index.backlinks("map.png"), ["Ref.md"])
+    try assertMatchesRebuild(index, disk)
+  }
+
   func testCreatedFoldersMatchRebuild() throws {
     let disk = try temporaryVault()
     try seed(disk)
@@ -164,7 +191,25 @@ final class IndexUpdateTests: XCTestCase {
       let body = "# Note \(i)\n" + String(repeating: words, count: 12) + "[[Note \((i + 1) % 5_000)]] #tag\(i % 50)\n"
       try disk.create("Folder \(i % 40)/Note \(i).md", data: Data(body.utf8))
     }
+    let start = ContinuousClock.now
     var index = try VaultIndex(disk)
+    if ProcessInfo.processInfo.environment["CAIRN_INDEX_BENCHMARK"] == "1" {
+      print("8B build", start.duration(to: .now))
+      for i in 0..<5 {
+        var copy = index
+        let search = ContinuousClock.now
+        let results = copy.search("moraine")
+        let asset = ContinuousClock.now
+        copy.addAsset("Folder 1/Image-\(i).png")
+        let note = ContinuousClock.now
+        copy.addNote("Folder 1/Added-\(i).md", body: "[[Note 1]]")
+        let end = ContinuousClock.now
+        print("8B search", search.duration(to: asset), "asset", asset.duration(to: note),
+          "note", note.duration(to: end))
+        XCTAssertEqual(results.count, 5_000)
+        XCTAssertEqual(copy.paths.count, 5_001)
+      }
+    }
     XCTAssertEqual(index.search("moraine").count, 5_000)
     let path = "Folder 1/Created.md"
     try disk.createNote(path, template: "", stamp: NoteStamp())

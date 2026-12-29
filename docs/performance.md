@@ -67,3 +67,42 @@ Scratch and WAL each grew to roughly the compacted database size.
 Only scratch would use Compose’s memory-backed `/tmp`. The WAL stays on
 the database volume. These runs used disk-backed scratch. They do not
 show whether compaction would exhaust the container’s 512 MiB limit.
+
+## Phase 8B · Incremental index updates
+
+The first measurement uses the existing 5,000-note Mac fixture. Each note links
+to the next one in a ring. The fixture spans 40 folders. The benchmark builds
+the index once and takes five samples, each on a fresh value copy of that index.
+Each sample searches for a word in every note, adds a new image in an existing
+folder and adds a uniquely named note linking to an existing note. The update
+timings exclude reading and writing the files, image conversion and UI rendering.
+
+Apple M4, macOS 27.2.1, Debug, baseline `fc78644`. Times are medians in
+milliseconds except for the single index build. These are local observations,
+not performance thresholds.
+
+| Operation | Baseline | Selective link updates |
+| --- | ---: | ---: |
+| Build index from disk | 4,009 | 4,007 |
+| Search for `moraine` | 9.99 | 10.36 |
+| Add unreferenced PNG to index | 189.29 | 0.036 |
+| Add uniquely named note to index | 207.84 | 19.12 |
+
+To repeat on a prepared checkout, run the following from the repository root.
+The normal suite keeps the correctness checks enabled without the timing loop.
+
+```sh
+TEST_RUNNER_CAIRN_INDEX_BENCHMARK=1 xcodebuild -project Cairn.xcodeproj \
+  -configuration Debug -scheme CairnMac -destination 'platform=macOS,arch=arm64' \
+  -derivedDataPath build/mac -only-testing:MacTests/IndexUpdateTests/testLargeVaultSearchAndUpdates test
+```
+
+Look for the `8B` lines. To compare with the baseline, use the same timing
+block in that revision's large-vault test.
+
+The index stores source paths by the filename each link mentions, including
+missing and ambiguous targets. Adding a file now revisits only sources that
+could resolve to that name. Creating a note still rebuilds the sidebar tree.
+The reverse index costs additional memory, and a popular filename can still
+affect many notes. Next measure peak memory, repeated saves, heavily linked
+names, search and cold and warm opens at 1k, 10k and 50k notes on Mac and mobile.
