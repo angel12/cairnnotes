@@ -20,16 +20,17 @@ fn prose(source: &str) -> Cow<'_, str> {
     // Only HTML events can open a raw body. Code examples, escaped tags
     // and angle-bracket link destinations do not count.
     let mut bytes = source.as_bytes().to_vec();
-    let mut hide = |range: Range<usize>| {
-        // Preserve indentation and quote prefixes across blank lines so
-        // the next Markdown pass keeps the surrounding list or quote.
-        let mut prefix = false;
+    let mut hide = |range: Range<usize>, indent: usize| {
+        // Keep the container prefix, but mask extra indentation so it
+        // cannot turn prose after a closing tag into indented code.
+        let mut column = indent;
         for byte in &mut bytes[range] {
             match *byte {
-                b'\r' | b'\n' => prefix = true,
-                b' ' | b'\t' | b'>' if prefix => {}
+                b'\r' | b'\n' => column = 0,
+                b' ' | b'>' if column < indent => column += 1,
+                b'\t' if column < indent => column += 4 - column % 4,
                 _ => {
-                    prefix = false;
+                    column = indent;
                     *byte = b'x';
                 }
             }
@@ -77,12 +78,19 @@ fn prose(source: &str) -> Cow<'_, str> {
         if range.end <= masked_until {
             continue;
         }
+        let indent = if block && containers.len() > 1 {
+            let line = source[..range.start].rsplit(['\r', '\n']).next().unwrap();
+            line.bytes()
+                .fold(0, |col, b| col + if b == b'\t' { 4 - col % 4 } else { 1 })
+        } else {
+            0
+        };
         let mut cursor = masked_until.saturating_sub(range.start);
         while let Some(hit) = HTML.captures_at(raw, cursor) {
             let tag = hit.get(0).unwrap();
             let start = range.start + tag.start();
             cursor = tag.end();
-            hide(start..range.start + cursor);
+            hide(start..range.start + cursor, indent);
             let Some(name) = hit.get(1).map(|m| m.as_str()) else {
                 continue;
             };
@@ -95,7 +103,7 @@ fn prose(source: &str) -> Cow<'_, str> {
                 if let Some((open, from)) = inline
                     && open == kind
                 {
-                    hide(from..range.start + cursor);
+                    hide(from..range.start + cursor, indent);
                     inline = None;
                 }
                 continue;
@@ -119,7 +127,7 @@ fn prose(source: &str) -> Cow<'_, str> {
             masked_until = end
                 .next_if(|m| m.end() <= limit)
                 .map_or(range.end, |m| m.end());
-            hide(range.start + cursor..masked_until);
+            hide(range.start + cursor..masked_until, indent);
             if masked_until >= range.end {
                 break;
             }
