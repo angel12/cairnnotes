@@ -33,7 +33,7 @@ struct SyncPlan: Codable, Sendable {
     }
     return SyncPlan(
       parent: parent, target: target, local: local, result: files,
-      changes: actions, warnings: warnings, conflicts: conflicts)
+      changes: actions, warnings: warnings, conflicts: conflicts, localIDs: localIDs)
   }
 
   var uploads: Bool { target != parent }
@@ -146,7 +146,7 @@ struct SyncPlan: Codable, Sendable {
       changes: ["Finish interrupted sync, then preview again"]
         + paths.map {
           (planned[$0] == nil ? "Move to local Trash · " : "Write locally · ") + $0
-        }, warnings: notes)
+        }, warnings: notes, localIDs: localIDs)
   }
 
   /// Merge by stable identity first. Match external moves by unique unchanged

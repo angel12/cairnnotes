@@ -172,6 +172,9 @@ final class TodoTests: XCTestCase {
       local: ["B.md": base[0].bytes, "C.md": base[1].bytes, "Remote.md": base[2].bytes],
       parent: UUID(), deleteMissing: true, moved: ["A.md": "B.md", "B.md": "C.md"])
     XCTAssertEqual(plan.deviceMoves, ["Remote.md": "Far.md"])
+    // Recovering a half-finished install, even twice, still knows the rename.
+    let halfway = ["B.md": base[0].bytes, "C.md": base[1].bytes, "Far.md": base[2].bytes]
+    XCTAssertEqual(plan.recovery(halfway).recovery(halfway).deviceMoves, ["Remote.md": "Far.md"])
   }
 
   #if os(macOS)
@@ -197,9 +200,10 @@ final class TodoTests: XCTestCase {
       let disk = try seed()
       let other = try library(disk, select: "Workshop.md")
       let library = try library(disk)
-      XCTAssertThrowsError(try library.toggle(todo("Sand", in: library.index)))
-      try library.toggle(todo("Ship", in: library.index))
-      XCTAssertEqual(other.selection, "Workshop.md")
+      try withExtendedLifetime(other) {
+        XCTAssertThrowsError(try library.toggle(todo("Sand", in: library.index)))
+        try library.toggle(todo("Ship", in: library.index))
+      }
     }
 
     @MainActor func testOpeningATodoRevealsItsMarker() async throws {

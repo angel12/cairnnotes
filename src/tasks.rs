@@ -2,6 +2,10 @@
 use crate::markdown::task_marker;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
+/// Characters of a heading copied into each task below it. Shared folders can
+/// deliver a huge heading above thousands of tasks.
+const MAX_HEADING: usize = 200;
+
 /// A checkbox list item.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct NoteTask {
@@ -12,7 +16,7 @@ pub struct NoteTask {
     pub marker: u64,
     /// Enclosing list items.
     pub depth: u32,
-    /// The closest heading above the item, or empty.
+    /// The start of the closest heading above the item, or empty.
     pub heading: String,
 }
 
@@ -48,7 +52,12 @@ pub fn note_tasks(source: &str) -> Vec<NoteTask> {
                 heading.clear();
                 in_heading = true;
             }
-            Event::End(TagEnd::Heading(_)) => in_heading = false,
+            Event::End(TagEnd::Heading(_)) => {
+                in_heading = false;
+                if let Some((end, _)) = heading.char_indices().nth(MAX_HEADING) {
+                    heading.truncate(end);
+                }
+            }
             Event::TaskListMarker(checked) => {
                 // Markers arrive in document order, so count only the gap.
                 let start = task_marker(source, range).start;

@@ -378,6 +378,7 @@ fn pathological_markdown_finishes() {
         "![[🌲#^".repeat(20_000),
         "|".repeat(100_000),
         format!("---\n{}\n---\n", "k: v\n".repeat(20_000)),
+        format!("# {}\n{}", "é".repeat(60_000), "- [ ] a\n".repeat(8_000)),
     ];
     let started = std::time::Instant::now();
     for source in &cases {
@@ -390,7 +391,12 @@ fn pathological_markdown_finishes() {
         let _ = markdown_tables(source);
         let _ = note_links(source);
         let _ = index_note(source);
-        let _ = cairn::note_tasks(source);
+        // A heading is copied into every task below it, so it must stay short.
+        assert!(
+            cairn::note_tasks(source)
+                .iter()
+                .all(|t| t.heading.len() <= 400)
+        );
     }
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
 }

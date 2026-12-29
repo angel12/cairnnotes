@@ -320,7 +320,7 @@ enum VaultAction: String, Identifiable {
       : [:]
     if !moves.isEmpty { CaptureSettings.moved(moves, root: url) }
     if applied.target == preview.plan.target {
-      let renamed = preview.deviceMoves.map { (prefix + $0.key, prefix + $0.value) }
+      let renamed = preview.plan.deviceMoves.map { (prefix + $0.key, prefix + $0.value) }
       if !renamed.isEmpty {
         WorkspaceSettings.moved(Dictionary(uniqueKeysWithValues: renamed), root: url)
       }
