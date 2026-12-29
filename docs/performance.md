@@ -70,7 +70,7 @@ show whether compaction would exhaust the container’s 512 MiB limit.
 
 ## Phase 8B · Incremental index updates
 
-The first measurement uses the existing 5,000-note Mac fixture. Each note links
+The first comparison uses the original 5,000-note Mac fixture at `2ea8a07`. Each note links
 to the next one in a ring. The fixture spans 40 folders. The benchmark builds
 the index once and takes five samples, each on a fresh value copy of that index.
 Each sample searches for a word in every note, adds a new image in an existing
@@ -78,8 +78,7 @@ folder and adds a uniquely named note linking to an existing note. The update
 timings exclude reading and writing the files, image conversion and UI rendering.
 
 Apple M4, macOS 27.2.1, Debug, baseline `fc78644`. Times are medians in
-milliseconds except for the single index build. These are local observations,
-not performance thresholds.
+milliseconds except for the single index build. Use these local observations for comparison only.
 
 | Operation | Baseline | Selective link updates |
 | --- | ---: | ---: |
@@ -88,21 +87,66 @@ not performance thresholds.
 | Add unreferenced PNG to index | 189.29 | 0.036 |
 | Add uniquely named note to index | 207.84 | 19.12 |
 
-To repeat on a prepared checkout, run the following from the repository root.
-The normal suite keeps the correctness checks enabled without the timing loop.
+### Opening and updating larger vaults
+
+The expanded fixture adds a link from every note to a missing `Hub` note.
+Creating that note last exercises the case where every source needs another
+link lookup. The note and image columns use new names with no incoming links.
+The edit column times 100 in-memory saves of one note. It excludes disk writes.
+Each search matches every note, so the cost includes materializing all results.
+
+On the same Mac, the 10,000-note fixture took 8.22 s to build and 8.10 s to
+reopen before concurrent reads. With up to four readers, the corresponding
+times were 5.80 s and 5.66 s. Median unique note insertion fell from 27.18 ms
+to 1.08 ms when only the affected sidebar branch was updated. These are
+development measurements before the final foreground refresh changes.
+
+The following sweep ran Mac and iPhone 18 Pro Simulator (iOS 27.0)
+jobs on the same M4. In particular, the Mac 10k run overlapped the simulator
+50k run. The times below include that contention. In an earlier Mac 50k
+run, the first build took 28.02 s and peak RSS was 287 MiB. The difference
+between runs is large enough that these numbers should not be used as limits.
+
+| Host | Notes | First build (s) | Reopen (s) | Peak RSS (MiB) | Search (ms) | PNG (ms) | Note (ms) | 100 edits (ms) | Hub (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mac | 1,000 | 1.05 | 0.98 | 117 | 2.07 | 0.029 | 0.17 | 1.71 | 0.06 |
+| Mac | 10,000 | 10.54 | 10.66 | 141 | 21.28 | 0.042 | 1.38 | 1.99 | 0.62 |
+| Mac | 50,000 | 51.22 | 33.96 | 218 | 107.72 | 0.045 | 8.65 | 3.24 | 3.10 |
+| iPhone Simulator | 1,000 | 0.91 | 0.74 | 398 | 2.01 | 0.018 | 0.12 | 1.61 | 0.06 |
+| iPhone Simulator | 10,000 | 8.91 | 9.52 | 417 | 19.70 | 0.034 | 1.16 | 1.80 | 0.59 |
+| iPhone Simulator | 50,000 | 58.67 | 67.86 | 388 | 102.02 | 0.045 | 6.99 | 2.96 | 3.04 |
+
+Search, PNG, note and edit times are medians of five samples. First build,
+reopen and hub insertion are single samples in one process. The first build
+starts after creating the fixture, so the OS may already cache the files.
+Reopen constructs another index from disk. Peak RSS covers the entire test
+host through the hub insertion, including fixture creation, both builds and
+the test runtime. The simulator runs on the Mac and shares its resources.
+Some runs overlapped builds or other tests. Use physical devices for battery,
+memory pressure and app launch measurements.
+
+### Reproduction
+
+On a prepared checkout, run one size per process and read the `8B` lines.
+Use `1000`, `10000` or `50000`. The normal test uses 5,000 notes without the
+timing loop. To compare an earlier implementation, keep the fixture and
+timing code identical on both revisions.
 
 ```sh
-TEST_RUNNER_CAIRN_INDEX_BENCHMARK=1 xcodebuild -project Cairn.xcodeproj \
+TEST_RUNNER_CAIRN_INDEX_BENCHMARK=10000 xcodebuild -project Cairn.xcodeproj \
   -configuration Debug -scheme CairnMac -destination 'platform=macOS,arch=arm64' \
   -derivedDataPath build/mac -only-testing:MacTests/IndexUpdateTests/testLargeVaultSearchAndUpdates test
+
+TEST_RUNNER_CAIRN_INDEX_BENCHMARK=10000 xcodebuild -project Cairn.xcodeproj \
+  -configuration Debug -scheme CairnMobile -destination "platform=iOS Simulator,id=$UDID" \
+  -derivedDataPath build/mobile ARCHS=arm64 \
+  -only-testing:MobileTests/IndexUpdateTests/testLargeVaultSearchAndUpdates test
 ```
 
-Look for the `8B` lines. To compare with the baseline, use the same timing
-block in that revision's large-vault test.
+### Remaining costs
 
-The index stores source paths by the filename each link mentions, including
-missing and ambiguous targets. Adding a file now revisits only sources that
-could resolve to that name. Creating a note still rebuilds the sidebar tree.
-The reverse index costs additional memory, and a popular filename can still
-affect many notes. Next measure peak memory, repeated saves, heavily linked
-names, search and cold and warm opens at 1k, 10k and 50k notes on Mac and mobile.
+The reverse index holds source paths for every referenced filename, including
+missing or ambiguous ones. A popular name can still affect the entire vault.
+The sidebar falls back to a rebuild for missing ancestors or sort ties.
+Foreground checks still enumerate file metadata. Unknown structural changes
+still trigger a full rebuild, and opening a vault still reads each note.

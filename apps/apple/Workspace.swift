@@ -120,7 +120,12 @@ enum VaultAction: String, Identifiable {
       let query = self.search
       let revision = self.indexRevision
       let snapshot = self.index
-      let results = await Task.detached(priority: .userInitiated) { snapshot.search(query) }.value
+      let worker = Task.detached(priority: .userInitiated) { snapshot.search(query) }
+      let results = await withTaskCancellationHandler {
+        await worker.value
+      } onCancel: {
+        worker.cancel()
+      }
       guard !Task.isCancelled, self.search == query, self.indexRevision == revision else { return }
       self.searchResults = results
       self.searchedQuery = query
@@ -657,9 +662,9 @@ enum VaultAction: String, Identifiable {
       tabs.removeAll { !documents.contains($0) }
       if let reference, !documents.contains(reference) { self.reference = nil }
       if let selected, !documents.contains(selected) { selection = result.documents.first }
-    case .notes(let current, let updates):
-      index.refresh(current, notes: updates)
-      if updates.isEmpty { return }
+    case .notes(let updated, let contentChanged):
+      index = updated
+      if !contentChanged { return }
     }
     revision = UUID()
     syncGeneration = UUID()

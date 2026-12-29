@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 extension NoteLink {
   var fragment: String? {
@@ -24,6 +25,9 @@ struct VaultIndex {
   }
 
   private(set) var stamps: [String: Stamp] = [:]
+  // Created locally since the last inventory. Never assume their contents
+  // stayed unchanged until the first foreground check.
+  private var additions = Set<String>()
 
   // Collect the initial baseline during the existing asset walk. Subsequent
   // foreground checks only read metadata, including identity for atomic swaps.
@@ -55,25 +59,43 @@ struct VaultIndex {
 
   enum Refresh {
     case unchanged, rebuild
-    case notes([String: Stamp], [String: String])
+    case notes(VaultIndex, contentChanged: Bool)
   }
 
   func changes(in disk: VaultDisk) throws -> Refresh {
     let current = try Self.inventory(disk.root)
-    guard current != stamps else { return .unchanged }
-    guard current.keys == stamps.keys else { return .rebuild }
-    var updates = [String: String]()
+    guard !additions.isEmpty || current != stamps else { return .unchanged }
+    if additions.isEmpty {
+      guard current.keys == stamps.keys else { return .rebuild }
+    } else {
+      guard current.count == stamps.count + additions.count,
+        stamps.keys.allSatisfy({ current[$0] != nil }),
+        additions.allSatisfy({ path in
+          guard stamps[path] == nil, let i = current.index(forKey: path) else { return false }
+          return current.keys[i].utf8.elementsEqual(path.utf8)
+        })
+      else { return .rebuild }
+    }
+    // Apply the changed notes to the worker snapshot. The main actor only
+    // publishes it if the vault and editor still match the starting revision.
+    var updated = self
+    updated.stamps = current
+    updated.additions.removeAll()
+    var contentChanged = false
     for (path, stamp) in current where stamp != stamps[path] {
+      // New folders and ordinary attachments have no indexed body. Read
+      // newly created notes again to catch a racing external save.
+      if additions.contains(path), !path.lowercased().hasSuffix(".md"), !Self.isInk(path) {
+        continue
+      }
       guard let before = text[path], let data = try? disk.file(path).read(),
         let after = String(data: data, encoding: .utf8) else { return .rebuild }
-      if !before.utf8.elementsEqual(after.utf8) { updates[path] = after }
+      if !before.utf8.elementsEqual(after.utf8) {
+        updated.saved(path: path, body: after)
+        contentChanged = true
+      }
     }
-    return .notes(current, updates)
-  }
-
-  mutating func refresh(_ current: [String: Stamp], notes: [String: String]) {
-    stamps = current
-    for (path, body) in notes { saved(path: path, body: body) }
+    return .notes(updated, contentChanged: contentChanged)
   }
 
   // Keep Markdown-only operations (templates and prose editing) on paths.
@@ -229,15 +251,31 @@ struct VaultIndex {
       .sorted()
     rebuildTree()
     assetNames = Dictionary(grouping: assets, by: Self.nameKey)
-    for path in paths {
-      // Bound transient Foundation objects from coordinated reads on large vaults.
-      autoreleasepool {
-        guard let bytes = try? disk.file(path).read(), let body = String(data: bytes, encoding: .utf8)
-        else {
-          warnings.append("Unavailable or non-UTF-8 note · " + path)
-          return
+    // Bound simultaneous coordinated reads and keep warning order deterministic.
+    // Workers only produce values. The caller owns all index mutations.
+    let notes = paths
+    let workers = notes.count < 128 ? 1 : min(4, ProcessInfo.processInfo.activeProcessorCount)
+    for start in stride(from: 0, to: notes.count, by: 64) {
+      try Task.checkCancellation()
+      let end = min(start + 64, notes.count)
+      let batch = OSAllocatedUnfairLock(initialState: [Int: (String, NoteIndex)]())
+      DispatchQueue.concurrentPerform(iterations: workers) { worker in
+        for i in stride(from: start + worker, to: end, by: workers) {
+          autoreleasepool {
+            guard let bytes = try? disk.file(notes[i]).read(),
+              let body = String(data: bytes, encoding: .utf8) else { return }
+            let metadata = indexNote(source: body)
+            batch.withLock { $0[i] = (body, metadata) }
+          }
         }
-        saved(path: path, body: body)
+      }
+      let loaded = batch.withLock { $0 }
+      for i in start..<end {
+        if let (body, metadata) = loaded[i] {
+          recordNote(path: notes[i], body: body, metadata: metadata)
+        } else {
+          warnings.append("Unavailable or non-UTF-8 note · " + notes[i])
+        }
       }
     }
     for asset in assets where !Self.isImage(asset) && !Self.isAudio(asset) {
@@ -310,8 +348,10 @@ struct VaultIndex {
       }
     }
     guard !groups.isEmpty else { return tokens.isEmpty ? documents : [] }
-    return documents.filter { path in
-      groups.contains { terms in
+    var matches: [String] = []
+    for path in documents {
+      if Task.isCancelled { return [] }
+      let included = groups.contains { terms in
         terms.allSatisfy { excluded, key, value in
           let body = text[path] ?? drawingText[path] ?? ""
           let found: Bool
@@ -344,7 +384,9 @@ struct VaultIndex {
           return found != excluded
         }
       }
+      if included { matches.append(path) }
     }
+    return matches
   }
 
   private static func frontmatterTags(_ body: String) -> [String] {
@@ -407,6 +449,7 @@ struct VaultIndex {
     addParents(of: path)
     if folders.count != oldCount { rebuildTree() }
     assets.append(path)
+    additions.insert(path)
     assetNames[Self.nameKey(path), default: []].append(path)
     if !Self.isImage(path) && !Self.isAudio(path) {
       recordAssetWarning(path)
@@ -446,7 +489,10 @@ struct VaultIndex {
   }
 
   mutating func saved(path: String, body: String) {
-    let metadata = indexNote(source: body)
+    recordNote(path: path, body: body, metadata: indexNote(source: body))
+  }
+
+  private mutating func recordNote(path: String, body: String, metadata: NoteIndex) {
     let parsed = metadata.links
     let names = Set((Self.frontmatterTags(body) + metadata.inlineTags).map { $0.lowercased() })
     var states = Set<Bool>()
@@ -648,10 +694,11 @@ extension VaultIndex {
   /// A new Markdown note can affect both explicit and extensionless links.
   mutating func addNote(_ path: String, body: String) {
     let name = Self.nameKey(path)
-    if !paths.contains(path) {
+    if byName[name]?.contains(path) != true {
       // Match the Rust scan's byte-wise sort.
-      let at = paths.firstIndex { !$0.utf8.lexicographicallyPrecedes(path.utf8) } ?? paths.endIndex
+      let at = Self.insertionIndex(in: paths) { $0.utf8.lexicographicallyPrecedes(path.utf8) }
       paths.insert(path, at: at)
+      additions.insert(path)
       byName[name, default: []].append(path)
       if byName[name, default: []].count > 1 {
         byName[name]?.sort { $0.utf8.lexicographicallyPrecedes($1.utf8) }
@@ -660,9 +707,9 @@ extension VaultIndex {
           return group.sorted()
         }
       }
+      addParents(of: path)
+      if !Self.insertNode(path, folder: false, into: &tree) { rebuildTree() }
     }
-    addParents(of: path)
-    rebuildTree()
     var affected = sourcesByName[name] ?? []
     if name.hasSuffix(".md") { affected.formUnion(sourcesByName[String(name.dropLast(3))] ?? []) }
     relink(affected)
@@ -671,15 +718,50 @@ extension VaultIndex {
 
   /// A folder created on disk since this index was built.
   mutating func addFolder(_ path: String) {
-    if !folders.contains(path) { folders.append(path) }
+    guard !folders.contains(path) else { return }
+    folders.append(path)
+    additions.insert(path + "/")
     addParents(of: path)
-    rebuildTree()
+    if !Self.insertNode(path, folder: true, into: &tree) { rebuildTree() }
+  }
+
+  private static func insertionIndex<T>(in items: [T], before: (T) -> Bool) -> Int {
+    var low = 0
+    var high = items.count
+    while low < high {
+      let mid = (low + high) / 2
+      if before(items[mid]) { low = mid + 1 } else { high = mid }
+    }
+    return low
+  }
+
+  // Only copy the sidebar branch that changed. A new ancestor or a locale
+  // sort tie needs the full builder to reproduce its stable ordering.
+  private static func insertNode(_ path: String, folder: Bool, into nodes: inout [VaultNode]) -> Bool {
+    func insert(_ nodes: inout [VaultNode], parent: String, parts: ArraySlice<Substring>) -> Bool {
+      if let next = parts.first {
+        let id = parent.isEmpty ? String(next) : parent + "/" + next
+        guard let i = nodes.firstIndex(where: { $0.id == id && $0.children != nil }) else { return false }
+        return insert(&nodes[i].children!, parent: id, parts: parts.dropFirst())
+      }
+      let at = insertionIndex(in: nodes) { node in
+        if (node.children != nil) != folder { return node.children != nil }
+        return node.id.localizedStandardCompare(path) == .orderedAscending
+      }
+      if at < nodes.count, nodes[at].id.localizedStandardCompare(path) == .orderedSame { return false }
+      nodes.insert(VaultNode(id: path, children: folder ? [] : nil), at: at)
+      return true
+    }
+    return insert(&nodes, parent: "", parts: path.split(separator: "/").dropLast())
   }
 
   private mutating func addParents(of path: String) {
     var folder = (path as NSString).deletingLastPathComponent
     while !folder.isEmpty && folder != "/" {
-      if !folders.contains(folder) { folders.append(folder) }
+      if !folders.contains(folder) {
+        folders.append(folder)
+        additions.insert(folder + "/")
+      }
       folder = (folder as NSString).deletingLastPathComponent
     }
   }

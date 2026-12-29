@@ -184,17 +184,63 @@ final class IndexUpdateTests: XCTestCase {
     XCTAssertEqual(library.searchedQuery, "")
   }
 
+  func testInventoryRecognizesLocalCreationsAndRacingEdits() throws {
+    let disk = try temporaryVault()
+    var index = try VaultIndex(disk)
+    try disk.folder("Assets")
+    index.addFolder("Assets")
+    try disk.create("Assets/image.png")
+    index.addAsset("Assets/image.png")
+    try disk.create("Deep/New.md")
+    index.addNote("Deep/New.md", body: "")
+    try disk.file("Deep/New.md").replace(Data("![[image.png]]".utf8), expecting: Data())
+    guard case .notes(let updated, true) = try index.changes(in: disk) else {
+      return XCTFail("Known creations should only require reading the new note")
+    }
+    try assertMatchesRebuild(updated, disk)
+    guard case .unchanged = try updated.changes(in: disk) else { return XCTFail("Stale inventory") }
+    try disk.create("External.md")
+    guard case .rebuild = try index.changes(in: disk) else { return XCTFail("Missed external creation") }
+  }
+
+  func testBatchedReadsKeepFailuresOrderedAndResolveAcrossBatches() throws {
+    let disk = try temporaryVault()
+    let broken = ["000.md", "063.md", "064.md", "127.md"]
+    for n in 0..<129 {
+      let path = String(format: "%03d.md", n)
+      let bytes = broken.contains(path) ? Data([0xff]) : Data("[[128]]".utf8)
+      try disk.create(path, data: bytes)
+    }
+    let index = try VaultIndex(disk)
+    XCTAssertEqual(index.warnings, broken.map { "Unavailable or non-UTF-8 note · " + $0 })
+    XCTAssertEqual(index.backlinks("128.md").count, 124)
+    XCTAssertEqual(index.text["128.md"], "[[128]]")
+  }
+
   func testLargeVaultSearchAndUpdates() throws {
     let disk = try temporaryVault()
     let words = "granite basalt cairn ridge saddle col tarn scree moraine summit "
-    for i in 0..<5_000 {
-      let body = "# Note \(i)\n" + String(repeating: words, count: 12) + "[[Note \((i + 1) % 5_000)]] #tag\(i % 50)\n"
-      try disk.create("Folder \(i % 40)/Note \(i).md", data: Data(body.utf8))
+    let setting = ProcessInfo.processInfo.environment["CAIRN_INDEX_BENCHMARK"]
+    let count = ["1000": 1_000, "10000": 10_000, "50000": 50_000][setting ?? ""] ?? 5_000
+    for i in 0..<count {
+      let body = "# Note \(i)\n" + String(repeating: words, count: 12)
+        + "[[Note \((i + 1) % count)]] [[Hub]] #tag\(i % 50)\n"
+      try autoreleasepool {
+        try disk.create("Folder \(i % 40)/Note \(i).md", data: Data(body.utf8))
+      }
+    }
+    if setting != nil {
+      try autoreleasepool {
+        let start = ContinuousClock.now
+        let first = try VaultIndex(disk)
+        print("8B count", count, "first", start.duration(to: .now))
+        XCTAssertEqual(first.paths.count, count)
+      }
     }
     let start = ContinuousClock.now
     var index = try VaultIndex(disk)
-    if ProcessInfo.processInfo.environment["CAIRN_INDEX_BENCHMARK"] == "1" {
-      print("8B build", start.duration(to: .now))
+    if setting != nil {
+      print("8B reopen", start.duration(to: .now))
       for i in 0..<5 {
         var copy = index
         let search = ContinuousClock.now
@@ -203,14 +249,23 @@ final class IndexUpdateTests: XCTestCase {
         copy.addAsset("Folder 1/Image-\(i).png")
         let note = ContinuousClock.now
         copy.addNote("Folder 1/Added-\(i).md", body: "[[Note 1]]")
+        let save = ContinuousClock.now
+        for n in 0..<100 { copy.saved(path: "Folder 1/Note 1.md", body: "[[Hub]] edit \(n)") }
         let end = ContinuousClock.now
         print("8B search", search.duration(to: asset), "asset", asset.duration(to: note),
-          "note", note.duration(to: end))
-        XCTAssertEqual(results.count, 5_000)
-        XCTAssertEqual(copy.paths.count, 5_001)
+          "note", note.duration(to: save), "100 edits", save.duration(to: end))
+        XCTAssertEqual(results.count, count)
+        XCTAssertEqual(copy.paths.count, count + 1)
       }
+      let hub = ContinuousClock.now
+      index.addNote("Hub.md", body: "")
+      print("8B hub", hub.duration(to: .now))
+      XCTAssertEqual(index.backlinks("Hub.md").count, count)
+      var usage = rusage()
+      XCTAssertEqual(getrusage(RUSAGE_SELF, &usage), 0)
+      print("8B peak MiB", Double(usage.ru_maxrss) / 1_048_576)
     }
-    XCTAssertEqual(index.search("moraine").count, 5_000)
+    XCTAssertEqual(index.search("moraine").count, count)
     let path = "Folder 1/Created.md"
     try disk.createNote(path, template: "", stamp: NoteStamp())
     index.addNote(path, body: try XCTUnwrap(String(data: disk.file(path).read(), encoding: .utf8)))
