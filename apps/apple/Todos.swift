@@ -68,9 +68,11 @@ extension VaultIndex {
 extension Library {
   /// Flip one checkbox in its note. Throws without writing if the item moved or changed.
   func toggle(_ todo: Todo) throws {
-    guard let root, !locked, installingRename != todo.path, incomingNote?.path != todo.path,
-      autosave()
-    else {
+    guard installingRename != todo.path, incomingNote?.path != todo.path else {
+      // The editor refreshes only once this sheet is closed.
+      throw VaultIssue("Sync is updating “" + todo.path + "”. Close To-dos, then try again.")
+    }
+    guard let root, !locked, autosave() else {
       throw VaultIssue("Wait for the vault to finish its current work, then try again.")
     }
     let path = todo.path

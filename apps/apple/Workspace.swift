@@ -430,7 +430,11 @@ enum VaultAction: String, Identifiable {
           } == true
         let keepDrawing = preserveDrawingContext && root == url && chosen == selection
           && chosen == preferred && chosen.map(VaultIndex.isInk) == true
-        if !keepEditor { editorRevision = UUID() }
+        if !keepEditor {
+          editorRevision = UUID()
+          // The new editor loads from disk, so there is nothing left to rebase.
+          incomingNote = nil
+        }
         dirty = false
         root = url
         indexedInstall = install
