@@ -14,7 +14,7 @@ indirect enum NoteQuery {
   case any([Self])
   case exclude(Self)
 
-  static func parse(_ input: String) throws -> Self {
+  static func parse(_ input: String, partial: Bool = false) throws -> Self {
     let invalid = VaultIssue(
       "Unsupported search. Check operators, quotes, brackets and parentheses.")
     guard input.utf8.count <= 4096 else { throw VaultIssue("Search exceeds 4,096 bytes.") }
@@ -57,6 +57,7 @@ indirect enum NoteQuery {
         var token = tokens[i]
         i += 1
         if token == "OR", tokens.count > 1 {
+          if !partial && terms.isEmpty { throw invalid }
           if !terms.isEmpty {
             groups.append(.all(terms))
             terms = []
@@ -92,13 +93,18 @@ indirect enum NoteQuery {
             else { throw invalid }
             token = String(token[token.index(after: colon)...])
           }
-          if token.hasPrefix("/") && token.hasSuffix("/") && token.count > 1 { throw invalid }
+          if token.hasPrefix("/")
+            && (token.hasSuffix("/") || tokens[i...].contains(where: { $0.hasSuffix("/") }))
+          {
+            throw invalid
+          }
           let value = token.replacingOccurrences(of: "\"", with: "")
           guard !value.isEmpty, key != "is" || value.lowercased() == "orphan" else { throw invalid }
           item = .term(key, value)
         }
         terms.append(negative ? .exclude(item) : item)
       }
+      if !partial && terms.isEmpty { throw invalid }
       if !terms.isEmpty { groups.append(.all(terms)) }
       guard !groups.isEmpty else { throw invalid }
       return .any(groups)

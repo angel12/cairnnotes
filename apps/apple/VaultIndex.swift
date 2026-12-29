@@ -116,6 +116,7 @@ struct VaultIndex {
   }
 
   // Keep Markdown-only operations (templates and prose editing) on paths.
+  private(set) var completeNoteNames = false
   var paths: [String] = []
   private(set) var drawings: [String] = []
   private(set) var outdatedRecognition = Set<String>()
@@ -243,6 +244,7 @@ struct VaultIndex {
     // Take the baseline first so a file arriving during the scan triggers another pass.
     stamps = try Self.inventory(disk.root)
     let report = try scanReport(root: disk.root.path)
+    completeNoteNames = report.warnings.isEmpty
     paths = report.paths
     warnings.append(contentsOf: report.warnings)
     byName = Dictionary(grouping: paths, by: Self.nameKey)
@@ -306,6 +308,7 @@ struct VaultIndex {
             recordNote(path: path, body: body, metadata: metadata ?? indexNote(source: body))
           }
         } else {
+          completeNoteNames = false
           warnings.append("Unavailable or non-UTF-8 note · " + notes[i])
         }
       }
@@ -362,11 +365,12 @@ struct VaultIndex {
       (path as NSString).pathExtension.lowercased())
   }
 
-  func search(_ query: String) -> [String] { searchPage(query).paths }
+  // Keep the legacy path-only filter tolerant while interactive queries explain incomplete syntax.
+  func search(_ query: String) -> [String] { searchPage(query, partial: true).paths }
 
-  func searchPage(_ input: String, limit: Int = .max) -> SearchPage {
+  func searchPage(_ input: String, limit: Int = .max, partial: Bool = false) -> SearchPage {
     let query: NoteQuery
-    do { query = try NoteQuery.parse(input) } catch {
+    do { query = try NoteQuery.parse(input, partial: partial) } catch {
       return SearchPage(issue: error.localizedDescription)
     }
     var page = SearchPage()
@@ -401,7 +405,13 @@ struct VaultIndex {
             where key == "task" || task.checked == (key == "task-done") {
               let raw = body as NSString
               let line = raw.lineRange(for: NSRange(location: Int(task.marker), length: 0))
-              if let excerpt = raw.substring(with: line).excerpt(matching: value) { return excerpt }
+              let content = Int(task.marker) + 3
+              let end = NSMaxRange(line)
+              guard content <= end else { continue }
+              let title = raw.substring(with: NSRange(location: content, length: end - content))
+              if let excerpt = title.excerpt(matching: value) {
+                return (task.checked ? "- [x]" : "- [ ]") + excerpt
+              }
           }
             return nil
           default:
@@ -623,11 +633,12 @@ struct VaultIndex {
         if i == 0, line == "---" { header = true; continue }
         if header, line == "---" || line == "..." { header = false; continue }
         let trimmed = line.trimmingCharacters(in: .whitespaces)
-        let definition = trimmed.hasPrefix("[") && trimmed.contains("]:")
+        // A definition may follow a quote/list marker and put its URL on the next line.
+        let definition = trimmed.contains("[") && trimmed.contains("]:")
         guard definition || (header && (trimmed.contains("[") || trimmed.contains("]("))) else {
           continue
         }
-        if path == from
+        if path == from || (definition && trimmed.hasSuffix("]:"))
           || (trimmed.removingPercentEncoding ?? trimmed).localizedCaseInsensitiveContains(stem)
           || trimmed.contains("%")
         {

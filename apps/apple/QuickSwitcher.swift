@@ -140,15 +140,21 @@ struct QuickSwitcher: View {
     ) { path in
       Button("Create " + path) {
         library.create { disk in
-          let fresh = try VaultIndex(disk, recoverDrafts: false)
-          guard fresh.warnings.isEmpty, fresh.quickCreation(String(path.dropLast(3))) == path else {
-            throw VaultIssue("Cannot confirm a unique name. Refresh the vault or use New note.")
-          }
-          try disk.installNew(path, data: Data())
+          try disk.quickCreate(path)
           return try Library.createdNote(path, disk: disk)
         }
       }
     }
     .onAppear { focused = true }
+  }
+}
+
+extension VaultDisk {
+  func quickCreate(_ path: String) throws {
+    let fresh = try VaultIndex(self, recoverDrafts: false)
+    guard fresh.completeNoteNames, fresh.quickCreation(String(path.dropLast(3))) == path else {
+      throw VaultIssue("Cannot confirm a unique name. Refresh the vault or use New note.")
+    }
+    try installNew(path, data: Data())
   }
 }

@@ -75,10 +75,9 @@ extension VaultIndex {
   }
 
   func wikiMarkup(_ choice: QuickResult, from source: String, fragment: String?) -> String? {
-    let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~/ "))
-    guard let name = choice.path.addingPercentEncoding(withAllowedCharacters: allowed) else {
-      return nil
-    }
+    // Obsidian treats percent escapes in wikilinks as literal filename characters.
+    let name = choice.path
+    guard !name.contains(where: { "#[]|\\\r\n".contains($0) }) else { return nil }
     let suffix = fragment.map { "#" + $0 } ?? ""
     let label =
       choice.alias
