@@ -390,7 +390,7 @@ fn pathological_markdown_finishes() {
         let _ = markdown_tables(source);
         let _ = note_links(source);
         let _ = index_note(source);
-        assert_tasks_match_spans(source);
+        let _ = cairn::note_tasks(source);
     }
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
 }

@@ -40,6 +40,15 @@ enum VaultAction: String, Identifiable {
       }
     }
 
+    /// Another window shows this note and would keep the older text after a write here.
+    func openElsewhere(_ path: String) -> Bool {
+      guard let file = root?.appending(path: path).resolvingSymlinksInPath() else { return false }
+      return Self.windows.allObjects.contains { window in
+        guard window !== self, let base = window.root, let open = window.selection else { return false }
+        return base.appending(path: open).resolvingSymlinksInPath() == file
+      }
+    }
+
     func reloadAgentChange(_ root: URL, path: String) {
       let changed = root.appending(path: path).resolvingSymlinksInPath().standardizedFileURL.pathComponents
       for window in Self.windows.allObjects {
@@ -311,7 +320,7 @@ enum VaultAction: String, Identifiable {
       : [:]
     if !moves.isEmpty { CaptureSettings.moved(moves, root: url) }
     if applied.target == preview.plan.target {
-      let renamed = preview.plan.deviceMoves.map { (prefix + $0.key, prefix + $0.value) }
+      let renamed = preview.deviceMoves.map { (prefix + $0.key, prefix + $0.value) }
       if !renamed.isEmpty {
         WorkspaceSettings.moved(Dictionary(uniqueKeysWithValues: renamed), root: url)
       }

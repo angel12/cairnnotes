@@ -406,6 +406,8 @@ struct SyncPreview: Sendable {
   let needsBaseline: Bool
   let liveSafe: Bool
   var moves: [String: String] = [:]
+  /// The moves this sync makes on this device, or finishes after an interruption.
+  var deviceMoves: [String: String] = [:]
   /// Files left out of this sync, see `SyncFolder.Inventory.skipped`.
   var skipped: [String] = []
   var canApply: Bool { access != .viewer || !plan.uploads }
@@ -818,6 +820,7 @@ actor VaultSync {
     let plan: SyncPlan
     var safe = false
     var moves: [String: String] = [:]
+    var deviceMoves: [String: String] = [:]
     if let pending, archive.history.contains(where: { $0.id == pending.target }) {
       // A newer remote head must never be overwritten by an old recovery.
       // Keep the journal intact until the user explicitly discards it.
@@ -829,6 +832,11 @@ actor VaultSync {
       plan = pending.recovery(local)
       if let prior = archive.history.first(where: { $0.id == applied }) {
         moves = plan.moves(from: try await archive.paths(in: prior))
+        // Recovery has no file identities. The old name was here before the interrupted
+        // install and the new one was not, unless the note was already renamed here.
+        deviceMoves = moves.filter {
+          pending.local[$0.key] != nil && pending.local[$0.value] == nil
+        }
       }
       // A committed upload whose files already match it needs only the baseline.
       safe = applied != nil && plan.finishes(pending)
@@ -880,6 +888,7 @@ actor VaultSync {
         deleteMissing: deleteMissing && access != .viewer && inventory.skipped.isEmpty,
         history: history, trashed: actions.0, moved: actions.1)
       moves = plan.moves(from: base.lazy.map { ($0.fileID, $0.path) })
+      deviceMoves = plan.deviceMoves
       let output = plan.output
       safe =
         applied != nil && !hasPendingWork && plan.warnings.isEmpty
@@ -925,7 +934,8 @@ actor VaultSync {
     return SyncPreview(
       plan: plan, history: archive.history, queued: await archive.transport.pending,
       notices: notices, access: access, needsBaseline: applied != latest,
-      liveSafe: safe && notices.isEmpty, moves: moves, skipped: inventory.skipped)
+      liveSafe: safe && notices.isEmpty, moves: moves, deviceMoves: deviceMoves,
+      skipped: inventory.skipped)
   }
 
   enum ApplyResult { case installed, noLocalWrites, deferred }

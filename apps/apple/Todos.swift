@@ -68,7 +68,7 @@ extension VaultIndex {
 extension Library {
   /// Flip one checkbox in its note. Throws without writing if the item moved or changed.
   func toggle(_ todo: Todo) throws {
-    guard let root, !locked, autosave() else {
+    guard let root, !locked, installingRename != todo.path, autosave() else {
       throw VaultIssue("Wait for the vault to finish its current work, then try again.")
     }
     let path = todo.path
@@ -82,6 +82,9 @@ extension Library {
     #if os(macOS)
       guard !Self.agentReviewBlocked(root, target: path) else {
         throw VaultIssue("Another window is still saving. Try again in a moment.")
+      }
+      guard !openElsewhere(path) else {
+        throw VaultIssue("“" + path + "” is open in another window. Check the item there.")
       }
     #endif
     let stale = VaultIssue("“" + path + "” changed. Check the updated list and try again.")

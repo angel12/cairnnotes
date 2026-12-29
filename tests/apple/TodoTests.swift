@@ -185,15 +185,36 @@ final class TodoTests: XCTestCase {
       return window
     }
 
+    private struct Detail: View {
+      @ObservedObject var library: Library
+      let root: URL
+      var body: some View {
+        if let path = library.selection { NotePanes(library: library, root: root, path: path) }
+      }
+    }
+
+    @MainActor func testNoteOpenInAnotherWindowBlocksToggle() throws {
+      let disk = try seed()
+      let other = try library(disk, select: "Workshop.md")
+      let library = try library(disk)
+      XCTAssertThrowsError(try library.toggle(todo("Sand", in: library.index)))
+      try library.toggle(todo("Ship", in: library.index))
+      XCTAssertEqual(other.selection, "Workshop.md")
+    }
+
     @MainActor func testOpeningATodoRevealsItsMarker() async throws {
       let disk = try seed()
-      let library = try library(disk, select: "Work/Plan.md")
+      let library = try library(disk, select: "Inbox.md")
       let item = try todo("Review", in: library.index)
       let marker = try XCTUnwrap(Int(exactly: item.task.marker))
       let window = host(
-        NotePanes(library: library, root: disk.root, path: "Work/Plan.md")
-          .environmentObject(SidebarInset()))
+        Detail(library: library, root: disk.root).environmentObject(SidebarInset()))
       defer { window.orderOut(nil) }
+      for _ in 0..<500 where library.composer?.liveText.isEmpty != false {
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      // From another note, as when choosing an item in the list.
+      library.navigate(item.path)
       library.markerJump = item
       for _ in 0..<500 where library.markerJump != nil {
         try await Task.sleep(for: .milliseconds(10))
