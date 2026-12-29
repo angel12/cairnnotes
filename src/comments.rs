@@ -9,6 +9,17 @@ fn column(source: &str, at: usize) -> usize {
         .fold(0, |col, b| col + if b == b'\t' { 4 - col % 4 } else { 1 })
 }
 
+// A quote marker consumes one optional column of whitespace. Measure list
+// indentation from that point, since quote prefixes can vary between lines.
+fn quote_base(source: &str, at: usize) -> usize {
+    let line = source[..at].rsplit(['\r', '\n']).next().unwrap();
+    let Some((_, rest)) = line.rsplit_once('>') else {
+        return 0;
+    };
+    let end = at - rest.len();
+    column(source, end) + usize::from(source[end..].starts_with([' ', '\t']))
+}
+
 // Treat HTML syntax and raw bodies as literals during marker discovery only.
 // Unlike Markdown HTML blocks, these lexemes end at the closing delimiter,
 // even across blank lines. The original newlines still delimit Markdown fences.
@@ -163,7 +174,7 @@ fn prose(source: &str) -> Cow<'_, str> {
 pub(crate) struct Comment {
     pub range: Range<usize>,
     quotes: usize,
-    item_column: Option<usize>,
+    item_indent: Option<usize>,
 }
 
 fn comments(source: &str) -> Vec<Comment> {
@@ -195,7 +206,8 @@ fn comments(source: &str) -> Vec<Comment> {
                     n @ 1..=4 if !content.starts_with(['\r', '\n']) => n,
                     _ => 1,
                 };
-                items.push((range.start, marker_end + padding));
+                let base = quote_base(source, range.start);
+                items.push((range.start, quotes, marker_end + padding - base));
             }
             Event::End(TagEnd::Item) => {
                 items.pop();
@@ -223,11 +235,15 @@ fn comments(source: &str) -> Vec<Comment> {
                         out.push(Comment {
                             range: start..at + 2,
                             quotes: shared_quotes,
-                            item_column: items
+                            item_indent: items
                                 .iter()
                                 .rev()
-                                .find(|(item, _)| *item <= start)
-                                .map(|&(_, col)| col),
+                                .find(|(item, _, _)| *item <= start)
+                                .map(
+                                    |&(_, depth, indent)| {
+                                        if depth == shared_quotes { indent } else { 0 }
+                                    },
+                                ),
                         });
                     } else {
                         opening = Some(at);
@@ -286,7 +302,7 @@ impl<'a> Markdown<'a> {
                 } else {
                     before
                 };
-                leading = comment.item_column.is_some()
+                leading = comment.item_indent.is_some()
                     && ((leading && (prefix.is_empty() || CHECKBOX.is_match(prefix)))
                         || ((at_indent || leading) && ITEM_PREFIX.is_match(prefix)));
                 let multiline = source[range.clone()].contains(['\r', '\n']);
@@ -319,7 +335,8 @@ impl<'a> Markdown<'a> {
                     }
                     // Extra padding inside a comment must not turn its
                     // visible tail into an indented code block.
-                    if let Some(limit) = comment.item_column {
+                    if let Some(indent) = comment.item_indent {
+                        let limit = quote_base(source, cursor) + indent;
                         let start = cursor;
                         let mut col = column(source, cursor);
                         while col < limit {

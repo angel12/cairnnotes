@@ -205,6 +205,14 @@ fn comments_keep_list_continuations() {
 fn list_comments_preserve_content_columns() {
     for (source, depth) in [
         (
+            ">10. x\n>\n>     %%a\n>     %% tail\n>\n>     [[Visible]]\n>\n>     - [ ] Go",
+            1,
+        ),
+        (
+            ">    > - x\n>>\n>>   %% [[Hidden]]\n>>       %%    [[Visible]]\n>>\n>>   - [ ] Go",
+            1,
+        ),
+        (
             "> - - %%note%%\n>\n>       [[Visible]]\n>\n>       - [ ] Go",
             2,
         ),
