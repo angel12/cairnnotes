@@ -118,6 +118,9 @@ fn mixed_literals_keep_only_visible_rename_destinations() {
         "<!--\n\n%%\n-->",
         "<div>\n<script>\n\nconst s = \"%%\";\n</script>\n</div>",
         "<div><script>%%</script></div>",
+        "<script>a</script><style>%%</style>",
+        "<style>a{}</style><script>const s='%%';</script>",
+        "<pre>a</pre> <pre>%%</pre>",
         r#"<div data-x="`"><script>%%</script></div>`"#,
         "<![CDATA[\n\n%%\n]]>",
         "<?test\n\n%%\n?>",
@@ -197,6 +200,9 @@ fn html_lookalikes_cannot_swallow_later_comments() {
 #[test]
 fn raw_html_respects_markdown_containers() {
     for source in [
+        "<div>\n<script>\nconst css = \"<style>\";\n\nconst s = \"%%\";\n</script>\n</div>\n\n%%[[Secret]]%% [[Visible]]",
+        "> <div>\n> <script>\n\n%%[[Secret]]%%\n\nClose </script>. [[Visible]]",
+        "- <div>\n  <script>\n\n%%[[Secret]]%%\n\nClose </script>. [[Visible]]",
         "The <script> tag. %%[[Secret]]%%\n\nWrite `</script>`. [[Visible]]",
         "The <pre> tag. %%[[Secret]]%%\n\n<pre>real</pre>\n\n[[Visible]]",
         "The <script> tag. %%[[Secret]]%%\n\n~~~html\n<script>x</script>\n~~~\nafter %%[[Secret]]%% [[Visible]]",

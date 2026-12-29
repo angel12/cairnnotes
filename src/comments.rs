@@ -1,5 +1,5 @@
 //! Comment discovery and reversible byte offsets for the visible Markdown.
-use pulldown_cmark::{Event, Parser, Tag};
+use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use regex::Regex;
 use std::{borrow::Cow, ops::Range, sync::LazyLock};
 
@@ -27,14 +27,25 @@ fn prose(source: &str) -> Cow<'_, str> {
             }
         }
     };
-    let mut inline = None;
-    let mut nested = None;
+    const RAW: [&str; 4] = ["script", "style", "pre", "textarea"];
+    // Raw text has only one meaningful token: its own end tag. In
+    // particular, a string containing "<style>" is still script text.
+    static CLOSE: LazyLock<[Regex; 4]> =
+        LazyLock::new(|| RAW.map(|name| Regex::new(&format!(r"(?i)</{name}\s*>")).unwrap()));
+    let mut inline: Option<(usize, usize)> = None;
+    let mut nested: Option<(usize, usize)> = None;
     for (event, range) in Parser::new_ext(source, super::structure::options()).into_offset_iter() {
         let block = match event {
             Event::InlineHtml(_) => false,
             Event::Start(Tag::HtmlBlock) => {
                 inline = None;
                 true
+            }
+            Event::Start(Tag::BlockQuote(_) | Tag::Item)
+            | Event::End(TagEnd::BlockQuote(_) | TagEnd::Item) => {
+                inline = None;
+                nested = None;
+                continue;
             }
             Event::Start(Tag::Emphasis | Tag::Strong | Tag::Link { .. } | Tag::Image { .. }) => {
                 continue;
@@ -46,64 +57,49 @@ fn prose(source: &str) -> Cow<'_, str> {
             _ => continue,
         };
         let raw = &source[range.clone()];
-        for hit in HTML.captures_iter(raw) {
+        let mut cursor = 0;
+        while let Some(hit) = HTML.captures_at(raw, cursor) {
             let tag = hit.get(0).unwrap();
             let start = range.start + tag.start();
-            let end = range.start + tag.end();
-            hide(start..end);
+            cursor = tag.end();
+            hide(start..range.start + cursor);
             let Some(name) = hit.get(1).map(|m| m.as_str()) else {
                 continue;
             };
-            let Some(kind) = ["script", "style", "pre", "textarea"]
-                .iter()
-                .position(|s| name.eq_ignore_ascii_case(s))
-            else {
+            let Some(kind) = RAW.iter().position(|s| name.eq_ignore_ascii_case(s)) else {
                 continue;
             };
-            let closing = tag.as_str().starts_with("</");
-            // A raw body nested in a div can straddle a blank line, where
-            // Markdown ends the div block. Require a real HTML closer.
-            if let Some((open, from)) = nested
-                && closing
-                && open == kind
-            {
-                hide(from..end);
-                nested = None;
+            // Match a pending opener only against an actual closing tag,
+            // never a snippet of text in an attribute or a code example.
+            if tag.as_str().starts_with("</") {
+                if let Some((open, from)) = nested.or(inline)
+                    && open == kind
+                {
+                    hide(from..range.start + cursor);
+                    nested = None;
+                    inline = None;
+                }
                 continue;
             }
-            if !closing {
-                // A later element owns its own closer.
-                nested = None;
+            if let Some((open, _)) = nested.or(inline)
+                && open != kind
+            {
+                continue;
             }
-            if block && !closing {
-                if raw[..tag.start()].trim().is_empty() {
-                    // CommonMark owns the block extent, including container
-                    // boundaries for unclosed tags in quotes and lists.
-                    let tail = &source[end..range.end];
-                    let stop = tail
-                        .match_indices("</")
-                        .find_map(|(i, _)| {
-                            let rest = tail[i + 2..].get(name.len()..)?;
-                            (tail[i + 2..i + 2 + name.len()].eq_ignore_ascii_case(name)
-                                && rest.trim_start().starts_with('>'))
-                            .then(|| end + i + 2 + name.len() + rest.find('>').unwrap() + 1)
-                        })
-                        .unwrap_or(range.end);
-                    hide(end..stop);
-                    break;
+            nested = None;
+            if !block {
+                inline = Some((kind, start));
+            } else if let Some(close) = CLOSE[kind].find_at(raw, cursor) {
+                hide(range.start + cursor..range.start + close.end());
+                cursor = close.end();
+            } else {
+                // An unclosed block ends where CommonMark ends it. Only a
+                // nested element needs to look for a later HTML event.
+                hide(range.start + cursor..range.end);
+                if !raw[..tag.start()].trim().is_empty() {
+                    nested = Some((kind, start));
                 }
-                nested = Some((kind, start));
-            } else if !block {
-                if closing {
-                    if let Some((open, from)) = inline
-                        && open == kind
-                    {
-                        hide(from..end);
-                        inline = None;
-                    }
-                } else {
-                    inline = Some((kind, start));
-                }
+                break;
             }
         }
     }
