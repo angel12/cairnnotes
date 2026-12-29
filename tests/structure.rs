@@ -176,6 +176,9 @@ fn quoted_list_keeps_rename_offsets_across_multiline_comments() {
 fn comments_keep_list_continuations() {
     for item in [
         "- %%note%%",
+        "10. %%note%% Parent",
+        "10. %%a%% %%b%%",
+        "10. %%a%% %%b%% Parent",
         "- [ ] %%note%%",
         "- x %%d\n    draft\n    %% tail",
         "> 10. %%draft\n>     [[Secret]]\n>     %%",
@@ -191,7 +194,26 @@ fn comments_keep_list_continuations() {
         let child = tasks.last().unwrap();
         assert_eq!((child.text.as_str(), child.depth), ("Go", 1));
         assert_eq!(child.marker, source.rfind("[ ]").unwrap() as u64);
+        if item.ends_with("Parent") {
+            assert_eq!(note_structure(&source)[0].label, "10. Parent");
+        }
         assert!(!reading_source(&source).contains('\u{a0}'));
+    }
+}
+
+#[test]
+fn list_comments_preserve_content_columns() {
+    for (source, depth) in [
+        (
+            "> - - %%note%%\n>\n>       [[Visible]]\n>\n>       - [ ] Go",
+            2,
+        ),
+        ("- x %%draft\n\n  %%     [[Visible]]\n\n  - [ ] Go", 1),
+    ] {
+        let links = index_note(source).links;
+        assert_eq!(links.len(), 1, "{source}");
+        assert_eq!(links[0].destination, source.find("Visible").unwrap() as u64);
+        assert_eq!(note_tasks(source)[0].depth, depth);
     }
 }
 

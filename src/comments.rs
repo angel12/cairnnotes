@@ -233,8 +233,8 @@ impl<'a> Markdown<'a> {
     }
 
     fn build(source: &'a str, parsing: bool) -> Self {
-        static EMPTY_ITEM: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"^[ >\t]*(?:[-+*]|[0-9]{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?$").unwrap()
+        static ITEM_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"^(?:[ >\t]*(?:[-+*]|[0-9]{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?)+$").unwrap()
         });
         let comments = comments(source);
         let mut gaps = Vec::new();
@@ -243,20 +243,21 @@ impl<'a> Markdown<'a> {
         } else {
             let mut out = String::with_capacity(source.len());
             let mut cursor = 0;
+            let mut leading = false;
             for comment in &comments {
                 let range = &comment.range;
-                out.push_str(&source[cursor..range.start]);
+                let before = &source[cursor..range.start];
+                out.push_str(before);
                 cursor = range.start;
-                // CommonMark ends an empty list item at a blank line. Use
-                // the two bytes of the opener as parser-only whitespace.
-                if parsing
-                    && comment.in_item
-                    && (source[range.clone()].contains(['\r', '\n'])
-                        || source[range.end..]
-                            .trim_start_matches([' ', '\t'])
-                            .starts_with(['\r', '\n']))
-                    && EMPTY_ITEM.is_match(out.rsplit(['\r', '\n']).next().unwrap())
-                {
+                // Consecutive comments can share one list prefix.
+                leading = comment.in_item
+                    && ((leading && before.is_empty())
+                        || ITEM_PREFIX.is_match(before.rsplit(['\r', '\n']).next().unwrap()));
+                let multiline = source[range.clone()].contains(['\r', '\n']);
+                let tail = source[range.end..].trim_start_matches([' ', '\t']);
+                // CommonMark closes empty items at a blank line. Keep a
+                // parser-only placeholder when no visible title follows.
+                if parsing && leading && (multiline || tail.starts_with(['\r', '\n'])) {
                     out.push('\u{a0}');
                     cursor += 2;
                 }
@@ -285,8 +286,14 @@ impl<'a> Markdown<'a> {
                         cursor = end;
                     }
                 }
-                gaps.push((out.len(), range.end - out.len()));
-                cursor = range.end;
+                // The marker already has its list indentation. Joining it
+                // to spaces after the comment would shift the content column.
+                cursor = if leading || (comment.in_item && multiline) {
+                    source.len() - tail.len()
+                } else {
+                    range.end
+                };
+                gaps.push((out.len(), cursor - out.len()));
             }
             out.push_str(&source[cursor..]);
             Cow::Owned(out)
