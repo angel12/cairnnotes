@@ -234,7 +234,7 @@ struct VaultIndex {
   }
 
   init() {}
-  init(_ disk: VaultDisk, recoverDrafts: Bool = true) throws {
+  init(_ disk: VaultDisk, recoverDrafts: Bool = true, reusing prior: VaultIndex? = nil) throws {
     drawingDisk = disk
     if recoverDrafts { disk.finishMove(warnings: &warnings) }
     let unreadable = readDrafts(disk, recoverDrafts: recoverDrafts)
@@ -275,13 +275,16 @@ struct VaultIndex {
     for start in stride(from: 0, to: notes.count, by: 64) {
       try Task.checkCancellation()
       let end = min(start + 64, notes.count)
-      let batch = OSAllocatedUnfairLock(initialState: [Int: (String, NoteIndex)]())
+      let batch = OSAllocatedUnfairLock(initialState: [Int: (String, NoteIndex?)]())
       DispatchQueue.concurrentPerform(iterations: workers) { worker in
         for i in stride(from: start + worker, to: end, by: workers) {
           autoreleasepool {
             guard let bytes = try? disk.file(notes[i]).read(),
               let body = String(data: bytes, encoding: .utf8) else { return }
-            let metadata = indexNote(source: body)
+            // Reuse parsing only after a fresh read. Resolve links again
+            // because a move or removal can change any target.
+            let same = prior?.text[notes[i]]?.utf8.elementsEqual(bytes) == true
+            let metadata = same ? nil : indexNote(source: body)
             batch.withLock { $0[i] = (body, metadata) }
           }
         }
@@ -289,7 +292,15 @@ struct VaultIndex {
       let loaded = batch.withLock { $0 }
       for i in start..<end {
         if let (body, metadata) = loaded[i] {
-          recordNote(path: notes[i], body: body, metadata: metadata)
+          let path = notes[i]
+          if let prior, metadata == nil, let parsed = prior.links[path] {
+            text[path] = body
+            tags[path] = prior.tags[path]
+            tasks[path] = prior.tasks[path]
+            recordLinks(parsed, path: path)
+          } else {
+            recordNote(path: path, body: body, metadata: metadata ?? indexNote(source: body))
+          }
         } else {
           warnings.append("Unavailable or non-UTF-8 note · " + notes[i])
         }

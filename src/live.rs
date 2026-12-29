@@ -1,5 +1,5 @@
 //! Each room starts with the same installed snapshot. Only the seed uses a
-//! fixed actor ID. Every subsequent edit uses an independent Yrs actor.
+//! fixed actor ID. Each live writer owns an independent Yrs actor.
 use super::{Failure, Replica, apply, guarded, restore, snapshot};
 use yrs::{
     Assoc, Doc, IndexedSequence, OffsetKind, Options, ReadTxn, StickyIndex, Text, Transact,

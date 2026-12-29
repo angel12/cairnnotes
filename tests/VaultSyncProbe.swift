@@ -56,6 +56,25 @@ import Foundation
     let engine = try await VaultSync.connect(
       root: root.appending(path: "Vault"), scope: args.count > 3 ? args[3] : "", pair: pair,
       storage: root.appending(path: "State"))
+    if action == "poll-edit" {
+      let url = root.appending(path: "Vault/Attachment.bin")
+      let fm = FileManager.default
+      let stamp = try fm.attributesOfItem(atPath: url.path)[.modificationDate] as! Date
+      for _ in 0..<2 {
+        let idle = try await engine.preview(automatic: true)
+        precondition(idle.plan.changes.isEmpty)
+      }
+      var bytes = try Data(contentsOf: url)
+      bytes[bytes.count - 1] ^= 1
+      try bytes.write(to: url)
+      try fm.setAttributes([.modificationDate: stamp], ofItemAtPath: url.path)
+      let edit = try await engine.preview(automatic: true)
+      precondition(edit.plan.uploads && edit.plan.changes.count == 1)
+      try await engine.apply(edit.plan)
+      let next = try await engine.preview(automatic: true)
+      precondition(next.plan.changes.isEmpty && next.plan.parent == edit.plan.target)
+      return
+    }
     if action == "retire" || action == "socket-watch" {
       guard let (version, file, state) = try await engine.liveBase(path: "Plan.md") else {
         fatalError("Missing installed baseline")

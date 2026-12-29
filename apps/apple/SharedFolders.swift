@@ -169,7 +169,7 @@ extension Library {
         }
         guard Self.pollingVaults.insert(account).inserted else { continue }
         defer { Self.pollingVaults.remove(account) }
-        let entries = try SavedPair.polled(vault).filter { $0.live == true && $0.pendingToken == nil }
+        let entries = try await SavedPair.polled(vault).filter { $0.live == true && $0.pendingToken == nil }
         engines = engines.filter { entries.contains($0.value.0) }
         let folders = Set(entries.map(\.folder))
         automaticSyncResults = automaticSyncResults.filter { folders.contains($0.key) }
@@ -200,8 +200,9 @@ extension Library {
               engines[entry.pair.share] = (entry, client)
             }
             let preview = try await client.preview(coedit: entry.coedit == true, automatic: true)
+            let connections = try await SavedPair.polled(vault)
             guard allowed(), canSync(vault), current == revision, generation == syncGeneration,
-              try SavedPair.polled(vault).contains(entry)
+              connections.contains(entry)
             else {
               issues.append("Sync paused")
               break
@@ -361,14 +362,21 @@ extension SavedPair {
   /// Polling checks connections twice per share every few seconds. Every change
   /// made in this app goes through `store`, which replaces `generation`, so reuse
   /// the last Keychain read until then, and re-read at least once a minute (#121).
-  @MainActor static func polled(_ root: URL) throws -> [SavedPair] {
+  @MainActor static func polled(_ root: URL) async throws -> [SavedPair] {
     let account = try SyncIdentity.account(root)
     if let cached = polledEntries[account], cached.generation == generation,
       cached.read.duration(to: .now) < .seconds(60)
     {
       return cached.entries
     }
-    let entries = try read(root)
+    let before = generation
+    let entries = try await Task.detached(priority: .utility) {
+      try saved(account: account)
+    }.value
+    guard before == generation, try SyncIdentity.account(root) == account else {
+      throw SyncFault.busy
+    }
+    try updateScopes(root, entries)
     polledEntries[account] = (generation, .now, entries)
     return entries
   }

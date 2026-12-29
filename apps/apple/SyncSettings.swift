@@ -56,7 +56,7 @@ struct SavedPair: Codable, Equatable, Sendable {
     return entries
   }
 
-  @MainActor static func saved(account: String) throws -> [SavedPair] {
+  static func saved(account: String) throws -> [SavedPair] {
     var attributes = query(account: account)
     attributes[kSecReturnData as String] = true
     var value: CFTypeRef?
@@ -89,7 +89,7 @@ struct SavedPair: Codable, Equatable, Sendable {
     linkKey(path: root.appending(path: folder).resolvingSymlinksInPath().standardizedFileURL.path)
   }
 
-  private static func updateScopes(_ root: URL, _ entries: [Self], commit: Bool = true) throws {
+  static func updateScopes(_ root: URL, _ entries: [Self], commit: Bool = true) throws {
     let prior = try readScopes()
     let account = try SyncIdentity.account(root)
     var scopes = prior.filter { $0.key != account && !$0.key.hasPrefix(account + "/") }

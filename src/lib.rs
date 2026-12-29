@@ -125,6 +125,57 @@ pub struct Replica {
     pub name: String,
 }
 
+/// A single live editing session owns its Yrs identity. Never persist it or
+/// share it between windows: two branches must not allocate the same clock.
+#[derive(Default, uniffi::Object)]
+pub struct LiveWriter {
+    last: std::sync::Mutex<Option<(yrs::block::ClientID, u32)>>,
+}
+
+#[uniffi::export]
+impl LiveWriter {
+    #[uniffi::constructor]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Continue this writer only if its previous inserts are still present.
+    /// A failed local save, rollback or fork needs a fresh identity.
+    ///
+    /// # Errors
+    /// Rejects invalid Yrs state and unrepresentable edits.
+    pub fn write(&self, state: &[u8], body: &str) -> Result<Replica, Failure> {
+        let mut last = self
+            .last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guarded(|| {
+            let doc = if let Some((client, clock)) = last.take() {
+                let prior = Doc::with_options(Options {
+                    offset_kind: OffsetKind::Bytes,
+                    ..Options::with_client_id(client)
+                });
+                if !state.is_empty() {
+                    apply(&prior, state)?;
+                }
+                let current = prior.transact().state_vector().get(&client);
+                if current == clock {
+                    prior
+                } else {
+                    restore(state)?
+                }
+            } else {
+                restore(state)?
+            };
+            let id = doc.client_id();
+            apply_edit(&doc, body, "")?;
+            let replica = snapshot(&doc);
+            *last = Some((id, doc.transact().state_vector().get(&id)));
+            Ok(replica)
+        })
+    }
+}
+
 /// Text offsets are UTF-8 byte counts, matching the lengths `edit` computes
 /// from Rust strings. Stated explicitly so a change to the yrs default cannot
 /// silently corrupt bodies containing multibyte characters.
@@ -386,6 +437,31 @@ pub fn merge_markdown(base: &str, local: &str, remote: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_writer_bounds_clients_and_forks_safely() {
+        let writer = LiveWriter::new();
+        let seed = live_seed("seed");
+        let mut state = seed.clone();
+        for _ in 0..500 {
+            state = writer.write(&state.bytes, &(state.body + "x")).unwrap();
+        }
+        assert_eq!(
+            restore(&state.bytes)
+                .unwrap()
+                .transact()
+                .state_vector()
+                .len(),
+            2
+        );
+        let fork = writer.write(&seed.bytes, "branch seed").unwrap();
+        let peer = LiveWriter::new().write(&seed.bytes, "seed!").unwrap();
+        let both = merge(&state.bytes, &fork.bytes).unwrap();
+        let all = merge(&both.bytes, &peer.bytes).unwrap();
+        assert!(all.body.contains("branch seed"));
+        assert_eq!(all.body.matches('x').count(), 500);
+        assert!(all.body.contains('!'));
+    }
 
     fn fixed(state: &[u8], client: u64) -> Doc {
         let doc = Doc::with_options(Options {

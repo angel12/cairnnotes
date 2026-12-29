@@ -32,6 +32,8 @@ struct SyncArchive: Sendable {
   }
 
   private var cache = Index()
+  // Memory only, scoped to this archive. Never retain file or replica bytes.
+  private var pollManifest: (id: UUID, entries: [Entry])?
   private var indexed = 0
   var history: [SyncVersion] { cache.history }
   var snapshotOperations: [UUID: String] { cache.snapshotOperations }
@@ -104,6 +106,7 @@ struct SyncArchive: Sendable {
       else { throw SyncFault.historyChanged }
       cache.snapshotOperations[version.id] = operation
       cache.history.append(version)
+      pollManifest = nil
     default: throw SyncFault.invalidResponse
     }
     indexed += 1
@@ -148,7 +151,28 @@ struct SyncArchive: Sendable {
     guard let version = history.first(where: { $0.id == id }) else {
       throw SyncFault.historyChanged
     }
-    let entries = try await manifest(version)
+    return try await materialize(manifest(version), matching: path, local: local)
+  }
+
+  /// Only for automatic checks whose installed baseline is still the head.
+  /// Manual previews, restores and recovery always read the persisted manifest.
+  mutating func pollFiles(local: [String: Data]) async throws -> [SyncRevision] {
+    guard let head = history.last else { throw SyncFault.historyChanged }
+    if let saved = pollManifest, saved.id == head.id {
+      return try await materialize(saved.entries, matching: nil, local: local)
+    }
+    let bytes = try await read(head.manifest)
+    let entries = try JSONDecoder().decode([Entry].self, from: bytes)
+    let files = try await materialize(entries, matching: nil, local: local)
+    if bytes.count <= 4 * 1024 * 1024 {
+      pollManifest = (head.id, entries)
+    }
+    return files
+  }
+
+  private func materialize(_ entries: [Entry], matching path: String?, local: [String: Data])
+    async throws -> [SyncRevision]
+  {
     var result: [SyncRevision] = []
     var ids = Set<UUID>()
     var names = Set<String>()
