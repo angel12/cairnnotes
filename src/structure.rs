@@ -44,14 +44,43 @@ pub(crate) fn comments(source: &str) -> Vec<Range<usize>> {
             Event::Start(Tag::HtmlBlock)
                 if opening.is_some() && source[range.clone()].contains("%%") =>
             {
-                // A block HTML event swallows surrounding prose. Reparse as a
-                // single paragraph so tags (including multiline attributes)
-                // and backtick spans remain literal. Preserve byte offsets.
+                let raw = &source[range.clone()];
+                // Raw HTML bodies are literal. For ordinary block tags only,
+                // start inline and retain line breaks so fences still parse.
+                let is_raw = |line: &str| {
+                    let name = line
+                        .trim_start()
+                        .trim_start_matches('<')
+                        .split([' ', '\t', '\r', '\n', '>'])
+                        .next()
+                        .unwrap_or_default();
+                    ["script", "pre", "style", "textarea"]
+                        .iter()
+                        .any(|tag| name.eq_ignore_ascii_case(tag))
+                };
+                if is_raw(raw) {
+                    continue;
+                }
                 let mut paragraph = String::from("x ");
-                let prefix = paragraph.len();
-                paragraph.push_str(&source[range.clone()].replace(['\r', '\n'], " "));
+                // Keep subsequent tags in the paragraph as well. Joining only
+                // tag lines preserves fence boundaries and source offsets.
+                for line in raw.split_inclusive('\n') {
+                    if line.trim_start().starts_with('<') && !is_raw(line) {
+                        let end = paragraph.len();
+                        let start = paragraph.trim_end_matches(['\r', '\n']).len();
+                        paragraph.replace_range(start.., &" ".repeat(end - start));
+                    }
+                    paragraph.push_str(line);
+                }
+                let prefix = 2;
                 for (part, bytes) in Parser::new(&paragraph).into_offset_iter() {
-                    if matches!(part, Event::Text(_)) && bytes.end > prefix {
+                    if let Event::Start(Tag::CodeBlock(_)) = part {
+                        literal_end = range.start + bytes.end - prefix;
+                    }
+                    if matches!(part, Event::Text(_))
+                        && bytes.end > prefix
+                        && range.start + bytes.start.saturating_sub(prefix) >= literal_end
+                    {
                         scan(
                             range.start + bytes.start.saturating_sub(prefix)
                                 ..range.start + (bytes.end - prefix),
@@ -89,8 +118,19 @@ pub(crate) fn mask<'a>(source: &'a str, ranges: &[Range<usize>]) -> Cow<'a, str>
             let line = source[r.clone()]
                 .rfind('\n')
                 .map_or(r.start, |i| r.start + i + 1);
-            bytes[line] = b'x';
-            bytes[r.end - 1] = b'x';
+            // Delimiter flanking depends on the visible neighbour.
+            let before = source[..line].chars().next_back();
+            let after = source[r.end..].chars().next();
+            bytes[line] = match after {
+                Some(c) if c.is_alphanumeric() => b'x',
+                Some(c) if c.is_whitespace() && matches!(before, Some('*' | '_')) => b' ',
+                _ => b'%',
+            };
+            bytes[r.end - 1] = if before.is_some_and(char::is_alphanumeric) {
+                b'x'
+            } else {
+                b'%'
+            };
         }
     }
     Cow::Owned(String::from_utf8(bytes).expect("only complete characters replaced"))

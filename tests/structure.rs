@@ -84,25 +84,26 @@ fn comments_do_not_supply_label_text_or_end_in_attributes() {
     let html = "%%\n<div title=\"%%\">draft</div>\n\n[[Hidden]]\n\n%%\n\n[[Visible]]";
     assert_eq!(reading_source(html).trim(), "[[Visible]]");
     assert_eq!(index_note(html).links.len(), 1);
-    let next = "%%\n<div>draft</div>\n%%\nVisible %%secret [[X]]%%";
-    assert_eq!(reading_source(next).trim(), "Visible");
-    assert!(index_note(next).links.is_empty());
 }
 
 #[test]
 fn html_comments_pair_in_prose_only() {
     for source in [
+        "%%\n<script>const s = \"%%\";</script>\n[[Hidden]]\n%%\n\n[[Visible]]",
         "%%\n<div title=\"\n%%\n\">draft</div>\n\n[[Hidden]]\n\n%%\n\n[[Visible]]",
         "%%\n<div>draft</div>\n%%\n[[Visible]] %%secret `%%` [[Hidden]]%%",
         "%%\n<div>draft</div>\nold [[Hidden]] #secret %%\n\n[[Visible]]",
         "%%\n<div>draft</div> %%\n\n[[Visible]]\n\n%% later [[Hidden]] %%",
-        "%%\n<div>draft</div>\n%% [[Visible]]",
+        "%%\n<div>\ndraft\n</div>\n%% [[Visible]]",
     ] {
         assert_eq!(reading_source(source).trim(), "[[Visible]]", "{source}");
         let index = index_note(source);
         assert_eq!(index.links.len(), 1, "{source}");
         assert_eq!(index.links[0].target, "Visible", "{source}");
     }
+    let fenced = "%%\n<div>draft</div>\n%%\n~~~\n%%\n~~~\n[[Visible]]\n\n%% secret %%";
+    assert_eq!(index_note(fenced).links[0].target, "Visible");
+    assert!(reading_source(fenced).contains("~~~\n%%\n~~~\n[[Visible]]"));
     assert!(
         markdown_spans("a*%%note%%b*c")
             .iter()
