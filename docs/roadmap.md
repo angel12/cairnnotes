@@ -2,6 +2,8 @@
 
 ## Current status
 
+The [Obsidian compatibility audit](obsidian-parity.md) compares all 29 core plugin workflows and separates preservation, display and editing. Phase 8E automated checks passed. [Physical devices, authenticated production sync, off-host recovery and the week of daily use](phase-8e.md#remaining-device-checks) remain open. [Phase 9A](phase-9a.md) adds find and replace, outline navigation, folding, comments and footnotes. Phase 9B focuses on structured editing.
+
 Phase 1 is complete for the local alpha on macOS and the iPhone and iPad simulators. The [user guide](../README.md) lists supported operations and limits. The local recovery probe kills a writer after checkpointing, recovers its draft, moves and restores a linked note, and verifies the pasted image hash. Obsidian 1.13.7 indexed the updated links and preserved all nine content files. The paired tests separately verify the sample sync experiment.
 
 Phase 2 adds [manual private sync](private-sync.md) for whole vaults and selected folders. The alpha covers device credentials, encrypted snapshots, pending changes, conflict copies, interrupted transfers and restore. Physical-device validation, live cloud-provider checks, spoken dictation and VoiceOver testing remain open. Local search uses an in-memory index with foreground checks for external changes and a manual refresh fallback.
@@ -44,23 +46,21 @@ Track three promises independently for every format. Can we **preserve** it unto
 | 8D · [Server reliability and storage limits](operations.md#storage-quotas) | Bound combined payload growth, monitor capacity and keep sync available during maintenance | Verify quota enforcement across shares, rollback, restore, backup under load and device access changes |
 | 8E · [Production readiness](phase-8e.md) | Upgrade a paired server and keep using an existing vault across Apple devices | Rehearse rollback, compare restored data, verify background and offline sync on physical devices and complete a week of daily use |
 
-After the local alpha, run the core tests on Windows and Linux and build a Kotlin binding smoke test. Choose desktop shells after measuring editor portability. Avoid tying the other clients to Apple services.
+## Phase 9 milestones
 
-## Compatibility backlog
+These are priorities from the [audit and acceptance plan](obsidian-parity.md#proposed-phase-9-delivery-plan). They do not close earlier release checks.
 
-| Area | First useful behavior | Further parity work |
+| Phase | Deliver first | Evidence required |
 | --- | --- | --- |
-| Vault | Plain Markdown and attachments, external edits, multiple vaults, preserve hidden settings | Read selected Obsidian preferences with consent, configurable attachment locations, excluded paths, file recovery |
-| Editor | Source and reading views, headings, lists, tasks, code, quotes, tables, undo, find and replace | Live Preview, folding, multi-cursor, Vim mode, callouts, comments, footnotes, math, diagrams and HTML with safe rendering |
-| Connections | Wikilinks, Markdown links, aliases, heading and block targets, image embeds, backlinks, rename preview | Transclusion with cycle detection, outgoing and unlinked mentions, local and global graphs |
-| Organization | Quick switcher, full-text search, tags, preserve YAML frontmatter | Typed property editor, nested tags, search operators and embedded queries, bookmarks, outline and history |
-| Workspace | Command palette, shortcuts, tabs, Mac split panes, iPhone navigation stack, iPad sidebar and keyboard | Saved layouts, pop-out windows, personalized toolbars, themes, accessibility and shortcut customization |
-| Capture | Create note from selection or share sheet, attach files and open PDFs | Daily notes, templates, unique note creator, audio, PDF annotations and deep links |
-| Structured files | Preserve .canvas and .base byte-for-byte and warn on unsupported edits | [JSON Canvas](https://jsoncanvas.org/) viewer then editor, [Bases](https://help.obsidian.md/bases) views, filters and formulas with round-trip tests |
-| Extensions | Retain plugin data, fenced blocks, snippets and theme files without execution | Prioritize actual workflow gaps. Evaluate an extension API separately from compatibility with third-party Obsidian JavaScript |
-| Other services | Local history and Cairn sync | Evaluate publishing, slides, web viewer and import/export independently. No dependency on Obsidian hosted services |
+| 9A · Long notes | Find and replace, heading outline, editable heading and list folds, comments and footnotes | Search unsaved text, undo batch replacements once, preserve caret and file bytes through folding, compare parser edge cases |
+| 9B · Structured editing | Safe table cell edits, property lists, template merging and richer Markdown rendering | Compare changed ranges and rendered results in both apps. Reject clipped tables and preserve unknown YAML |
+| 9C · Navigation | Aliases, mentions, link updates, tag browser, search operators and pane history | Compare destinations and search results on a shared vault. Keep links and navigation valid after moves |
+| 9D · Migration | Vault report, selected preferences, attachment placement, PDFs, Canvas and Bases | Verify a zero-write opening, then round-trip targeted edits and reject unsafe rewrites |
+| 9E · Advanced workflows | Shortcut and mobile controls, selection counts, note composition, multi-cursor and Vim evaluation | Check keyboard, touch, assistive technology, undo, interruption, offline and live edits |
 
-## First engineering iteration
+Run the shared core tests on Windows and Linux and build a Kotlin binding smoke test before selecting additional client shells. Measure editor portability separately. Keep community plugin execution, publishing, slides and embedded browsing as separate decisions. Preserve plugin files without running vault code.
+
+## Original engineering baseline
 
 1. Create a synthetic vault with duplicate basenames, mixed link styles, relative URLs, nested tags, YAML comments, unknown plugin syntax, Unicode filenames, CRLF, a Canvas, a Base and binary attachments. Record hashes and expected link destinations in a test directory outside the vault.
 2. Build a read-only Rust scanner and Swift file-access adapter. Open the same fixture on Mac, iPhone and iPad. Test permission loss, cloud placeholders and relaunch. A scan must change zero bytes.

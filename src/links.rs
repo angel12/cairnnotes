@@ -58,7 +58,9 @@ fn parse_note(source: &str, collect_search: bool) -> NoteIndex {
     let mut tags = std::collections::BTreeSet::new();
     let mut open: Vec<OpenLink> = Vec::new();
     let mut found = Vec::new();
-    for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
+    let doc = crate::comments::Markdown::new(source);
+    let visible = doc.text.as_ref();
+    for (event, range) in Parser::new_ext(visible, options).into_offset_iter() {
         // Everything inside a link's text extends it; its own end event does not.
         if let Some(link) = open.last_mut()
             && !matches!(event, Event::End(TagEnd::Link | TagEnd::Image))
@@ -68,6 +70,13 @@ fn parse_note(source: &str, collect_search: bool) -> NoteIndex {
         match event {
             Event::Start(Tag::CodeBlock(_) | Tag::MetadataBlock(_)) => literal_end = range.end,
             Event::TaskListMarker(done) => {
+                if doc
+                    .original(crate::markdown::task_marker(visible, range))
+                    .len()
+                    != 3
+                {
+                    continue;
+                }
                 if done {
                     result.has_done_tasks = true;
                 } else {
@@ -75,13 +84,13 @@ fn parse_note(source: &str, collect_search: bool) -> NoteIndex {
                 }
             }
             Event::Text(_) if collect_search && range.start >= literal_end => {
-                for (offset, _) in source[range.clone()].match_indices('#') {
+                for (offset, _) in visible[range.clone()].match_indices('#') {
                     let pos = range.start + offset;
-                    if pos != 0 && !source[..pos].ends_with(char::is_whitespace) {
+                    if pos != 0 && !visible[..pos].ends_with(char::is_whitespace) {
                         continue;
                     }
                     // Markdown can split a tag at an underscore, so read through the full name.
-                    let tail = &source[pos + 1..];
+                    let tail = &visible[pos + 1..];
                     let tag = tail
                         .split(|c: char| !c.is_alphanumeric() && !"_-/".contains(c))
                         .next()
@@ -106,7 +115,14 @@ fn parse_note(source: &str, collect_search: bool) -> NoteIndex {
                 if let Some(parent) = open.last_mut() {
                     parent.text_end = parent.text_end.max(link.range.end);
                 }
-                found.extend(locate(source, link));
+                // A comment in the label leaves the visible destination editable.
+                if let Some(mut found_link) = locate(visible, link)
+                    && !doc.touches_gap(&found_link.destination)
+                {
+                    found_link.destination = doc.original(found_link.destination);
+                    found_link.range = doc.original(found_link.range);
+                    found.push(found_link);
+                }
             }
             _ => {}
         }

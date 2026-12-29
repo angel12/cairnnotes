@@ -34,7 +34,9 @@ pub fn note_tasks(source: &str) -> Vec<NoteTask> {
     let mut current: Option<NoteTask> = None;
     let mut depth = 0u32;
     let (mut cursor, mut units) = (0, 0);
-    for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
+    let doc = crate::comments::Markdown::new(source);
+    let visible = doc.text.as_ref();
+    for (event, range) in Parser::new_ext(visible, options).into_offset_iter() {
         // Any block boundary ends the item's own text; inline tags do not.
         let boundary = match &event {
             Event::Start(tag) => !is_inline(&tag.to_end()),
@@ -54,13 +56,20 @@ pub fn note_tasks(source: &str) -> Vec<NoteTask> {
             }
             Event::End(TagEnd::Heading(_)) => {
                 in_heading = false;
+                if !doc.comments.is_empty() {
+                    heading = heading.trim().to_owned();
+                }
                 if let Some((end, _)) = heading.char_indices().nth(MAX_HEADING) {
                     heading.truncate(end);
                 }
             }
             Event::TaskListMarker(checked) => {
                 // Markers arrive in document order, so count only the gap.
-                let start = task_marker(source, range).start;
+                let marker = doc.original(task_marker(visible, range));
+                if marker.len() != 3 {
+                    continue;
+                }
+                let start = marker.start;
                 units += source[cursor..start].encode_utf16().count() as u64;
                 cursor = start;
                 current = Some(NoteTask {
@@ -72,6 +81,11 @@ pub fn note_tasks(source: &str) -> Vec<NoteTask> {
                 });
             }
             Event::Text(text) | Event::Code(text) => {
+                let text = if !doc.comments.is_empty() && text.as_ref() == &visible[range.clone()] {
+                    doc.label(range)
+                } else {
+                    std::borrow::Cow::Borrowed(text.as_ref())
+                };
                 if let Some(task) = current.as_mut() {
                     task.text.push_str(&text);
                 } else if in_heading {

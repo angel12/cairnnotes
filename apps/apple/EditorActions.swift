@@ -121,15 +121,20 @@ extension EditorSession {
   }
   func reveal(_ fragment: String, in text: String) {
     let name = fragment.removingPercentEncoding ?? fragment
+    if !name.hasPrefix("^") {
+      if let heading = noteStructure(source: text).first(where: {
+        $0.kind == .heading && $0.label.caseInsensitiveCompare(name) == .orderedSame
+      }) {
+        reveal(NSRange(location: Int(heading.start), length: Int(heading.body - heading.start)))
+      }
+      return
+    }
     let ns = text as NSString
     var result: NSRange?
     ns.enumerateSubstrings(in: NSRange(location: 0, length: ns.length), options: .byLines) {
       line, range, _, stop in
       guard let line else { return }
-      let title = line.drop(while: { $0 == "#" }).trimmingCharacters(in: .whitespaces)
-      if (line.hasPrefix("#") && title.caseInsensitiveCompare(name) == .orderedSame)
-        || (name.hasPrefix("^") && line.hasSuffix(name))
-      {
+      if line.hasSuffix(name) {
         result = range
         stop.pointee = true
       }
@@ -138,6 +143,7 @@ extension EditorSession {
   }
   func reveal(_ target: NSRange) {
     let result = Self.clamp(target, to: liveLength)
+    expandFolds(at: result)
     #if os(macOS)
       view.setSelectedRange(result)
     #else

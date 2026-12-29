@@ -24,6 +24,7 @@ enum ReadingBlock: Equatable {
   }
 
   static func parse(_ source: String, path: String, index: VaultIndex) -> [Self] {
+    let source = source.contains("%%") ? readingSource(source: source) : source
     let lines = source.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(
       String.init)
     var blocks = [Self]()
