@@ -192,6 +192,7 @@ struct NoteView: View {
     .onAppear {
       if original == nil { read() }
       recorder.observe(disk, path: path)
+      editor.noteURL = url
       library.composer = editor
       editor.view.pasteImage = paste
       editor.view.activate = activate
@@ -219,6 +220,7 @@ struct NoteView: View {
       library.noteSheetOpen = false
       flushAutosave()
       if library.composer === editor { library.composer = nil }
+      editor.noteURL = nil
       editor.view.pasteImage = nil
       editor.view.activate = nil
     }
@@ -792,11 +794,10 @@ struct NoteView: View {
         guard library.root == root else { return }
         library.index.addAsset(
           ((path as NSString).deletingLastPathComponent as NSString).appendingPathComponent(name))
-        guard library.selection == path, library.editorRevision == revision, !library.locked else {
+        guard library.insertPastedImage(embed, at: path, revision: revision) else {
           status = "Image saved as " + name
           return
         }
-        editor.insert(embed)
       } catch { status = error.localizedDescription }
     }
   }
@@ -1004,5 +1005,18 @@ extension View {
     #else
       self
     #endif
+  }
+}
+
+extension Library {
+  // An image can finish writing after a tab round trip. The original editor
+  // may be detached, or selection may have changed ahead of SwiftUI's views.
+  func insertPastedImage(_ embed: String, at path: String, revision: UUID) -> Bool {
+    guard let root, selection == path, editorRevision == revision, !locked,
+      let composer, composer.noteURL == root.appending(path: path),
+      composer.view.isEditable, !composer.liveComposing
+    else { return false }
+    composer.insert(embed)
+    return true
   }
 }

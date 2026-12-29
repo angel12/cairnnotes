@@ -10,6 +10,37 @@ import XCTest
 #endif
 
 final class NativeTests: XCTestCase {
+  @MainActor func testImagePasteAfterTabRoundTrip() throws {
+    let disk = try temporaryVault()
+    let library = Library()
+    library.root = disk.root
+    let path = "A.md"
+    let revision = library.editorRevision
+    let embed = "![[Image.png]]"
+    func show(_ path: String) -> EditorSession {
+      library.navigate(path)
+      let editor = EditorSession()
+      editor.noteURL = disk.root.appending(path: path)
+      editor.view.isEditable = true
+      library.composer = editor
+      return editor
+    }
+    let detached = show(path)
+    let other = show("B.md")
+    XCTAssertFalse(library.insertPastedImage(embed, at: path, revision: revision))
+    library.navigate(path)
+    XCTAssertFalse(library.insertPastedImage(embed, at: path, revision: revision))
+    let reopened = show(path)
+    XCTAssertFalse(library.insertPastedImage(embed, at: path, revision: UUID()))
+    reopened.view.isEditable = false
+    XCTAssertFalse(library.insertPastedImage(embed, at: path, revision: revision))
+    reopened.view.isEditable = true
+    XCTAssertTrue(library.insertPastedImage(embed, at: path, revision: revision))
+    XCTAssertEqual(reopened.liveText, embed)
+    XCTAssertEqual(detached.liveText, "")
+    XCTAssertEqual(other.liveText, "")
+  }
+
   @MainActor func testFirstWordSurvivesStaleRedraw() async throws {
     let session = EditorSession()
     var model = ""

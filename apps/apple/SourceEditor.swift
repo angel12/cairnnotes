@@ -10,6 +10,7 @@ import SwiftUI
     #endif
     return view
   }()
+  var noteURL: URL?
   let presentation = MarkdownPresentation()
   var mode = EditorMode.formatted
   private var pendingStyle: Task<Void, Never>?
