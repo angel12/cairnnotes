@@ -469,7 +469,7 @@ final class VaultTests: XCTestCase {
     var model = try Properties(header + "🏔️ body\r\n")
     XCTAssertEqual(model.length, header.utf16.count)
     XCTAssertEqual(try model.rendered(), header)
-    XCTAssertEqual(model.fields.map(\.kind), [.list, .number, .checkbox, .date])
+    XCTAssertEqual(model.fields.map(\.kind), [.tags, .number, .checkbox, .date])
     model.fields[1].value = "42"
     XCTAssertEqual(
       try model.rendered(), header.replacingOccurrences(of: "count: 2", with: "count: 42"))
@@ -501,6 +501,23 @@ final class VaultTests: XCTestCase {
       "---\nstate: null\nvalues: [true, 1]\nproject: \"next\"\t# audit\ntitle: \"C # D\"  # keep\n---\n"
     )
     XCTAssertEqual(try Properties(result).rendered(), result)
+  }
+
+  func testListEditsPreserveSurvivingItems() throws {
+    let nested = "---\nitems:\n  - - inner\n  - outer\n---\n"
+    XCTAssertThrowsError(try Properties(nested))
+    XCTAssertThrowsError(
+      try Properties.insertion(
+        template: nested, source: "", selection: .init(location: 0, length: 0)))
+    var form = try Properties(
+      "---\nyears:\n  - 2023\n  - 2024  # current\ntags: [\"🌲\", \"camp\"]\n---\n")
+    form.fields[0].value = "2024"
+    form.fields[1].value = "🌲, peak"
+    let updated = try form.rendered()
+    XCTAssertEqual(updated, "---\nyears:\n  - 2024  # current\ntags: [\"🌲\",\"peak\"]\n---\n")
+    XCTAssertEqual(try Properties(updated).fields[1].kind, .tags)
+    form.fields[0].value = "2023"
+    XCTAssertThrowsError(try form.rendered())
   }
 
   func testUnsafePropertyEdits() throws {

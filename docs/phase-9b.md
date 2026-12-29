@@ -21,7 +21,7 @@ when: 2026-01-02T09:30
 ---
 ```
 
-Changing a field keeps the order, comments and raw spelling of untouched rows. Block items retain their comments by position. Removing a trailing item with a comment requires Source. Use Source for nested mappings, multiline scalars, complex quoting or list values containing commas. Unsupported headers stop the form or merge before an edit.
+Changing a field keeps the order, comments and raw spelling of untouched rows. Surviving block items keep their spelling and comments when moved. Removing a commented item requires Source. Use Source for nested mappings, multiline scalars, complex quoting or list values containing commas. Unsupported headers stop the form or merge before an edit.
 
 **Insert template** expands the existing template variables. With a frontmatter header, it appends missing properties in template order and inserts the body at the selection. Existing keys win, ignoring case, including the entire tags list. A caret inside the header inserts the body just below it. A selection spanning header text is refused. A plain template still replaces the selection directly.
 

@@ -24,12 +24,17 @@ struct Properties: Identifiable {
 
     var isList: Bool { kind == .list || kind == .tags }
 
-    func items() throws -> [String] {
-      let values = value.components(separatedBy: ",").map {
+    private var parts: [String] {
+      value.components(separatedBy: ",").map {
         $0.trimmingCharacters(in: .whitespaces)
       }.filter { !$0.isEmpty }
-      guard kind == .tags || key.lowercased() == "tags" else { return values }
-      return try values.map { item in
+    }
+
+    func items(previous: Field?) throws -> [String] {
+      guard kind == .tags || key.lowercased() == "tags" else { return parts }
+      let existing = Set(previous?.kind == .tags ? previous?.parts ?? [] : [])
+      return try parts.map { item in
+        if existing.contains(item) { return item }
         let tag = item.hasPrefix("#") ? String(item.dropFirst()) : item
         guard tag.wholeMatch(of: #/[\p{L}\p{N}_-]+(?:/[\p{L}\p{N}_-]+)*/#) != nil,
           !tag.allSatisfy(\.isNumber)
@@ -38,26 +43,29 @@ struct Properties: Identifiable {
       }
     }
 
-    func renderBlock(_ newline: String) throws -> String {
-      let values = try items()
-      guard !block.dropFirst(values.count).contains(where: { !$0.comment.isEmpty }) else {
-        throw VaultIssue("Remove commented list items in Source to preserve their comments.")
-      }
-      if values.isEmpty { return key + ": []" + suffix }
+    func renderBlock(_ newline: String, previous: Field?) throws -> String {
+      let values = try items(previous: previous)
+      // Reserve survivors first so moves retain their YAML type, quoting and comments.
+      var positions = Dictionary(grouping: block.indices.reversed()) { Data(block[$0].value.utf8) }
+      let matches = values.map { positions[Data($0.utf8)]?.popLast() }
+      var remaining = Set(positions.values.joined())
       var lines = [key + ":" + suffix]
+      let encoder = JSONEncoder()
+      encoder.outputFormatting = .withoutEscapingSlashes
       for (i, value) in values.enumerated() {
-        let old = block.indices.contains(i) ? block[i] : nil
-        if let old, old.value.utf8.elementsEqual(value.utf8) {
-          lines.append(old.raw)
+        if let match = matches[i] {
+          lines.append(block[match].raw)
         } else {
-          let encoder = JSONEncoder()
-          encoder.outputFormatting = .withoutEscapingSlashes
+          let old = values.count == block.count && remaining.remove(i) != nil ? block[i] : nil
           let token = String(decoding: try encoder.encode(value), as: UTF8.self)
           lines.append(
             (old?.prefix ?? block.first?.prefix ?? "  - ") + token + (old?.comment ?? ""))
         }
       }
-      return lines.joined(separator: newline)
+      guard remaining.allSatisfy({ block[$0].comment.isEmpty }) else {
+        throw VaultIssue("Remove commented list items in Source to preserve their comments.")
+      }
+      return values.isEmpty ? key + ": []" + suffix : lines.joined(separator: newline)
     }
 
     func validateKey() throws {
@@ -70,7 +78,7 @@ struct Properties: Identifiable {
       }
     }
 
-    func encoded() throws -> String {
+    func encoded(previous: Field? = nil) throws -> String {
       let encoder = JSONEncoder()
       encoder.outputFormatting = .withoutEscapingSlashes
       let encoded: String
@@ -91,7 +99,7 @@ struct Properties: Identifiable {
         }
         encoded = value
       case .tags, .list:
-        encoded = String(decoding: try encoder.encode(items()), as: UTF8.self)
+        encoded = String(decoding: try encoder.encode(items(previous: previous)), as: UTF8.self)
       }
       return key + ": " + encoded + suffix
     }
@@ -207,6 +215,7 @@ struct Properties: Identifiable {
           } else if token.hasPrefix("'") {
             item = String(token.dropFirst().dropLast()).replacingOccurrences(of: "''", with: "'")
           } else {
+            guard token != "-", !token.hasPrefix("- ") else { throw Self.unsupported }
             item = token
           }
           guard !item.isEmpty, !item.contains(","), !item.contains(where: \.isNewline),
@@ -240,7 +249,7 @@ struct Properties: Identifiable {
           }
           field.value = items
         }
-        field.kind = .list
+        field.kind = key.lowercased() == "tags" ? .tags : .list
       } else if ["true", "false"].contains(value) {
         field.kind = .checkbox
       } else if Field.validTime(value) {
@@ -272,7 +281,8 @@ struct Properties: Identifiable {
     let current = try Properties(source)
     let existing = Set(current.fields.map { $0.key.lowercased() })
     var lines = current.rows.map { $0.1 }
-    for (id, row) in incoming.rows {
+    let addingKeys = incoming.fields.contains { !existing.contains($0.key.lowercased()) }
+    for (id, row) in incoming.rows where addingKeys || current.header.isEmpty {
       if let id, let field = incoming.original[id], existing.contains(field.key.lowercased()) {
         continue
       }
@@ -305,7 +315,9 @@ struct Properties: Identifiable {
         if !field.block.isEmpty && !field.isList {
           throw VaultIssue("Change block list types in Source.")
         }
-        edited[field.id] = try field.block.isEmpty ? field.encoded() : field.renderBlock(newline)
+        edited[field.id] =
+          try field.block.isEmpty
+          ? field.encoded(previous: old) : field.renderBlock(newline, previous: old)
       }
     }
     let kept = Dictionary(uniqueKeysWithValues: fields.map { ($0.id, $0) })
