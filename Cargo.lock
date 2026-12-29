@@ -398,6 +398,7 @@ dependencies = [
  "percent-encoding",
  "proptest",
  "pulldown-cmark",
+ "regex",
  "serde",
  "serde_json",
  "serde_yaml_ng",

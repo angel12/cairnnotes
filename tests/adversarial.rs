@@ -42,6 +42,9 @@ fn markdownish() -> impl Strategy<Value = String> {
         Just("`".to_owned()),
         Just("```".to_owned()),
         Just("==".to_owned()),
+        Just("%%".to_owned()),
+        Just("%%🌲%%".to_owned()),
+        Just("<div>".to_owned()),
         Just("~~".to_owned()),
         Just("---\n".to_owned()),
         Just("\n".to_owned()),
@@ -250,6 +253,9 @@ proptest! {
     #[test]
     fn markdown_spans_stay_inside_the_text(source in markdownish()) {
         let total = utf16_len(&source);
+        for point in cairn::note_structure(&source) {
+            prop_assert!(point.start <= point.body && point.body <= point.end && point.end <= total);
+        }
         for span in markdown_spans(&source) {
             prop_assert!(span.start.checked_add(span.length).is_some_and(|end| end <= total));
         }

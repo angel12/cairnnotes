@@ -11,6 +11,7 @@ mod diff;
 mod links;
 mod live;
 pub use live::{live_anchor, live_delta, live_offset, live_seed};
+mod comments;
 mod markdown;
 mod structure;
 pub use structure::{NotePoint, PointKind, note_structure, reading_source};

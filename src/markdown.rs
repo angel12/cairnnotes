@@ -66,7 +66,9 @@ pub fn markdown_spans(source: &str) -> Vec<MarkdownSpan> {
         prefixes[block] + source[start..byte].encode_utf16().count() as u64
     };
     let mut spans = Vec::new();
+    let doc = crate::comments::Markdown::new(source);
     let mut emit = |range: Range<usize>, style| {
+        let range = doc.original(range);
         if !range.is_empty() {
             let start = position(range.start);
             spans.push(MarkdownSpan {
@@ -79,10 +81,9 @@ pub fn markdown_spans(source: &str) -> Vec<MarkdownSpan> {
     let mut literal_end = 0;
     let mut inline_ends = Vec::new();
     let mut previous_end = 0;
-    let comments = crate::structure::comments(source);
-    let masked = crate::structure::mask(source, &comments);
-    for (event, range) in Parser::new_ext(&masked, options).into_offset_iter() {
-        let raw = &masked[range.clone()];
+    let visible = doc.text.as_ref();
+    for (event, range) in Parser::new_ext(visible, options).into_offset_iter() {
+        let raw = &visible[range.clone()];
         let (start, end) = (range.start, range.end);
         // The last child covers the end of the label, including any nested
         // image or code span. An empty link follows its own full start range.
@@ -90,7 +91,7 @@ pub fn markdown_spans(source: &str) -> Vec<MarkdownSpan> {
         let (style, edge) = match event {
             Event::End(TagEnd::Link) if inline_ends.last() == Some(&end) => {
                 inline_ends.pop();
-                if let Some(offset) = source.get(label_end..end).and_then(|tail| tail.find("](")) {
+                if let Some(offset) = visible.get(label_end..end).and_then(|tail| tail.find("](")) {
                     emit(start..start + 1, Style::Delimiter);
                     emit(label_end + offset..end, Style::Delimiter);
                 }
@@ -160,7 +161,10 @@ pub fn markdown_spans(source: &str) -> Vec<MarkdownSpan> {
                 continue;
             }
             Event::TaskListMarker(checked) => {
-                emit(task_marker(source, range), Style::Task { checked });
+                let marker = task_marker(visible, range);
+                if doc.original(marker.clone()).len() == 3 {
+                    emit(marker, Style::Task { checked });
+                }
                 continue;
             }
             Event::Start(Tag::Link { link_type, .. }) => {
@@ -195,8 +199,13 @@ pub fn markdown_spans(source: &str) -> Vec<MarkdownSpan> {
             emit(end - edge..end, Style::Delimiter);
         }
     }
-    for range in comments {
-        emit(range, Style::Comment);
+    for range in doc.comments {
+        let start = position(range.start);
+        spans.push(MarkdownSpan {
+            start,
+            length: position(range.end) - start,
+            style: Style::Comment,
+        });
     }
     spans
 }

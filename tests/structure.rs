@@ -110,3 +110,62 @@ fn html_comments_pair_in_prose_only() {
             .any(|s| s.style == MarkdownStyle::Emphasis)
     );
 }
+
+#[test]
+fn mixed_literals_keep_only_visible_rename_destinations() {
+    for body in [
+        "<div>draft</div>\n~~~\n%%\n~~~\n<div>more</div>",
+        "<!--\n\n%%\n-->",
+        "<div>\n<script>\n\nconst s = \"%%\";\n</script>\n</div>",
+        "<div><script>%%</script></div>",
+        "<![CDATA[\n\n%%\n]]>",
+        "<?test\n\n%%\n?>",
+    ] {
+        let source =
+            format!("🌲 %%\n{body}\n[[Hidden]]\n%%\n\n[See %%🔑%% here](Target.md)\n- [ ] Go")
+                .replace('\n', "\r\n");
+        let visible = reading_source(&source);
+        assert!(!visible.contains("Hidden"), "{body}");
+        let links = index_note(&source).links;
+        assert_eq!(links.len(), 1, "{body}");
+        let link = &links[0];
+        let mut units: Vec<_> = source.encode_utf16().collect();
+        let start = link.destination as usize;
+        units.splice(
+            start..start + link.destination_length as usize,
+            "New.md".encode_utf16(),
+        );
+        assert_eq!(
+            String::from_utf16(&units).unwrap(),
+            source.replace("Target.md", "New.md")
+        );
+        assert_eq!(
+            note_tasks(&source)[0].marker,
+            source[..source.find("[ ]").unwrap()].encode_utf16().count() as u64
+        );
+    }
+}
+
+#[test]
+fn comments_preserve_visible_markdown_flanking() {
+    for s in [
+        "*word %%note%%*",
+        "a*%%note%% b*c",
+        "a*%%note%%b*c",
+        "%%x%%_word_",
+        "**Note:**%%hidden%% text",
+    ] {
+        let styles = |s: &str| {
+            markdown_spans(s)
+                .into_iter()
+                .map(|span| span.style)
+                .filter(|style| *style != MarkdownStyle::Comment)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(styles(s), styles(&reading_source(s)), "{s}");
+    }
+    assert_eq!(
+        index_note("*%%note%% [[Visible]]").links[0].target,
+        "Visible"
+    );
+}

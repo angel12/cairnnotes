@@ -9,6 +9,12 @@ See [Editing and navigation](../README.md#editing-and-navigation) for controls a
 - Footnote navigation supports named and numbered Markdown definitions. Repeated references share a definition. The note menu returns to the last reference followed in Formatted mode. Inline footnotes and footnote renumbering remain outside this release.
 - Paired unescaped percent markers in ordinary Markdown text delimit comments. Code and YAML markers stay literal. Unpaired markers stay visible. Reading preserves line breaks. Formatted mode can leave vertical space for hidden lines.
 
+## Comment boundaries and edits
+
+The [comment parser](../src/comments.rs) protects HTML tags, HTML comments and raw bodies such as scripts during marker detection. Markdown parsing still recognizes inline code and fenced blocks. Reading, styling, links, tasks and the outline parse the same visible text with the original line breaks. A map translates positions on either side of a removed comment back to the original bytes before conversion to UTF-16. Rename skips destinations interrupted by comments. A comment in the link label leaves an intact destination eligible for rename.
+
+Comments are a display convention. They remain in saved files, history and sync. Use Source to inspect ambiguous or malformed markup.
+
 ## Compatibility check
 
 A disposable Obsidian 1.13.7 profile indexed a synthetic note containing inline and multiline comments, a backslash escape and a code span. Its local metadata cache contained link and tag records from both kinds of comments, an escaped example’s tag and no tag record for the code span. The note bytes stayed unchanged. This is an observation about the cache, not proof of what every Obsidian view displays.
