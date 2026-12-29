@@ -193,3 +193,19 @@ fn html_lookalikes_cannot_swallow_later_comments() {
         assert_eq!(index.links.last().unwrap().target, "Visible");
     }
 }
+
+#[test]
+fn raw_html_respects_markdown_containers() {
+    for source in [
+        "The <script> tag. %%[[Secret]]%%\n\nWrite `</script>`. [[Visible]]",
+        "The <pre> tag. %%[[Secret]]%%\n\n<pre>real</pre>\n\n[[Visible]]",
+        "The <script> tag. %%[[Secret]]%%\n\n~~~html\n<script>x</script>\n~~~\nafter %%[[Secret]]%% [[Visible]]",
+        "> <script>\n> const s = \"%%\";\n\n%%[[Secret]]%% [[Visible]]",
+        "- <script>\n  const s = \"%%\";\n\n%%[[Secret]]%% [[Visible]]",
+    ] {
+        assert!(!reading_source(source).contains("Secret"), "{source}");
+        let links = index_note(source).links;
+        assert_eq!(links.len(), 1, "{source}");
+        assert_eq!(links[0].target, "Visible");
+    }
+}

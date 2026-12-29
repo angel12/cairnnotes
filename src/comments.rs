@@ -17,65 +17,93 @@ fn prose(source: &str) -> Cow<'_, str> {
         ))
         .unwrap()
     });
-    // Only Markdown-recognized HTML can start a literal. In particular,
-    // angle-bracket destinations, escapes, and code examples are not tags.
-    let mut html = Parser::new_ext(source, super::structure::options())
-        .into_offset_iter()
-        .filter_map(|(event, range)| {
-            matches!(event, Event::InlineHtml(_) | Event::Html(_)).then_some(range)
-        })
-        .peekable();
+    // Only inspect HTML events. A Markdown code example, escaped tag or
+    // angle-bracket link destination must never supply either half of a pair.
     let mut bytes = source.as_bytes().to_vec();
-    // Once a search for a raw end tag fails, no later opener of the
-    // same kind can find one. Avoid rescanning the entire suffix.
-    let mut exhausted = [false; 4];
-    let mut cursor = 0;
-    while let Some(hit) = HTML.captures_at(source, cursor) {
-        let tag = hit.get(0).unwrap();
-        while html.peek().is_some_and(|r| r.end <= tag.start()) {
-            html.next();
-        }
-        let Some(context) = html.peek() else { break };
-        if tag.start() < context.start {
-            // A regex match outside HTML can span a later, genuine tag.
-            cursor = context.start;
-            continue;
-        }
-        cursor = tag.end();
-        if let Some(name) = hit.get(1).map(|m| m.as_str())
-            && !tag.as_str().starts_with("</")
-            && let Some(kind) = ["script", "style", "pre", "textarea"]
-                .iter()
-                .position(|s| name.eq_ignore_ascii_case(s))
-        {
-            let tail = &source[cursor..];
-            let close = if exhausted[kind] {
-                None
-            } else {
-                tail.match_indices("</").find_map(|(i, _)| {
-                    let rest = tail[i + 2..].get(name.len()..)?;
-                    (tail[i + 2..i + 2 + name.len()].eq_ignore_ascii_case(name)
-                        && rest.trim_start().starts_with('>'))
-                    .then(|| cursor + i + 2 + name.len() + rest.find('>').unwrap() + 1)
-                })
-            };
-            if let Some(end) = close {
-                cursor = end;
-            } else {
-                exhausted[kind] = true;
-                // A block opener runs to EOF. An inline mention such as
-                // “the <script> tag” should leave later prose alone.
-                let before = source[..tag.start()].trim_end_matches([' ', '\t']);
-                if context.start == tag.start()
-                    && (before.is_empty() || before.ends_with(['\r', '\n']))
-                {
-                    cursor = source.len();
-                }
-            }
-        }
-        for byte in &mut bytes[tag.start()..cursor] {
+    let mut hide = |range: Range<usize>| {
+        for byte in &mut bytes[range] {
             if !matches!(*byte, b'\r' | b'\n') {
                 *byte = b'x';
+            }
+        }
+    };
+    let mut inline = None;
+    let mut nested = None;
+    for (event, range) in Parser::new_ext(source, super::structure::options()).into_offset_iter() {
+        let block = match event {
+            Event::InlineHtml(_) => false,
+            Event::Start(Tag::HtmlBlock) => {
+                inline = None;
+                true
+            }
+            Event::Start(Tag::Emphasis | Tag::Strong | Tag::Link { .. } | Tag::Image { .. }) => {
+                continue;
+            }
+            Event::Start(_) => {
+                inline = None;
+                continue;
+            }
+            _ => continue,
+        };
+        let raw = &source[range.clone()];
+        for hit in HTML.captures_iter(raw) {
+            let tag = hit.get(0).unwrap();
+            let start = range.start + tag.start();
+            let end = range.start + tag.end();
+            hide(start..end);
+            let Some(name) = hit.get(1).map(|m| m.as_str()) else {
+                continue;
+            };
+            let Some(kind) = ["script", "style", "pre", "textarea"]
+                .iter()
+                .position(|s| name.eq_ignore_ascii_case(s))
+            else {
+                continue;
+            };
+            let closing = tag.as_str().starts_with("</");
+            // A raw body nested in a div can straddle a blank line, where
+            // Markdown ends the div block. Require a real HTML closer.
+            if let Some((open, from)) = nested
+                && closing
+                && open == kind
+            {
+                hide(from..end);
+                nested = None;
+                continue;
+            }
+            if !closing {
+                // A later element owns its own closer.
+                nested = None;
+            }
+            if block && !closing {
+                if raw[..tag.start()].trim().is_empty() {
+                    // CommonMark owns the block extent, including container
+                    // boundaries for unclosed tags in quotes and lists.
+                    let tail = &source[end..range.end];
+                    let stop = tail
+                        .match_indices("</")
+                        .find_map(|(i, _)| {
+                            let rest = tail[i + 2..].get(name.len()..)?;
+                            (tail[i + 2..i + 2 + name.len()].eq_ignore_ascii_case(name)
+                                && rest.trim_start().starts_with('>'))
+                            .then(|| end + i + 2 + name.len() + rest.find('>').unwrap() + 1)
+                        })
+                        .unwrap_or(range.end);
+                    hide(end..stop);
+                    break;
+                }
+                nested = Some((kind, start));
+            } else if !block {
+                if closing {
+                    if let Some((open, from)) = inline
+                        && open == kind
+                    {
+                        hide(from..end);
+                        inline = None;
+                    }
+                } else {
+                    inline = Some((kind, start));
+                }
             }
         }
     }
