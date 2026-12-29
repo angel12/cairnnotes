@@ -5,13 +5,6 @@ import XCTest
 @testable import Cairn
 
 final class InkVaultTests: XCTestCase {
-  #if os(macOS)
-    private static let isVirtualMachine: Bool = {
-      var present: Int32 = 0
-      var size = MemoryLayout<Int32>.size
-      return sysctlbyname("kern.hv_vmm_present", &present, &size, nil, 0) == 0 && present == 1
-    }()
-  #endif
   private let drawing = "Field/Creek.cairnink"
   private let summary = "Notes/Summary.md"
 
@@ -344,6 +337,33 @@ final class InkVaultTests: XCTestCase {
     XCTAssertEqual(PDFDocument(data: pdf.data)?.pageCount, 1)
     XCTAssertTrue(pdf.skippedPhotos.isEmpty)
     XCTAssertThrowsError(try NoteAttachment(photo: Data()))
+  }
+
+  @MainActor func testDrawingDraftAdoptedAndDiscardedInAnotherWindow() async throws {
+    let disk = try vault()
+    let library = Library()
+    library.root = disk.root
+    library.index = try VaultIndex(disk)
+    let original = try disk.file(drawing).read()
+    var doc = try InkDocument.read(original)
+    doc.pages.append(.blank())
+    var draft = Draft(
+      path: drawing, base: "next", body: String(decoding: try doc.encoded(), as: UTF8.self),
+      priorInkBase: VaultDisk.digest(original))
+    try disk.checkpoint(draft)
+    XCTAssertFalse(library.canSync(disk.root))
+    try await library.refreshExternalChanges(disk)
+    XCTAssertEqual(library.index.drafts.first?.base, VaultDisk.digest(original))
+    draft.session = UUID().uuidString
+    try disk.checkpoint(draft)
+    try disk.clear(drawing)
+    try await library.refreshExternalChanges(disk)
+    XCTAssertEqual(library.index.drafts.first?.session, draft.session)
+    XCTAssertFalse(library.canSync(disk.root))
+    try disk.clear(drawing, session: draft.session)
+    try await library.refreshExternalChanges(disk)
+    XCTAssertTrue(library.index.drafts.isEmpty)
+    XCTAssertTrue(library.canSync(disk.root))
   }
 
   func testInterruptedDrawingInstallRecognizesOnlyTheTwoExpectedBases() throws {

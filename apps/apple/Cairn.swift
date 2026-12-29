@@ -460,6 +460,9 @@ struct NoteView: View {
           .keyboardShortcut("s")
         #endif
         .disabled(!dirty || busy)
+      Button("Local versions…", systemImage: "clock.arrow.circlepath") {
+        library.action = .versions
+      }.disabled(dirty || library.locked || syncPending || original == nil)
       Button("Private sync…", systemImage: "lock.icloud") { library.action = .sync }
         .disabled(dirty || library.locked)
       #if DEBUG
@@ -843,7 +846,9 @@ struct NoteView: View {
     original = nil
     do {
       if sample { syncPending = SampleStore(file: file, state: stateFile).pending }
-      let listed = library.index.drafts.first(where: { $0.path == path })
+      let listed = try library.index.drafts.first(where: { $0.path == path }).flatMap {
+        try disk.currentDraft($0)
+      }
       let loaded = try Self.load(file, disk: disk, draft: discard || afterRecovery ? nil : listed)
       guard case .note(let data, let body, let draft) = loaded else {
         if case .recovered(let copy) = loaded {
@@ -890,8 +895,7 @@ struct NoteView: View {
       guard library.autosave(), dirty else { return }
     }
     do {
-      try replace(Data(bodyText.utf8))
-      status = "Saved locally"
+      status = try replace(Data(bodyText.utf8)) ? "Saved locally" : "Saved · local history unavailable"
     } catch NoteError.changed {
       do {
         let copy =
@@ -913,16 +917,17 @@ struct NoteView: View {
     } catch { status = error.localizedDescription }
   }
 
-  func replace(_ data: Data) throws {
+  func replace(_ data: Data) throws -> Bool {
     guard let original else { throw NoteError.unavailable }
     let destination = library.renamedNote.flatMap { $0.from == path ? $0.to : nil } ?? path
-    try disk.file(destination).replace(data, expecting: original)
+    let retained = try disk.saveNote(destination, data: data, expecting: original)
     self.original = data
     dirty = false
     let saved = String(decoding: data, as: UTF8.self)
     library.saved(path: destination, body: saved)
     links = library.index.links[destination] ?? []
     try drafts.clear(disk: disk, path: path)
+    return retained
   }
 
   #if DEBUG

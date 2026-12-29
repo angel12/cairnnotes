@@ -239,7 +239,11 @@ extension Library {
                 if root == vault && selection == rename.from && dirty { autosave() }
               }
             }
-            let result = try await client.apply(preview.plan, openPath: openPath) {
+            let reservation = VaultReservation(account)
+            defer { reservation.release() }
+            let result = try await client.apply(
+              preview.plan, openPath: openPath, reservation: reservation
+            ) {
               guard allowed(), self.canSync(vault), self.selection == selectionAtPreview, self.revision == current,
                 self.syncGeneration == generation, SavedPair.generation == snapshot
               else { return false }
@@ -267,11 +271,13 @@ extension Library {
             // Finder renames may already be on disk when we publish them.
             let refresh = result == .installed || (result == .noLocalWrites && !preview.moves.isEmpty)
             if refresh {
+              if result == .noLocalWrites { await reservation.acquire() }
               if let rename, root == vault, selection == rename.from {
                 renamedNote = rename
               }
               didInstallSync(vault, folder: entry.folder, preview: preview, applied: preview.plan)
             }
+            reservation.release()
             guard root == vault else { return }
             guard SavedPair.generation == snapshot else {
               awaitingSync = true
@@ -299,7 +305,7 @@ extension Library {
               }
             }
             if refresh, !once {
-              try await refreshSyncIndex(vault, account: account)
+              try await refreshSyncIndex(vault, account: account, alreadyPolling: true)
               break
             }
           } catch {
@@ -329,7 +335,7 @@ extension Library {
   func canSync(_ vault: URL, now: ContinuousClock.Instant = .now) -> Bool {
     now >= resumeLiveSyncAt && !Task.isCancelled && root == vault && !locked && !dirty
       && !noteSheetOpen && action == nil
-      && index.drafts.isEmpty && error == nil
+      && index.drafts.isEmpty && error == nil && index.draftsUnchanged(in: vault)
   }
 }
 

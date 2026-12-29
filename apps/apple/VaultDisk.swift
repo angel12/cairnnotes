@@ -269,6 +269,36 @@ struct VaultDisk: Sendable {
     }
   }
 
+  // The background indexer may retire an already-saved checkpoint while a
+  // window is editing. Compare and replace it under the same lock.
+  private static let canvasLock = NSLock()
+
+  func replaceCanvasDraft(_ path: String, expecting previous: Draft?, with next: Draft?) throws {
+    try Self.canvasLock.withLock {
+      let current = try pendingDraft(path)
+      // A concurrent scan may have already retired this saved checkpoint.
+      if current == nil && next == nil { return }
+      guard current == previous else { throw NoteError.changed }
+      if let current, let previous, !current.body.utf8.elementsEqual(previous.body.utf8) {
+        throw NoteError.changed
+      }
+      if let next {
+        try checkpoint(next)
+      } else {
+        try clear(path)
+      }
+    }
+  }
+
+  func pendingDraft(_ path: String) throws -> Draft? {
+    let url = draftURL(path)
+    do {
+      let value = try JSONDecoder().decode(Draft.self, from: Data(contentsOf: url))
+      guard value.path.utf8.elementsEqual(path.utf8) else { throw NoteError.unsafePath }
+      return value
+    } catch CocoaError.fileReadNoSuchFile { return nil }
+  }
+
   static func draft(_ text: String, path: String, original: Data, session: String? = nil) -> Draft {
     Draft(path: path, base: digest(original), body: text, session: session)
   }
@@ -335,7 +365,7 @@ struct VaultDisk: Sendable {
   /// Drafts and move journals hold plaintext note bodies. Keep them out of
   /// device backups (the vault itself is the backed-up copy) and unreadable
   /// while the device is locked unless already open.
-  private func prepareState() throws {
+  func prepareState() throws {
     try fm.createDirectory(at: recovery, withIntermediateDirectories: true)
     try Self.excludeFromBackup(recovery)
   }
@@ -382,7 +412,11 @@ struct VaultDisk: Sendable {
     try checkpoint(Self.draft(text, path: path, original: original, session: session))
   }
 
+  static let checkpointLock = NSLock()
+
   func checkpoint(_ draft: Draft) throws {
+    Self.checkpointLock.lock()
+    defer { Self.checkpointLock.unlock() }
     try prepareState()
     try Self.writePrivately(
       JSONEncoder().encode(draft), to: draftURL(draft.path, session: draft.session))
@@ -397,6 +431,16 @@ struct VaultDisk: Sendable {
   /// Sessions with an open drawing editor. Only they may remove their own draft,
   /// which can be the only copy of what they show as protected.
   static let openSessions = OSAllocatedUnfairLock(initialState: Set<String>())
+
+  func currentDraft(_ listed: Draft) throws -> Draft? {
+    let url = draftURL(listed.path, session: listed.session)
+    do {
+      let current = try JSONDecoder().decode(Draft.self, from: Data(contentsOf: url))
+      guard current.path.utf8.elementsEqual(listed.path.utf8), current.session == listed.session
+      else { throw NoteError.unsafePath }
+      return current
+    } catch CocoaError.fileReadNoSuchFile { return nil }
+  }
 
   /// The stored form of `draft`, or nil if it was removed or written again since.
   func stored(_ draft: Draft) throws -> Draft? {
@@ -487,6 +531,12 @@ struct VaultDisk: Sendable {
   // `separate` recovers into a copy even when the note is unchanged, for a
   // second session's draft of a note another draft already reopens in place.
   func recover(_ draft: Draft, separate: Bool = false) throws -> String {
+    // A board may be missing or changed. Only the editor may publish a recovered copy.
+    if draft.path.lowercased().hasSuffix(".canvas") {
+      _ = try file(draft.path)
+      _ = try inspectCanvas(source: draft.body)
+      return draft.path
+    }
     // Ink conflicts are resolved on explicit Save, after checking write access.
     if draft.path.lowercased().hasSuffix(".cairnink") {
       do { _ = try inspectInk(data: Data(draft.body.utf8)) } catch Failure.Invalid(let reason) {
@@ -631,6 +681,7 @@ struct VaultDisk: Sendable {
   /// Keys this editor's drafts, so another window's save of the same note
   /// cannot overwrite or remove them.
   let session = UUID().uuidString
+  var historyWindow: (url: URL, lastSave: Data, until: ContinuousClock.Instant)?
   /// Typing pause before the draft is checkpointed and the note saved.
   let debounce: Duration
   /// Longest an unbroken burst of typing goes without a draft checkpoint.

@@ -17,6 +17,65 @@ struct VaultNode: Identifiable {
 }
 
 struct VaultIndex {
+  struct Stamp: Equatable {
+    let modified: Date?
+    let size: Int?
+    let identity: Data?
+  }
+
+  private(set) var stamps: [String: Stamp] = [:]
+
+  // Collect the initial baseline during the existing asset walk. Subsequent
+  // foreground checks only read metadata, including identity for atomic swaps.
+  static func inventory(_ root: URL) throws -> [String: Stamp] {
+    let keys: [URLResourceKey] = [
+      .isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey, .fileSizeKey,
+      .fileResourceIdentifierKey,
+    ]
+    guard let items = FileManager.default.enumerator(
+      at: root, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles],
+      errorHandler: { _, _ in true })
+    else { throw NoteError.unavailable }
+    var result = [String: Stamp]()
+    let requested = Set(keys)
+    for case let url as URL in items {
+      if Task.isCancelled { throw CancellationError() }
+      guard let flags = try? url.resourceValues(forKeys: requested),
+        flags.isSymbolicLink != true else { continue }
+      let relative = url.pathComponents.suffix(items.level).joined(separator: "/")
+      if flags.isDirectory == true {
+        result[relative + "/"] = Stamp(modified: nil, size: nil, identity: nil)
+      } else {
+        result[relative] = Stamp(modified: flags.contentModificationDate, size: flags.fileSize,
+          identity: flags.fileResourceIdentifier as? Data)
+      }
+    }
+    return result
+  }
+
+  enum Refresh {
+    case unchanged, rebuild
+    case notes([String: Stamp], [String: String])
+  }
+
+  func changes(in disk: VaultDisk) throws -> Refresh {
+    let current = try Self.inventory(disk.root)
+    guard current != stamps else { return .unchanged }
+    guard current.keys == stamps.keys else { return .rebuild }
+    var updates = [String: String]()
+    for (path, stamp) in current where stamp != stamps[path] {
+      guard let before = text[path], let data = try? disk.file(path).read(),
+        let after = String(data: data, encoding: .utf8) else { return .rebuild }
+      if !before.utf8.elementsEqual(after.utf8) { updates[path] = after }
+    }
+    return .notes(current, updates)
+  }
+
+  mutating func refresh(_ current: [String: Stamp], notes: [String: String]) {
+    stamps = current
+    for (path, body) in notes { saved(path: path, body: body) }
+  }
+
   // Keep Markdown-only operations (templates and prose editing) on paths.
   var paths: [String] = []
   private(set) var drawings: [String] = []
@@ -57,10 +116,37 @@ struct VaultIndex {
   var incompatibleDrawings: [String: String] = [:]
   var tree: [VaultNode] = []
 
-  init() {}
-  init(_ disk: VaultDisk, recoverDrafts: Bool = true) throws {
-    drawingDisk = disk
-    if recoverDrafts { disk.finishMove(warnings: &warnings) }
+  // Checkpoints are atomically replaced. Compare file identities so live sync
+  // can catch new sessions without decoding drawings on the main actor.
+  private var draftFiles: [String: UInt64] = [:]
+
+  private static func checkpoints(_ disk: VaultDisk) throws -> [String: UInt64] {
+    let fm = FileManager.default
+    guard fm.fileExists(atPath: disk.recovery.path) else { return [:] }
+    var files: [String: UInt64] = [:]
+    for name in try fm.contentsOfDirectory(atPath: disk.recovery.path) where name.hasSuffix(".draft") {
+      let attributes = try fm.attributesOfItem(atPath: disk.recovery.appending(path: name).path)
+      guard let number = attributes[.systemFileNumber] as? NSNumber else { throw NoteError.unavailable }
+      files[name] = number.uint64Value
+    }
+    return files
+  }
+
+  func draftsUnchanged(in root: URL) -> Bool {
+    let disk = drawingDisk.flatMap { $0.root == root ? $0 : nil } ?? VaultDisk(root: root)
+    guard let files = try? Self.checkpoints(disk) else { return false }
+    return files.isEmpty || files == draftFiles
+  }
+
+  mutating func reconcileDrafts(_ disk: VaultDisk) {
+    var snapshot = VaultIndex()
+    _ = snapshot.readDrafts(disk, recoverDrafts: false)
+    draftFiles = snapshot.draftFiles
+    drafts = snapshot.drafts
+  }
+
+  private mutating func readDrafts(_ disk: VaultDisk, recoverDrafts: Bool) -> [String: String] {
+    draftFiles = (try? Self.checkpoints(disk)) ?? [:]
     var unreadable: [String: String] = [:]
     for draft in disk.drafts(warnings: &warnings, unreadable: { unreadable[$0] = $1 }) {
       do {
@@ -78,6 +164,9 @@ struct VaultIndex {
         if current == Data(draft.body.utf8) {
           // A read-only index must leave checkpoint cleanup to its owner.
           if recoverDrafts && ink { try disk.clear(resumed: draft) }
+          if recoverDrafts && path.lowercased().hasSuffix(".canvas") {
+            try disk.replaceCanvasDraft(path, expecting: draft, with: nil)
+          }
         } else if ink && separate {
           // Saving a copy needs an explicit decision for drawings. Older drafts
           // stay on disk and are offered once the newest is resolved.
@@ -99,7 +188,16 @@ struct VaultIndex {
         warnings.append("Draft retained for " + draft.path + " · " + error.localizedDescription)
       }
     }
-    let fm = FileManager.default
+    return unreadable
+  }
+
+  init() {}
+  init(_ disk: VaultDisk, recoverDrafts: Bool = true) throws {
+    drawingDisk = disk
+    if recoverDrafts { disk.finishMove(warnings: &warnings) }
+    let unreadable = readDrafts(disk, recoverDrafts: recoverDrafts)
+    // Take the baseline first so a file arriving during the scan triggers another pass.
+    stamps = try Self.inventory(disk.root)
     let report = try scanReport(root: disk.root.path)
     paths = report.paths
     warnings.append(contentsOf: report.warnings)
@@ -109,21 +207,11 @@ struct VaultIndex {
       return group.sorted()
     }
     let known = Set(paths)
-    if let items = fm.enumerator(
-      at: disk.root, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-      options: [.skipsHiddenFiles], errorHandler: { _, _ in true })
-    {
-      for case let url as URL in items {
-        // The enumerator may expand a parent symlink such as /var to /private/var.
-        let relative = url.pathComponents.suffix(items.level).joined(separator: "/")
-        guard let flags = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
-          flags.isSymbolicLink != true
-        else { continue }
-        if flags.isDirectory == true {
-          folders.append(relative)
-        } else if !known.contains(relative) {
-          assets.append(relative)
-        }
+    for relative in stamps.keys.sorted() {
+      if relative.hasSuffix("/") {
+        folders.append(String(relative.dropLast()))
+      } else if !known.contains(relative) {
+        assets.append(relative)
       }
     }
     let pending = drafts.map(\.path).filter(Self.isInk)
@@ -139,12 +227,15 @@ struct VaultIndex {
     rebuildTree()
     assetNames = Dictionary(grouping: assets, by: Self.nameKey)
     for path in paths {
-      guard let bytes = try? disk.file(path).read(), let body = String(data: bytes, encoding: .utf8)
-      else {
-        warnings.append("Unavailable or non-UTF-8 note · " + path)
-        continue
+      // Bound transient Foundation objects from coordinated reads on large vaults.
+      autoreleasepool {
+        guard let bytes = try? disk.file(path).read(), let body = String(data: bytes, encoding: .utf8)
+        else {
+          warnings.append("Unavailable or non-UTF-8 note · " + path)
+          return
+        }
+        saved(path: path, body: body)
       }
-      saved(path: path, body: body)
     }
     for asset in assets where !Self.isImage(asset) && !Self.isAudio(asset) {
       if Self.isInk(asset) {
@@ -175,7 +266,7 @@ struct VaultIndex {
       }
     }
     let plugins = disk.root.appending(path: ".obsidian/plugins")
-    if fm.fileExists(atPath: plugins.path) {
+    if FileManager.default.fileExists(atPath: plugins.path) {
       warnings.append("Obsidian plugins detected. Plugin code will not run.")
     }
     do { trash = try disk.trashed() } catch {
