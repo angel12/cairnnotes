@@ -41,10 +41,13 @@ fn prose(source: &str) -> Cow<'_, str> {
                 inline = None;
                 true
             }
-            Event::Start(Tag::BlockQuote(_) | Tag::Item)
-            | Event::End(TagEnd::BlockQuote(_) | TagEnd::Item) => {
+            Event::End(TagEnd::BlockQuote(_) | TagEnd::Item) => {
                 inline = None;
-                nested = None;
+                // Only the container surrounding the opener bounds it.
+                // Raw text can itself look like a Markdown list or quote.
+                if nested.is_some_and(|(_, from)| range.contains(&from)) {
+                    nested = None;
+                }
                 continue;
             }
             Event::Start(Tag::Emphasis | Tag::Strong | Tag::Link { .. } | Tag::Image { .. }) => {
@@ -81,12 +84,9 @@ fn prose(source: &str) -> Cow<'_, str> {
                 }
                 continue;
             }
-            if let Some((open, _)) = nested.or(inline)
-                && open != kind
-            {
+            if nested.is_some() || inline.is_some() {
                 continue;
             }
-            nested = None;
             if !block {
                 inline = Some((kind, start));
             } else if let Some(close) = CLOSE[kind].find_at(raw, cursor) {
