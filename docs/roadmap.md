@@ -40,6 +40,7 @@ Track three promises independently for every format. Can we **preserve** it unto
 | 7 · Seamless sync | Schedule vault updates, coedit shared Markdown with cursors, review conflicts, pair by QR and manage retention | Verify paired editing, fresh restores, physical-device background refresh and storage recovery |
 | 8A · [Data integrity](phase-8a.md) | Edit and reopen notes without silent changes to content, links or attachments | Reproduce reports on current builds, verify fixes with regression tests and record remaining device checks |
 | 8B · [Large vault performance](performance.md#phase-8b--incremental-index-updates) | Search and add notes or attachments without reprocessing unrelated links | Compare incremental results with a rebuild. Measure indexing, search, update latency and memory at 1k, 10k and 50k notes |
+| 8C · [Sync performance](performance.md#phase-8c--automatic-sync) (in progress) | Keep editing during automatic sync and avoid repeated work on idle polls | Measure idle and changed polls, memory, network traffic and device energy. Verify edits, recovery and revision changes against a fresh client |
 
 After the local alpha, run the core tests on Windows and Linux and build a Kotlin binding smoke test. Choose desktop shells after measuring editor portability. Avoid tying the other clients to Apple services.
 

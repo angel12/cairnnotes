@@ -155,12 +155,14 @@ extension Library {
   ) async {
     var engines: [String: (SavedPair, VaultSync)] = [:]
     var firstCheck = true
-    repeat {
+    poll: repeat {
       if !firstCheck {
         do { try await Task.sleep(for: interval) } catch { return }
       }
       firstCheck = false
       guard allowed(), canSync(vault) else { continue }
+      // A connection change supersedes this pass, including any lookup error.
+      let snapshot = SavedPair.generation
       do {
         let account = try SyncIdentity.account(vault)
         if !once && needsSyncReload(account) {
@@ -169,15 +171,15 @@ extension Library {
         }
         guard Self.pollingVaults.insert(account).inserted else { continue }
         defer { Self.pollingVaults.remove(account) }
-        let entries = try SavedPair.polled(vault).filter { $0.live == true && $0.pendingToken == nil }
+        let entries = try await SavedPair.polled(vault).filter { $0.live == true && $0.pendingToken == nil }
+        guard allowed(), canSync(vault), snapshot == SavedPair.generation else { continue }
         engines = engines.filter { entries.contains($0.value.0) }
         let folders = Set(entries.map(\.folder))
         automaticSyncResults = automaticSyncResults.filter { folders.contains($0.key) }
         guard !entries.isEmpty else { continue }
-        defer { syncProgress = nil }
+        defer { if root == vault { syncProgress = nil } }
         var issues: [String] = []
         var awaitingSync = false
-        let snapshot = SavedPair.generation
         for (index, entry) in entries.enumerated() {
           guard allowed(), canSync(vault), snapshot == SavedPair.generation else {
             issues.append("Sync paused")
@@ -200,8 +202,10 @@ extension Library {
               engines[entry.pair.share] = (entry, client)
             }
             let preview = try await client.preview(coedit: entry.coedit == true, automatic: true)
+            let connections = try await SavedPair.polled(vault)
+            guard snapshot == SavedPair.generation else { continue poll }
             guard allowed(), canSync(vault), current == revision, generation == syncGeneration,
-              try SavedPair.polled(vault).contains(entry)
+              connections.contains(entry)
             else {
               issues.append("Sync paused")
               break
@@ -324,6 +328,7 @@ extension Library {
               break
             }
           } catch {
+            guard snapshot == SavedPair.generation else { continue poll }
             engines[entry.pair.share] = nil
             guard root == vault, !Task.isCancelled else { return }
             let message = label + " · " + error.localizedDescription
@@ -331,14 +336,14 @@ extension Library {
             issues.append(message)
           }
         }
-        if root == vault && !Task.isCancelled {
+        if root == vault && !Task.isCancelled && snapshot == SavedPair.generation {
           syncNeedsAttention = !issues.isEmpty
           syncMessage = issues.isEmpty
             ? (awaitingSync ? "Awaiting sync" : syncedMessage)
             : issues.joined(separator: " · ")
         }
       } catch {
-        if root == vault && !Task.isCancelled {
+        if root == vault && !Task.isCancelled && snapshot == SavedPair.generation {
           automaticSyncResults.removeAll()
           syncNeedsAttention = true
           syncMessage = error.localizedDescription
@@ -361,14 +366,21 @@ extension SavedPair {
   /// Polling checks connections twice per share every few seconds. Every change
   /// made in this app goes through `store`, which replaces `generation`, so reuse
   /// the last Keychain read until then, and re-read at least once a minute (#121).
-  @MainActor static func polled(_ root: URL) throws -> [SavedPair] {
+  @MainActor static func polled(_ root: URL) async throws -> [SavedPair] {
     let account = try SyncIdentity.account(root)
     if let cached = polledEntries[account], cached.generation == generation,
       cached.read.duration(to: .now) < .seconds(60)
     {
       return cached.entries
     }
-    let entries = try read(root)
+    let before = generation
+    let entries = try await Task.detached(priority: .utility) {
+      try saved(account: account)
+    }.value
+    guard before == generation, try SyncIdentity.account(root) == account else {
+      throw SyncFault.busy
+    }
+    try updateScopes(root, entries)
     polledEntries[account] = (generation, .now, entries)
     return entries
   }

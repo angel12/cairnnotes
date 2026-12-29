@@ -13,6 +13,33 @@ final class SyncReliabilityTests: XCTestCase {
     return url
   }
 
+  func testCoordinatedPollDetectsReplacementAndInPlaceWrites() throws {
+    let root = try temporaryDirectory()
+    let url = root.appending(path: "A.md")
+    let folder = try SyncFolder(root: root, folder: "")
+    let cache = PollReadCache()
+    let fm = FileManager.default
+    let stamp = Date(timeIntervalSince1970: 1700000000)
+    for (i, text) in ["old", "new", "end"].enumerated() {
+      try Data(text.utf8).write(to: url, options: i == 2 ? .atomic : [])
+      try fm.setAttributes([.modificationDate: stamp], ofItemAtPath: url.path)
+      for _ in 0..<2 {
+        let scan = try folder.inventory(pollCache: cache)
+        XCTAssertEqual(scan.files["A.md"], Data(text.utf8))
+      }
+    }
+    let info = try url.resourceValues(forKeys: [
+      .generationIdentifierKey, .fileResourceIdentifierKey, .volumeIsLocalKey,
+    ])
+    if info.volumeIsLocal == true, info.generationIdentifier is Data,
+      info.fileResourceIdentifier is Data, !fm.isUbiquitousItem(at: url)
+    {
+      XCTAssertEqual(cache.reusedBytes, 9)
+    }
+    try fm.removeItem(at: url)
+    XCTAssertTrue(try folder.inventory(pollCache: cache).files.isEmpty)
+  }
+
   private func hex(_ count: Int) -> String {
     String(repeating: UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(), count: 2)
       .prefix(count).description

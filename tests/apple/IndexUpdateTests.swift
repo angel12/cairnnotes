@@ -22,6 +22,17 @@ final class IndexUpdateTests: XCTestCase {
     XCTAssertEqual(index.matchesRebuild(rebuilt), [], file: file, line: line)
   }
 
+  func testStructuralRefreshReusesParsingButResolvesNewDestinations() throws {
+    let disk = try temporaryVault()
+    try seed(disk)
+    let prior = try VaultIndex(disk)
+    try disk.trash("Same.md")
+    try disk.create("Other/Same.md", data: Data("[[Index]]".utf8))
+    try Data("#updated".utf8).write(to: disk.root.appending(path: "Templates/Daily.md"))
+    let refreshed = try VaultIndex(disk, reusing: prior)
+    try assertMatchesRebuild(refreshed, disk)
+  }
+
   func testCreatedNotesMatchRebuild() throws {
     let disk = try temporaryVault()
     try seed(disk)

@@ -126,11 +126,14 @@ with tempfile.TemporaryDirectory() as tmp:
         assert "versions 1 changes 0" in run(source, code, "preview")
         assert index.read_bytes() != damaged
         stamp = media.stat()
-        for edit in [original[:-1], original + b"x", original[:-1] + bytes([original[-1] ^ 1])]:
+        same_size = original[:-1] + bytes([original[-1] ^ 1])
+        for edit in [original[:-1], original + b"x", same_size]:
             media.write_bytes(edit)
             os.utime(media, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
             assert "versions 1 changes 1" in run(source, code, "preview")
-        run(source, code)
+        media.write_bytes(original)
+        run(source, code, "poll-edit")
+        assert media.read_bytes() == same_size
         index.write_bytes(saved)
         assert "versions 2 changes 0" in run(source, code, "preview")
         assert index.read_bytes() != saved

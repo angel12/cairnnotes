@@ -154,3 +154,63 @@ missing or ambiguous ones. A popular name can still affect the entire vault.
 The sidebar falls back to a rebuild for missing ancestors or sort ties.
 Foreground checks still enumerate file metadata. Unknown structural changes
 still trigger a full rebuild, and opening a vault still reads each note.
+
+## Phase 8C · Automatic sync
+
+### What changes on the next poll
+
+- Automatic previews retain up to 16 MiB of local file contents across at
+  most 4,096 paths per engine. A poll starting 60 seconds after cache creation
+  starts over. A manual preview or pending journal also clears this cache.
+  Each hit still requires a coordinated read grant, validation, exact path
+  bytes, local storage, a non-iCloud file, matching file and generation IDs,
+  size and modification date. Missing identifiers force a read. Applying a
+  plan still checks fresh file bytes.
+- With no pending plan and an installed baseline equal to the latest revision,
+  the engine can reuse one validated snapshot manifest. Indexing another
+  snapshot clears it. The eligibility limit is 4 MiB of encoded JSON. Decoded
+  memory can be larger. Manual previews and restores load the stored manifest.
+- The polling Keychain lookup runs on a worker. The main actor checks the
+  connection generation and vault identity before publishing the result.
+  Opening a note and synchronous save paths remain separate work under #121.
+- After a move, removal or sync install, a structural scan still reads files
+  and resolves links against the new namespace. Unchanged Markdown reuses
+  parsed links, tags and task states after comparing the full UTF-8 bytes.
+- Live Markdown uses a Yrs writer per editing session. If its previous clock
+  is missing or different, the writer starts a new identity. The Rust regression
+  verifies two identities after 500 consecutive inserts (seed and writer),
+  then merges a rollback branch and a second writer. Independent sessions and
+  standalone edits can still add identities. This does not compact old history.
+
+### Mac measurements
+
+A temporary instrumented debug build of the vault sync probe compared
+`63eda91` and Phase 8C on a loopback Cairn server. Each run synced 100
+four-byte Markdown files and an 8 MiB attachment, then made eight automatic
+previews on one client. The changed previews did not publish. The final
+preview reset the note and replaced the attachment. Counts below cover
+local file body reads, excluding metadata and encrypted archive records.
+
+| Preview | Before | Phase 8C | Before elapsed | Phase 8C elapsed |
+| --- | ---: | ---: | ---: | ---: |
+| Cold | 8,389,008 B | 8,389,008 B | 243 ms | 195 ms |
+| Idle, median of five | 8,389,008 B | 0 B | 228 ms | 163 ms |
+| Same-size note edit | 8,389,008 B | 4 B | 487 ms | 150 ms |
+| Attachment and note reset | 8,389,008 B | 8,388,612 B | 577 ms | 166 ms |
+
+Both runs transferred zero HTTP body bytes during previews. Requests and
+headers still went over the network. Peak process RSS from `/usr/bin/time -l`
+was 60.7 MiB before and 59.7 MiB after. Combined user and system CPU time
+was 0.85 s before and 0.98 s after. Concurrent builds affected scheduling.
+These single runs demonstrate read avoidance, not a reliable speedup or
+energy saving. The client still hashes local bytes and reads collaborative
+replicas. Large shares can exceed the cache and still need a full working set.
+
+### Verification and limits
+
+Run `scripts/private-sync.sh` for same-size attachment edits with restored
+timestamps, baseline advancement and second-client verification.
+`scripts/roundtrip.sh <simulator-UDID>` covers paired Apple clients.
+The native cache test verifies replacement, in-place writes and deletion.
+Physical-device energy, memory pressure, file-provider behavior and
+background scheduling remain release checks. Polling intervals are unchanged.

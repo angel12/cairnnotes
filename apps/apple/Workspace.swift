@@ -435,6 +435,7 @@ enum VaultAction: String, Identifiable {
         await reservation?.acquire()
         defer { reservation?.release() }
         let install = account.map { Self.currentInstall($0) }
+        let prior = root == url ? index : nil
         let result = try await Task.detached(priority: .userInitiated) {
           if isDemo && !FileManager.default.fileExists(atPath: url.path) {
             guard let resources = Bundle.main.resourceURL else {
@@ -456,7 +457,7 @@ enum VaultAction: String, Identifiable {
               try store.resume()
             } catch { syncWarning = "Sample sync pending · " + error.localizedDescription }
           }
-          var result = try VaultIndex(disk)
+          var result = try VaultIndex(disk, reusing: prior)
           if let syncWarning { result.warnings.append(syncWarning) }
           return result
         }.value
@@ -469,6 +470,7 @@ enum VaultAction: String, Identifiable {
           incomingNote = nil
           renamedNote = nil
           automaticSyncResults.removeAll()
+          syncProgress = nil
           syncMessage = nil
           syncNeedsAttention = false
           tabs = []
@@ -547,8 +549,9 @@ enum VaultAction: String, Identifiable {
     let priorRevision = revision
     let generation = syncGeneration
     let before = selection
+    let prior = index
     let result = try await Task.detached(priority: .utility) {
-      try VaultIndex(VaultDisk(root: vault), recoverDrafts: false)
+      try VaultIndex(VaultDisk(root: vault), recoverDrafts: false, reusing: prior)
     }.value
     guard canSync(vault), selection == before, generation == syncGeneration, revision == priorRevision,
       !VaultReservation.isHeld(account), install === Self.installs[account] else { return }
@@ -661,7 +664,7 @@ enum VaultAction: String, Identifiable {
     case .rebuild:
       // Refresh without taking the editor offline or publishing another window's drafts.
       let result = try await Task.detached(priority: .utility) {
-        try VaultIndex(disk, recoverDrafts: false)
+        try VaultIndex(disk, recoverDrafts: false, reusing: snapshot)
       }.value
       guard stillCurrent() else { return }
       let documents = Set(result.documents)

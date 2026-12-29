@@ -233,7 +233,7 @@ struct SyncFolder: Sendable {
 
   func scan() throws -> [String: Data] { try inventory().files }
 
-  func inventory() throws -> Inventory {
+  func inventory(pollCache: PollReadCache? = nil) throws -> Inventory {
     try validate()
     // Prepare presenters once for this scope. The batch itself grants no
     // read access, so NoteFile still coordinates and validates each file.
@@ -244,7 +244,7 @@ struct SyncFolder: Sendable {
       forReadingItemsAt: [disk.root], options: [], writingItemsAt: [], options: [], error: &error
     ) { finish in
       defer { finish() }
-      result = Result { try scanFiles(coordinator) }
+      result = Result { try scanFiles(coordinator, pollCache: pollCache) }
     }
     if let error { throw error }
     guard let result else { throw NoteError.unavailable }
@@ -252,7 +252,7 @@ struct SyncFolder: Sendable {
     return try result.get()
   }
 
-  private func scanFiles(_ coordinator: NSFileCoordinator) throws -> Inventory {
+  private func scanFiles(_ coordinator: NSFileCoordinator, pollCache: PollReadCache?) throws -> Inventory {
     let fm = FileManager.default
     let keys: Set<URLResourceKey> = [
       .isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey, .isHiddenKey,
@@ -298,7 +298,7 @@ struct SyncFolder: Sendable {
       guard names.insert(linkKey(path: path)).inserted else {
         throw VaultIssue("Rename duplicate paths before syncing · " + path)
       }
-      result.files[path] = try disk.file(path).read(coordinator: coordinator)
+      result.files[path] = try disk.file(path).read(coordinator: coordinator, pollCache: pollCache)
     }
     if let failure { throw failure }
     result.skipped.sort()
@@ -456,6 +456,7 @@ actor VaultSync {
   private let state: URL
   private let key: SymmetricKey
   private var archive: SyncArchive
+  private var pollCache = PollReadCache()
   private let liveKey: SymmetricKey
   private let share: String
   // Each window owns a separate engine. Serialize the whole read/modify/write
@@ -833,7 +834,8 @@ actor VaultSync {
     defer { Darwin.close(lock) }
     try await archive.transport.checkOwnership()
     let scanned = Date()
-    let inventory = try folder.inventory()
+    if pollCache.expired || !automatic || hasPendingWork { pollCache = PollReadCache() }
+    let inventory = try folder.inventory(pollCache: automatic && !hasPendingWork ? pollCache : nil)
     let local = inventory.files
     // The lock keeps the baseline fixed for the rest of the preview.
     let applied =
@@ -875,7 +877,14 @@ actor VaultSync {
       // A committed upload whose files already match it needs only the baseline.
       safe = applied != nil && plan.finishes(pending)
     } else {
-      var base = try await archive.files(applied, local: local)
+      var base: [SyncRevision]
+      if automatic, applied != nil, applied == latest, pending == nil {
+        var updated = archive
+        base = try await updated.pollFiles(local: local)
+        archive = updated
+      } else {
+        base = try await archive.files(applied, local: local)
+      }
       let remote = applied == latest ? base : try await archive.files(latest, local: local)
       // A skipped file must never look deleted. Only a file that was never synced
       // can be skipped; otherwise stop and name it.

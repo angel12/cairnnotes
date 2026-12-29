@@ -50,6 +50,7 @@ struct LivePeer: Equatable, Sendable {
 /// The relay orders encrypted deltas. Concurrent writes are merged against
 /// the local replica, including keystrokes typed during a network request.
 @MainActor final class LiveSync {
+  private let writer = LiveWriter()
   private let fileID: UUID
   private let version: UUID
   private let installed: Data
@@ -252,7 +253,7 @@ struct LivePeer: Equatable, Sendable {
     let changed = !recovering && !working.body.utf8.elementsEqual(text.utf8)
     guard changed || integrated != received else { return (text, selection) }
     if viewer && changed { throw NoteError.changed }
-    let local = changed ? try edit(state: working.bytes, body: text, name: "") : working
+    let local = changed ? try writer.write(state: working.bytes, body: text) : working
     let result =
       integrated == received ? local : try merge(state: local.bytes, remote: confirmed.bytes)
     func remap(_ offset: Int) throws -> Int {

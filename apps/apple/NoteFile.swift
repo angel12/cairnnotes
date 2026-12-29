@@ -14,6 +14,59 @@ enum NoteError: LocalizedError {
   }
 }
 
+/// Owned by one VaultSync actor. Only used inside coordinated automatic
+/// previews. Apply, recovery checks and manual scans always read from disk.
+final class PollReadCache {
+  private struct Stamp: Equatable {
+    let identity: Data
+    let generation: Data
+    let size: Int
+    let modified: Date
+
+    init?(_ file: URL) {
+      // Never consult resource values cached by an earlier enumeration.
+      guard let info = try? URL(fileURLWithPath: file.path).resourceValues(forKeys: [
+        .volumeIsLocalKey, .fileResourceIdentifierKey,
+        .generationIdentifierKey, .fileSizeKey, .contentModificationDateKey,
+      ]), info.volumeIsLocal == true, !FileManager.default.isUbiquitousItem(at: file),
+        let identity = info.fileResourceIdentifier as? Data,
+        let generation = info.generationIdentifier as? Data,
+        let size = info.fileSize, let modified = info.contentModificationDate
+      else { return nil }
+      self.identity = identity
+      self.generation = generation
+      self.size = size
+      self.modified = modified
+    }
+  }
+
+  private var entries: [Data: (Stamp, Data)] = [:]
+  private var remaining = 16 * 1024 * 1024
+  private let started = ContinuousClock.now
+  var expired: Bool { started.duration(to: .now) >= .seconds(60) }
+  private(set) var reusedBytes = 0
+
+  fileprivate func read(_ file: URL) throws -> Data {
+    let key = Data(file.path.utf8)
+    if let (stamp, bytes) = entries[key] {
+      if Stamp(file) == stamp {
+        reusedBytes += bytes.count
+        return bytes
+      }
+      remaining += bytes.count
+      entries.removeValue(forKey: key)
+    }
+    guard entries.count < 4096, remaining > 0, let stamp = Stamp(file), stamp.size <= remaining
+    else { return try Data(contentsOf: file) }
+    let bytes = try Data(contentsOf: file)
+    if bytes.count == stamp.size, Stamp(file) == stamp {
+      entries[key] = (stamp, bytes)
+      remaining -= bytes.count
+    }
+    return bytes
+  }
+}
+
 /// File coordination and compare-before-replace for one selected vault.
 struct NoteFile {
   let root: URL
@@ -48,7 +101,10 @@ struct NoteFile {
       readable: info.isReadable == true, download: info.ubiquitousItemDownloadingStatus)
   }
 
-  func read(limit: Int? = nil, coordinator: NSFileCoordinator = NSFileCoordinator()) throws -> Data {
+  func read(
+    limit: Int? = nil, coordinator: NSFileCoordinator = NSFileCoordinator(),
+    pollCache: PollReadCache? = nil
+  ) throws -> Data {
     try validate(url)
     var error: NSError?
     var result: Result<Data, Error>?
@@ -62,6 +118,7 @@ struct NoteFile {
           guard bytes.count <= limit else { throw NoteError.tooLarge }
           return bytes
         }
+        if let pollCache { return try pollCache.read(file) }
         return try Data(contentsOf: file)
       }
     }
