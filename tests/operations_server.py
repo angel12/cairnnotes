@@ -3,12 +3,13 @@ the audit tail, a short load run and a disaster-recovery restore.
 
 Run after `cargo build -p cairn-server`; CAIRN_SERVER overrides the binary.
 """
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
 import secrets
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -59,6 +60,31 @@ def metric(text, name):
     raise AssertionError(f"{name} missing")
 
 
+def backup_during_sync(root, url, share, token):
+    # Hold the source snapshot across incremental backup steps. Run actual HTTP
+    # commits between steps so this check does not depend on thread timing.
+    with closing(sqlite3.connect(root / "db")) as source, closing(sqlite3.connect(":memory:")) as copy:
+        assert source.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        source.execute("BEGIN")
+        prefix = replay(url, share, token)
+        query = "SELECT envelope FROM ops WHERE share=? ORDER BY seq"
+        assert [r[0] for r in source.execute(query, (share,))] == prefix
+        writes = 0
+
+        def advance(_status, remaining, _total):
+            nonlocal writes
+            if remaining and writes < 3:
+                assert op(url, share, token, 100) == 200
+                writes += 1
+
+        source.backup(copy, pages=1, progress=advance)
+        assert writes == 3
+        assert copy.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert [r[0] for r in copy.execute(query, (share,))] == prefix
+        current = replay(url, share, token)
+        assert current[:len(prefix)] == prefix and len(current) == len(prefix) + writes
+
+
 def run(root):
     small, large = (secrets.token_hex(16) for _ in range(2))
     token, token2 = (secrets.token_hex(32) for _ in range(2))
@@ -66,7 +92,7 @@ def run(root):
     (root / "grants").write_text(json.dumps([
         dict(share=small, token_hash=digest(token), write=True),
         dict(share=large, token_hash=digest(token2), write=True)]))
-    (root / "quotas.json").write_text(json.dumps({"default": 1000, "shares": {large: 100_000}}))
+    (root / "quotas.json").write_text(json.dumps({"default": 1000, "total": 6000, "shares": {large: 100_000}}))
 
     # Monitoring is off without a token; short tokens refuse to start.
     with serve(root) as url:
@@ -83,10 +109,10 @@ def run(root):
         # The default quota bounds a share; the override lets another grow.
         assert op(url, small, token, 600) == 200
         assert op(url, small, token, 600) == 507
-        assert op(url, small, token, 300) == 200
+        backup_during_sync(root, url, small, token)
         assert op(url, large, token2, 5000) == 200
         assert call(url, f"/v1/shares/{small}/next/start", "wrong")[0] == 403
-        assert len(replay(url, small, token)) == 2
+        assert len(replay(url, small, token)) == 4
 
         status, body, headers = call(url, "/metrics", monitor)
         assert status == 200 and headers["Content-Type"].startswith("text/plain; version=0.0.4")
@@ -96,12 +122,17 @@ def run(root):
         assert metric(text, "cairn_http_denied_total") >= 3
         assert metric(text, "cairn_storage_payload_bytes") >= 5900
         assert metric(text, "cairn_quota_default_bytes") == 1000
+        assert metric(text, "cairn_quota_total_bytes") == 6000
+        assert 0 < metric(text, "cairn_database_wal_bytes") <= metric(text, "cairn_database_file_bytes")
         assert metric(text, "cairn_shares_near_quota") == 1
         assert 'cairn_http_requests_total{route="ops",class="5xx"} 1' in text
         assert token not in text and digest(token) not in text
 
         status, body, _ = call(url, "/ops/v1/status", monitor)
         state = json.loads(body)
+        assert state["total_quota_bytes"] == 6000
+        storage = state["storage"]
+        assert storage["database_file_bytes"] == (root / "db").stat().st_size + storage["wal_bytes"]
         assert state["quota_rejections"] == 1 and state["errors"] == 1 and state["quota_bytes"] == 1000
         largest = {s["share"]: s for s in state["storage"]["largest_shares"]}
         assert largest[small]["quota_bytes"] == 1000 and largest[small]["percent"] == 90
@@ -124,7 +155,14 @@ def run(root):
                           for _ in range(2))
         assert call(url, f"/v1/shares/{small}/parts", token, frames,
                     headers={"X-Cairn-Retention": "1"})[0] == 507
-        assert len(replay(url, small, token)) == 2
+        assert len(replay(url, small, token)) == 4
+
+        # The large share has room, but the total budget also has just 100 bytes left.
+        assert call(url, f"/v1/shares/{large}/parts", token2, frames,
+                    headers={"X-Cairn-Retention": "1"})[0] == 507
+        assert len(replay(url, large, token2)) == 1
+        total_rows = json.loads(call(url, "/ops/v1/audit?share=total", monitor)[1])["audit"]
+        assert [r["action"] for r in total_rows] == ["quota.set"]
 
         # Health reflects the grants file the server re-reads.
         good = (root / "grants").read_bytes()
@@ -136,6 +174,7 @@ def run(root):
     # Restarting without CAIRN_QUOTAS keeps the stored quotas.
     with serve(root) as url:
         assert op(url, small, token, 600) == 507
+        assert op(url, large, token2, 101) == 507
         before = {small: replay(url, small, token), large: replay(url, large, token2)}
 
     # A stopped server leaves everything in the main database file.
@@ -165,6 +204,7 @@ def run(root):
         assert call(url, "/healthz")[0] == 200
         assert {small: replay(url, small, token), large: replay(url, large, token2)} == before
         assert op(url, small, token, 600) == 507, "quotas survive a restore"
+        assert op(url, large, token2, 101) == 507, "total quota survives a restore"
 
     # A short, repeatable load run with integrity checks.
     load = subprocess.run([sys.executable, ROOT / "scripts" / "load-test.py", "--shares", "2",

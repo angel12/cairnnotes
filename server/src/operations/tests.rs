@@ -59,6 +59,31 @@ fn quotas_bound_ops_and_live_payloads_together() {
 }
 
 #[test]
+fn total_budget_includes_existing_shares_live_rooms_and_overrides() {
+    let db = database();
+    append(&db, A, 1, 60).unwrap();
+    let config =
+        QuotaConfig::parse(br#"{"total":100,"shares":{"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb":500}}"#)
+            .unwrap();
+    apply_quotas(&db, &config).unwrap();
+    let live = "INSERT INTO live_ops_v1(share,room,seq,id,data) VALUES(?1,'r',1,'x',?2)";
+    let refused = db.execute(live, params![B, vec![1u8; 41]]).unwrap_err();
+    assert_eq!(sqlite_status(refused), StatusCode::INSUFFICIENT_STORAGE);
+    db.execute(live, params![B, vec![1u8; 40]]).unwrap();
+    assert_eq!(
+        sqlite_status(append(&db, B, 1, 1).unwrap_err()),
+        StatusCode::INSUFFICIENT_STORAGE
+    );
+    apply_quotas(&db, &QuotaConfig::parse(br#"{"total":50}"#).unwrap()).unwrap();
+    assert_eq!(storage(&db).unwrap().bytes, 100);
+    db.execute("DELETE FROM ops WHERE share=?1", [A]).unwrap();
+    append(&db, B, 1, 10).unwrap();
+    apply_quotas(&db, &QuotaConfig::default()).unwrap();
+    append(&db, A, 1, 100).unwrap();
+    assert!(QuotaConfig::parse(br#"{"total":9223372036854775808}"#).is_err());
+}
+
+#[test]
 fn other_errors_keep_their_status() {
     let db = database();
     append(&db, A, 1, 30).unwrap();
