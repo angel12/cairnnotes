@@ -252,7 +252,13 @@ import Foundation
       return
     }
     if let access = preview.access { print(access.rawValue, preview.canApply) }
-    for (old, new) in preview.moves { print("move", old, "->", new) }
+    for (old, new) in preview.moves {
+      print("move", old, "->", new)
+      if let id = preview.plan.localIDs?[old],
+        preview.plan.result.contains(where: { $0.fileID == id && $0.path == new }) {
+        print("verified rename", old, "->", new)
+      }
+    }
     print("versions", preview.history.count, "changes", preview.plan.changes.count)
     if args[2] == "sync" { try await engine.apply(preview.plan) }
   }

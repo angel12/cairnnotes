@@ -731,6 +731,8 @@ actor VaultSync {
     let uploads: Bool
     let warnings: [String]
     let originals: [String: Data?]?
+    // Optional for journals written before rename tracking.
+    let moveIDs: [String: UUID]?
   }
 
   private func loadPlan(applied: UUID?, local: [String: Data]) async throws -> SyncPlan? {
@@ -760,7 +762,7 @@ actor VaultSync {
     for (path, bytes) in marker.originals ?? [:] { original[path] = bytes }
     return SyncPlan(
       parent: marker.uploads ? version.parent : version.id, target: version.id,
-      local: original, result: files, changes: [], warnings: marker.warnings)
+      local: original, result: files, changes: [], warnings: marker.warnings, localIDs: marker.moveIDs)
   }
 
   private func record(_ plan: SyncPlan, writesFiles: Bool) throws {
@@ -768,10 +770,19 @@ actor VaultSync {
     if writesFiles && plan.downloadOriginals == nil {
       data = try JSONEncoder().encode(plan)
     } else {
+      // Preserve the pre-install identity even if the download also replaces
+      // the old name. Keep compact journals independent of unchanged files.
+      var moveIDs: [String: UUID] = [:]
+      if writesFiles, let ids = plan.localIDs {
+        let destinations = Dictionary(uniqueKeysWithValues: plan.result.map { ($0.fileID, $0.path) })
+        for (path, id) in ids {
+          if let destination = destinations[id], destination != path { moveIDs[path] = id }
+        }
+      }
       data = try JSONEncoder().encode(
         PendingMarker(
           snapshot: plan.target, uploads: plan.uploads, warnings: plan.warnings,
-          originals: writesFiles ? plan.downloadOriginals : nil))
+          originals: writesFiles ? plan.downloadOriginals : nil, moveIDs: moveIDs.isEmpty ? nil : moveIDs))
     }
     guard let sealed = try AES.GCM.seal(data, using: key).combined else {
       throw SyncFault.invalidConfiguration

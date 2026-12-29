@@ -190,10 +190,19 @@ with tempfile.TemporaryDirectory() as tmp:
         assert (peer/"Vault"/"Note recovered 2.md").read_text() == "after download"
         assert (peer/"Vault"/"New.md").read_text() == "added"
         assert (peer/"Vault"/"Media.bin").read_bytes() == attachment
+        delayed = root/"delayed"
+        (delayed/"Vault").mkdir(parents=True)
+        run(delayed, code)
         (vault/"New.md").rename(vault/"Journal.md")
         run(source, code, "interrupt-upload")
         assert "move New.md -> Journal.md" in run(source, code)
         assert not journal.exists()
+        # Download both revisions together, then lose the baseline write.
+        (vault/"New.md").write_text("replacement")
+        run(source, code)
+        run(delayed, code, "interrupt-download")
+        assert "verified rename New.md -> Journal.md" in run(delayed, code)
+        assert files(delayed/"Vault") == files(vault)
     print("Recovery passed: compact upload and download journals, deferred installs and racing edits")
 
 
