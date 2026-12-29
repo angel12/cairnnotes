@@ -14,11 +14,7 @@ struct SavedLayout: Codable, Equatable {
     copy.history?.remap({ $0 }, valid: valid)
     copy.tabs = Array(tabs.filter(valid.contains).prefix(8))
     copy.selection = selection.flatMap { valid.contains($0) ? $0 : nil } ?? copy.tabs.first
-    if var trail = copy.history, trail.current == nil, let fallback = copy.selection {
-      trail.current =
-        trail.back.last?.path == fallback ? trail.back.popLast() : Visit(path: fallback)
-      copy.history = trail
-    }
+    copy.history?.reconcile(copy.selection)
     copy.reference = reference.flatMap { valid.contains($0) ? $0 : nil }
     return copy
   }

@@ -21,6 +21,19 @@ struct NavigationTrail: Codable, Equatable {
     forward = []
   }
 
+  // A missing visit after a refresh isn't a new navigation. Keep both stacks.
+  mutating func reconcile(_ path: String?) {
+    guard current?.path != path else { return }
+    guard current == nil, let path else { return visit(path.map { Visit(path: $0) }) }
+    if back.last?.path == path {
+      current = back.popLast()
+    } else if forward.last?.path == path {
+      current = forward.popLast()
+    } else {
+      current = Visit(path: path)
+    }
+  }
+
   mutating func remap(_ follow: (String) -> String, valid: Set<String>? = nil) {
     func mapped(_ visit: Visit) -> Visit? {
       let path = follow(visit.path)
@@ -83,7 +96,16 @@ extension VaultIndex {
       choice.alias
       ?? ((choice.path as NSString).lastPathComponent as NSString).deletingPathExtension
     guard !(label + suffix).contains(where: { "[]|\\\r\n".contains($0) }) else { return nil }
-    let markup = "[[/" + name + suffix + "|" + label + "]]"
+    let markup: String
+    if name.contains("%") {
+      let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~/"))
+      guard let destination = name.addingPercentEncoding(withAllowedCharacters: allowed) else {
+        return nil
+      }
+      markup = "[" + label + "](</" + destination + suffix + ">)"
+    } else {
+      markup = "[[/" + name + suffix + "|" + label + "]]"
+    }
     guard let link = noteLinks(source: markup).first, link.length == markup.utf16.count,
       target(link, from: source) == choice.path, link.fragment == fragment
     else { return nil }

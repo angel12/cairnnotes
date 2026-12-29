@@ -536,7 +536,7 @@ enum VaultAction: String, Identifiable {
           search = ""
           inkJump = nil
         }
-        if trail.current?.path != chosen { trail.visit(chosen.map { Visit(path: $0) }) }
+        trail.reconcile(chosen)
         anchor = keepEditor ? nil : trail.current?.fragment
         selection = chosen
         newDrawing = editNewDrawing && selection == preferred ? preferred : nil
@@ -588,7 +588,7 @@ enum VaultAction: String, Identifiable {
     } else {
       selection = result.documents.first
     }
-    if trail.current?.path != selection { trail.visit(selection.map { Visit(path: $0) }) }
+    trail.reconcile(selection)
     revision = UUID()
     syncIndexRevision = UUID()
   }
@@ -707,7 +707,7 @@ enum VaultAction: String, Identifiable {
           selection = result.documents.first
         }
       }
-      if trail.current?.path != selection { trail.visit(selection.map { Visit(path: $0) }) }
+      trail.reconcile(selection)
     case .notes(let updated, let contentChanged):
       index = updated
       if !contentChanged { return }

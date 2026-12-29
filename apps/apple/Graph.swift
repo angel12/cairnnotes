@@ -3,7 +3,7 @@ import SwiftUI
 extension VaultIndex {
   func map(query: String, focus: String?, depth: Int, isolates: Bool) -> GraphMap {
     let paths = documents
-    let matches = Set(search(query))
+    let matches = Set(searchPage(query).paths)
     var ids: [String: UInt32] = [:]
     for (i, path) in paths.enumerated() { ids[path] = UInt32(i) }
     var edges = [GraphEdge]()

@@ -24,7 +24,8 @@ final class NavigationTests: XCTestCase {
       [.query(query)])
     XCTAssertTrue(index.search("task:x").isEmpty)
     for invalid in [
-      "Lake OR", "/Lake shore/", "(unclosed", "[region", "unknown:term", "/regex/", "is:missing",
+      "Lake OR", "/Lake shore/", "[region:/west/]", "(unclosed", "[region", "unknown:term",
+      "/regex/", "is:missing",
     ] {
       XCTAssertNotNil(index.searchPage(invalid).issue, invalid)
     }
@@ -78,22 +79,28 @@ final class NavigationTests: XCTestCase {
     let trip = try XCTUnwrap(index.quickResults("Trip").first)
     XCTAssertEqual(
       index.wikiMarkup(trip, from: "Ref.md", fragment: nil), "[[/Trip (2024).md|Trip (2024)]]")
+    index.addNote("Trip%20Plan.md", body: "")
+    let percent = try XCTUnwrap(index.quickResults("Trip%20Plan").first)
+    XCTAssertNotNil(index.wikiMarkup(percent, from: "Ref.md", fragment: "Map"))
   }
 
   func testMovePreviewSeparatesManualReferencesWithoutWriting() throws {
     let disk = try temporaryVault()
     let ref =
-      "---\nrelated: \"[[Base]]\"\n---\n[[Base#^camp]]\n\n[home]: Base.md\n> [quote]: Base.md\n[more]:\n  Base.md\n"
+      "---\nrelated: \"[[Base]]\"\n---\n[[Base#^camp]]\n\n[home\npage]: Base.md\n> [quote]: Base.md\n[more]:\n  Base.md\n"
     try disk.create("Ref.md", data: Data(ref.utf8))
     try disk.create("Base.md", data: Data("Here ^camp".utf8))
     let board =
       #"{"nodes":[{"id":"1","type":"file","file":"Base.md","x":0,"y":0,"width":20,"height":40}],"edges":[]}"#
+    try disk.create("Escaped.md", data: Data(#"[trip]: Trip\(2024\).md"#.utf8))
     try disk.create("Trip.canvas", data: Data(board.utf8))
     let index = try VaultIndex(disk)
     let plan = try index.plan(from: "Base.md", to: "New.md")
     let warnings = index.manualReferences(from: plan.from)
     XCTAssertEqual(warnings.filter { $0.contains("reference definition") }.count, 3)
-    for label in ["property link", "reference definition", "Canvas file card"] {
+    XCTAssertTrue(
+      index.manualReferences(from: "Trip(2024).md").contains { $0.contains("Escaped.md") })
+    for label in ["property link", "Canvas file card"] {
       XCTAssertTrue(warnings.contains { $0.contains(label) }, "\(warnings)")
     }
     let changed = try XCTUnwrap(plan.changes.first)

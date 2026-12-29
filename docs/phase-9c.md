@@ -4,7 +4,7 @@
 
 Type `[[` and a name in the Apple editor. Up to five suggestions appear above the status line. The Links menu also offers **Insert link** and **Preview notes**. Expand a path for the first 480 characters of saved source. Add `#Heading` or `#^block` to the query to carry a fragment through selection. Open a missing or ambiguous wikilink to choose a target manually.
 
-Quick Switcher, the reference picker and link suggestions share a ranking. Exact filenames come first, then exact aliases. Matching words can span a folder and a single alias. Top-level `aliases` and legacy `alias` accept strings or lists of strings. Existing links still resolve by path. Inserted links use a vault-root path and a display label. The editor verifies the destination after parsing the proposed text. Use Source on lines with pipes and for complex labels.
+Quick Switcher, the reference picker and link suggestions share a ranking. Exact filenames come first, then exact aliases. Matching words can span a folder and a single alias. Top-level `aliases` and legacy `alias` accept strings or lists of strings. Existing links still resolve by path. Inserted links use a vault-root path and a display label. Filenames containing a percent sign use Markdown links so literal percent escapes resolve in both apps. The editor verifies the destination after parsing the proposed text. Use Source on lines with pipes and for complex labels.
 
 If Quick Switcher has no matches, confirm **Create** to make a plain note at the vault root. Cairn checks the current disk index for conflicting names or aliases before a non-overwriting write. Use New note for folders, names containing dots and templates. Opening a missing link never creates a file automatically.
 

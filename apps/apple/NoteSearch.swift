@@ -75,10 +75,15 @@ indirect enum NoteQuery {
           i += 1
         } else if token.hasPrefix("[") {
           guard token.hasSuffix("]") else { throw invalid }
-          let pair = token.dropFirst().dropLast().split(
+          let pair = try token.dropFirst().dropLast().split(
             separator: ":", maxSplits: 1, omittingEmptySubsequences: false
           )
-          .map { $0.replacingOccurrences(of: "\"", with: "").trimmingCharacters(in: .whitespaces) }
+          .map {
+            let part = $0.trimmingCharacters(in: .whitespaces)
+            if part.count > 1 && part.hasPrefix("/") && part.hasSuffix("/") { throw invalid }
+            return part.replacingOccurrences(of: "\"", with: "").trimmingCharacters(
+              in: .whitespaces)
+          }
           guard let name = pair.first, !name.isEmpty else { throw invalid }
           item = .property(name, pair.count == 2 ? pair[1] : "")
         } else {
@@ -93,8 +98,11 @@ indirect enum NoteQuery {
             else { throw invalid }
             token = String(token[token.index(after: colon)...])
           }
-          if token.hasPrefix("/")
-            && (token.hasSuffix("/") || tokens[i...].contains(where: { $0.hasSuffix("/") }))
+          if token.hasPrefix("/") && token.count > 1
+            && (token.hasSuffix("/")
+              || tokens[i...].prefix(while: { !$0.contains(":") && $0 != "OR" }).contains(where: {
+                $0.hasSuffix("/")
+              }))
           {
             throw invalid
           }

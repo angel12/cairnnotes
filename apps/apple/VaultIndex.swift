@@ -410,7 +410,8 @@ struct VaultIndex {
               guard content <= end else { continue }
               let title = raw.substring(with: NSRange(location: content, length: end - content))
               if let excerpt = title.excerpt(matching: value) {
-                return (task.checked ? "- [x]" : "- [ ]") + excerpt
+                return (task.checked ? "- [x] " : "- [ ] ")
+                  + excerpt.trimmingCharacters(in: .whitespaces)
               }
           }
             return nil
@@ -623,7 +624,7 @@ struct VaultIndex {
         warnings.append(path + " · unavailable for review")
         continue
       }
-      let decoded = body.removingPercentEncoding ?? body
+      let decoded = body.replacingOccurrences(of: "\\", with: "")
       guard path == from || decoded.localizedCaseInsensitiveContains(stem) || body.contains("%")
       else { continue }
       var header = false
@@ -634,12 +635,12 @@ struct VaultIndex {
         if header, line == "---" || line == "..." { header = false; continue }
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         // A definition may follow a quote/list marker and put its URL on the next line.
-        let definition = trimmed.contains("[") && trimmed.contains("]:")
+        let definition = trimmed.contains("]:")
         guard definition || (header && (trimmed.contains("[") || trimmed.contains("]("))) else {
           continue
         }
         if path == from || (definition && trimmed.hasSuffix("]:"))
-          || (trimmed.removingPercentEncoding ?? trimmed).localizedCaseInsensitiveContains(stem)
+          || trimmed.replacingOccurrences(of: "\\", with: "").localizedCaseInsensitiveContains(stem)
           || trimmed.contains("%")
         {
           warnings.append(
