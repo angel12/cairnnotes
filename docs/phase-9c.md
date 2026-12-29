@@ -30,7 +30,7 @@ The [search test](../tests/apple/NavigationTests.swift) uses three notes. A disp
 | `[region:west]` | Camp.md · `region: west` |
 | `(Lake OR Forest) -file:Map` | Camp.md · `Lake shore` and Trail.md · `Forest` |
 
-Cairn shows one excerpt per path. Quote literal punctuation such as a colon in a plain term. Regular expressions, nested property traversal and the full Obsidian operator set are outside this subset. Unknown operators, unbalanced groups and queries above 4,096 bytes, 128 tokens or 12 levels report a search error.
+Cairn shows one excerpt per path. Quote literal punctuation such as a colon in a plain term. Use `"/Lake" path:Archive/` to find literal `/Lake` under Archive. Obsidian reads `/Lake path:Archive/` as a regular expression, which Cairn rejects. Regular expressions, nested property traversal and the full Obsidian operator set are outside this subset. Unknown operators, unbalanced groups and queries above 4,096 bytes, 128 tokens or 12 levels report a search error.
 
 ## Return to a location
 

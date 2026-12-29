@@ -100,9 +100,7 @@ indirect enum NoteQuery {
           }
           if token.hasPrefix("/")
             && (token.dropFirst().hasSuffix("/")
-              || tokens[i...].prefix(while: { !$0.contains(":") }).contains(where: {
-                $0.hasSuffix("/")
-              }))
+              || tokens[i...].contains(where: { $0.hasSuffix("/") }))
           {
             throw invalid
           }
