@@ -34,7 +34,9 @@ pub fn note_tasks(source: &str) -> Vec<NoteTask> {
     let mut current: Option<NoteTask> = None;
     let mut depth = 0u32;
     let (mut cursor, mut units) = (0, 0);
-    for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
+    let comments = crate::structure::comments(source);
+    let masked = crate::structure::mask(source, &comments);
+    for (event, range) in Parser::new_ext(&masked, options).into_offset_iter() {
         // Any block boundary ends the item's own text; inline tags do not.
         let boundary = match &event {
             Event::Start(tag) => !is_inline(&tag.to_end()),

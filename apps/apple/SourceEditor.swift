@@ -48,7 +48,8 @@ import SwiftUI
       view.accessibilityLabel = mode.label
     #endif
     // Coalesce rapid input on large notes. Only styling waits, never the text binding.
-    if storage.length > 32_000 && mode == .formatted && presentation.hasPendingEdit(storage.string)
+    if presentation.folds.isEmpty && storage.length > 32_000 && mode == .formatted
+      && presentation.hasPendingEdit(storage.string)
     {
       pendingStyle = Task { [weak self, weak storage] in
         try? await Task.sleep(for: .milliseconds(100))
@@ -77,10 +78,43 @@ import SwiftUI
         self.text = text
         self.session = session
       }
+
+      private weak var observedUndo: UndoManager?
+      private func observeUndo(_ manager: UndoManager?) {
+        guard manager !== observedUndo else { return }
+        let center = NotificationCenter.default
+        for name in [Notification.Name.NSUndoManagerDidUndoChange, .NSUndoManagerDidRedoChange] {
+          if let old = observedUndo { center.removeObserver(self, name: name, object: old) }
+          if let manager {
+            center.addObserver(
+              self, selector: #selector(historyChanged), name: name, object: manager)
+          }
+        }
+        observedUndo = manager
+      }
+
+      // AppKit can undo an insertText replacement without sending textDidChange.
+      // Only forward edits for this editor and only if the binding missed the change.
+      @MainActor @objc private func historyChanged(_ event: Notification) {
+        guard let manager = event.object as? UndoManager,
+          manager === session.view.undoManager, session.view.delegate === self,
+          session.view.isEditable, !session.liveComposing,
+          !session.liveText.utf8.elementsEqual(text.wrappedValue.utf8)
+        else { return }
+        text.wrappedValue = session.liveText
+        session.refresh()
+      }
+      // A delete at a fold boundary first shows what it would remove.
+      func textView(
+        _ textView: NSTextView, shouldChangeTextIn range: NSRange, replacementString: String?
+      ) -> Bool {
+        !session.expandFolds(at: range)
+      }
       func textDidChange(_ notification: Notification) {
         guard let view = notification.object as? NSTextView else { return }
         // Uncommitted input-method text is not the user's text yet; it is staged on commit.
         guard !view.hasMarkedText() else { return session.refresh() }
+        observeUndo(view.undoManager)
         text.wrappedValue = view.string
         session.refresh()
       }
@@ -148,6 +182,11 @@ import SwiftUI
       init(_ text: Binding<String>, session: EditorSession) {
         self.text = text
         self.session = session
+      }
+      func textView(
+        _ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String
+      ) -> Bool {
+        !session.expandFolds(at: range)
       }
       func textViewDidChange(_ view: UITextView) {
         // Uncommitted input-method text is not the user's text yet; it is staged on commit.

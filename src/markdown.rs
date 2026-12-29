@@ -14,6 +14,7 @@ pub enum MarkdownStyle {
     Highlight,
     Code,
     Metadata,
+    Comment,
     Quote,
     Link,
     ListMarker,
@@ -78,8 +79,10 @@ pub fn markdown_spans(source: &str) -> Vec<MarkdownSpan> {
     let mut literal_end = 0;
     let mut inline_ends = Vec::new();
     let mut previous_end = 0;
-    for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
-        let raw = &source[range.clone()];
+    let comments = crate::structure::comments(source);
+    let masked = crate::structure::mask(source, &comments);
+    for (event, range) in Parser::new_ext(&masked, options).into_offset_iter() {
+        let raw = &masked[range.clone()];
         let (start, end) = (range.start, range.end);
         // The last child covers the end of the label, including any nested
         // image or code span. An empty link follows its own full start range.
@@ -191,6 +194,9 @@ pub fn markdown_spans(source: &str) -> Vec<MarkdownSpan> {
             emit(start..start + edge, Style::Delimiter);
             emit(end - edge..end, Style::Delimiter);
         }
+    }
+    for range in comments {
+        emit(range, Style::Comment);
     }
     spans
 }
@@ -308,6 +314,10 @@ fn table_budget_prefix(source: &str) -> usize {
 /// total cells read and cell length are all capped; a notice reports each cut.
 #[uniffi::export]
 pub fn markdown_tables(source: &str) -> MarkdownTables {
+    let visible = source
+        .contains("%%")
+        .then(|| crate::structure::reading_source(source));
+    let source = visible.as_deref().unwrap_or(source);
     let options = Options::ENABLE_TABLES | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
     let mut result = MarkdownTables::default();
     let readable = table_budget_prefix(source);

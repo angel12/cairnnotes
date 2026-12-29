@@ -6,6 +6,8 @@ enum NoteCommand: String, CaseIterable {
   case collections = "Open Canvas and Bases"
   case layouts = "Bookmarks and workspaces"
   case reader = "Open reading view"
+  case outline = "Outline, folding and footnotes"
+  case find = "Find and replace"
   case quick = "Quick switcher"
   case today = "Open today’s note"
   case newNote = "New note"
@@ -26,6 +28,7 @@ enum NoteCommand: String, CaseIterable {
 
   var shortcut: String {
     switch self {
+    case .find: "⌘F"
     case .quick: "⌘O"
     case .newNote: "⌘N"
     case .todos: "⌃⌘T"

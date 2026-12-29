@@ -37,6 +37,138 @@ final class MarkdownTests: XCTestCase {
     XCTAssertEqual(storage.string, "---\n---\n🌲 ==hello==")
   }
 
+  @MainActor func testOutlineRevealsNestedMatchesWithoutChangingSource() throws {
+    let editor = EditorSession()
+    let source = "# 🌲\r\n- outer\r\n  - child\r\n# Next\r\n%%hidden%%"
+    #if os(macOS)
+      editor.view.string = source
+      let storage = try XCTUnwrap(editor.view.textStorage)
+    #else
+      editor.view.text = source
+      let storage = editor.view.textStorage
+    #endif
+    editor.refresh()
+    let folds = Set(noteStructure(source: source).compactMap(\.fold))
+    let child = (source as NSString).range(of: "child")
+    editor.liveSelection = child
+    editor.applyOutline(folds, jump: nil, source: source)
+    XCTAssertEqual(editor.presentation.folds.count, 3)
+    func size() throws -> CGFloat {
+      try XCTUnwrap(
+        storage.attribute(.font, at: child.location, effectiveRange: nil) as? EditorFont
+      ).pointSize
+    }
+    XCTAssertLessThan(try size(), 1)
+    editor.reveal(child)
+    XCTAssertEqual(editor.liveSelection, child)
+    XCTAssertEqual(editor.presentation.folds.count, 1)
+    XCTAssertGreaterThan(try size(), 1)
+    XCTAssertEqual(Array(storage.string.utf8), Array(source.utf8))
+    storage.replaceCharacters(in: child, with: "new")
+    editor.refresh()
+    XCTAssertTrue(editor.presentation.folds.isEmpty)
+    editor.applyOutline(folds, jump: 0, source: source)
+    XCTAssertTrue(editor.presentation.folds.isEmpty)
+  }
+
+  @MainActor func testReturnToRepeatedFootnote() throws {
+    let editor = EditorSession()
+    let source = "🌲 [^a] [^a] [^1]\n\n[^a]: Apple\n\n[^1]: Pear"
+    #if os(macOS)
+      editor.view.string = source
+    #else
+      editor.view.text = source
+    #endif
+    for label in ["a", "1"] {
+      let text = source as NSString
+      let range = text.range(
+        of: "[^\(label)]", options: .backwards,
+        range: text.lineRange(for: NSRange(location: 0, length: 0)))
+      let back = try XCTUnwrap(editor.followFootnote(at: range.location + 1))
+      XCTAssertEqual(editor.liveCaret, text.range(of: "[^\(label)]:").location)
+      XCTAssertEqual(back, range)
+      editor.reveal(back)
+      XCTAssertEqual(editor.liveSelection, range)
+    }
+  }
+
+  func testFindRangesAndWrapping() {
+    let source = "🌲 Bold\r\nbold e\u{301} 👩‍💻"
+    let matches = NoteMatches(source, query: "bold", matchCase: false)
+    XCTAssertEqual(
+      matches.ranges, [NSRange(location: 3, length: 4), NSRange(location: 9, length: 4)])
+    XCTAssertEqual(matches.index(from: matches.ranges[0], backwards: true), 1)
+    XCTAssertEqual(matches.index(from: matches.ranges[1], backwards: false), 0)
+    XCTAssertEqual(NoteMatches(source, query: "bold", matchCase: true).ranges, [matches.ranges[1]])
+    XCTAssertTrue(NoteMatches(source, query: "", matchCase: false).ranges.isEmpty)
+    XCTAssertTrue(NoteMatches(source, query: "👩", matchCase: false).ranges.isEmpty)
+    XCTAssertEqual(NoteMatches(source, query: "é", matchCase: false).ranges.first?.length, 2)
+  }
+
+  @MainActor func testReplaceAllIsOneUndoAndStaleMatchesCannotWrite() throws {
+    let source = "🌲 bold\r\n**BOLD** and bold"
+    let session = EditorSession()
+    let view = session.view
+    let target = (source as NSString).range(of: "bold")
+    #if os(macOS)
+      let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 500, height: 500), styleMask: .titled,
+        backing: .buffered, defer: false)
+      window.contentView = view
+      window.makeFirstResponder(view)
+      let storage = try XCTUnwrap(view.textStorage)
+      view.string = source
+      view.setSelectedRange(target)
+    #else
+      let window = try XCTUnwrap(
+        UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first?.keyWindow)
+      view.frame = window.bounds
+      window.addSubview(view)
+      defer { view.removeFromSuperview() }
+      view.becomeFirstResponder()
+      let storage = view.textStorage
+      view.text = source
+      view.selectedRange = target
+    #endif
+    // The bar owns keyboard focus when the user presses Replace All.
+    var buffer = source
+    let delegate = SourceEditor.Delegate(
+      .init(get: { buffer }, set: { buffer = $0 }), session: session)
+    view.delegate = delegate
+    defer { withExtendedLifetime(delegate) { view.delegate = nil } }
+    #if os(macOS)
+      window.makeKeyAndOrderFront(nil)
+      defer { window.orderOut(nil) }
+      let field = NSTextField()
+      view.addSubview(field)
+      window.makeFirstResponder(field)
+    #else
+      let field = UITextField()
+      window.addSubview(field)
+      defer { field.removeFromSuperview() }
+      field.becomeFirstResponder()
+    #endif
+    let matches = NoteMatches(source, query: "bold", matchCase: false)
+    let undo = try XCTUnwrap(view.undoManager)
+    undo.removeAllActions()
+    XCTAssertTrue(matches.replace(in: session, with: "草", all: true))
+    XCTAssertEqual(storage.string, "🌲 草\r\n**草** and 草")
+    XCTAssertEqual(buffer, storage.string)
+    XCTAssertFalse(matches.replace(in: session, with: "stale", all: true))
+
+    undo.undo()
+    XCTAssertEqual(Data(storage.string.utf8), Data(source.utf8))
+    XCTAssertEqual(session.liveText, source)
+    XCTAssertEqual(buffer, source)
+    undo.redo()
+    XCTAssertEqual(buffer, "🌲 草\r\n**草** and 草")
+    undo.undo()
+    XCTAssertEqual(buffer, source)
+    session.reveal(target)
+    XCTAssertTrue(matches.replace(in: session, with: "", all: false))
+    XCTAssertEqual(storage.string, "🌲 \r\n**BOLD** and bold")
+  }
+
   @MainActor func testEditAndSwitch() throws {
     let source = "# Heading\r\n\r\n🏔️ **bold** and *italic* [[North/Camp|Camp]]\r\n"
     let session = EditorSession()
@@ -63,7 +195,8 @@ final class MarkdownTests: XCTestCase {
       view.selectedRange = target
     #endif
     func size(_ index: Int) throws -> CGFloat {
-      try XCTUnwrap(storage.attribute(.font, at: index, effectiveRange: nil) as? EditorFont).pointSize
+      try XCTUnwrap(storage.attribute(.font, at: index, effectiveRange: nil) as? EditorFont)
+        .pointSize
     }
     session.refresh()
     XCTAssertLessThan(try size(0), 1)

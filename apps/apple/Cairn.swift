@@ -79,6 +79,10 @@ struct NoteView: View {
   @State private var confirmTrash = false
   @State private var links: [NoteLink] = []
   @State private var previewImage: String?
+  @State private var showingOutline = false
+  @State private var outlineSource = ""
+  @State private var footnoteReturn: (source: String, range: NSRange)?
+  @State private var findRequest: UUID?
   @State private var showingCommands = false
   @State private var pendingCommand: NoteCommand?
   @State private var properties: Properties?
@@ -109,6 +113,11 @@ struct NoteView: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
+      if let findRequest {
+        NoteFindBar(editor: editor, text: bodyText, request: findRequest) {
+          self.findRequest = nil
+        }.disabled(!available(.find))
+      }
       SourceEditor(
         text: Binding(get: { bodyText }, set: update), loadRevision: loadRevision,
         editable: !busy && !syncPending && !library.loading && original != nil,
@@ -147,7 +156,8 @@ struct NoteView: View {
     #endif
     .background { shortcuts }
     .onChange(
-      of: showingCommands || properties != nil || showingTables || previewImage != nil
+      of: showingOutline || showingCommands || properties != nil || showingTables
+        || previewImage != nil
         || confirmTrash
     ) { _, presented in
       library.noteSheetOpen = presented
@@ -176,6 +186,11 @@ struct NoteView: View {
         if !model.header.utf8.elementsEqual(updated.utf8) {
           editor.insert(updated, at: range)
         }
+      }
+    }
+    .sheet(isPresented: $showingOutline) {
+      NoteOutline(source: outlineSource, initial: editor.presentation.folds) { folds, jump in
+        editor.applyOutline(folds, jump: jump, source: outlineSource)
       }
     }
     .sheet(isPresented: $showingTables) { TableViewer(tables: tables) }
@@ -401,6 +416,11 @@ struct NoteView: View {
     case .todos: library.action = .todos
     case .collections: library.action = .collections
     case .layouts: library.action = .layouts
+    case .outline:
+      guard !editor.liveComposing else { return }
+      outlineSource = editor.liveText
+      showingOutline = true
+    case .find: findRequest = UUID()
     case .quick: library.action = .quick
     case .today: library.openToday()
     case .newNote: library.action = .note
@@ -426,6 +446,7 @@ struct NoteView: View {
 
   private var shortcuts: some View {
     HStack {
+      Button("Find and replace") { run(.find) }.keyboardShortcut("f")
       Button("Commands") { showingCommands = true }.keyboardShortcut("p")
       Button("Properties") { run(.properties) }.keyboardShortcut(
         "p", modifiers: [.command, .shift])
@@ -491,6 +512,19 @@ struct NoteView: View {
         }
       #endif
       Divider()
+      Button("Outline and footnotes", systemImage: "list.bullet.indent") { run(.outline) }
+        .disabled(!available(.outline))
+      if let back = footnoteReturn, back.source.utf8.elementsEqual(bodyText.utf8) {
+        Button("Return to reference", systemImage: "arrow.uturn.backward") {
+          guard !editor.liveComposing, back.source.utf8.elementsEqual(editor.liveText.utf8) else {
+            return
+          }
+          editor.reveal(back.range)
+          footnoteReturn = nil
+        }
+      }
+      Button("Find and replace", systemImage: "magnifyingglass") { run(.find) }
+        .disabled(!available(.find))
       ExploreButtons(library: library)
       Button("Commands…", systemImage: "command") { showingCommands = true }.disabled(
         !available(.properties))
@@ -695,6 +729,10 @@ struct NoteView: View {
 
   func activate(_ offset: Int) -> Bool {
     guard mode == .formatted, !busy, !library.loading else { return false }
+    if let range = editor.followFootnote(at: offset) {
+      footnoteReturn = (editor.liveText, range)
+      return true
+    }
     if let link = links.first(where: { offset >= $0.start && offset < $0.start + $0.length }) {
       follow(link)
       return true

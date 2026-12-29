@@ -16,6 +16,8 @@ enum EditorMode: String {
 /// Presentation changes attributes only. Native selection, undo, copy and save
 /// continue to address the exact same UTF-16 source buffer in either mode.
 @MainActor final class MarkdownPresentation {
+  var folds = Set<NSRange>()
+  private var paintedFolds = Set<NSRange>()
   private var markers: [NSRange] = []
   private var active: NSRange?
   private var spans: [MarkdownSpan] = []
@@ -43,7 +45,11 @@ enum EditorMode: String {
   func render(_ storage: NSTextStorage, mode newMode: EditorMode, selection: NSRange?) {
     guard !rendering else { return }
     let source = storage.string
-    let changed = mode != newMode || previous?.utf8.elementsEqual(source.utf8) != true
+    let edited = previous?.utf8.elementsEqual(source.utf8) != true
+    if edited { folds.removeAll() }
+    if let selection { folds = folds.filter { !$0.covers(selection) } }
+    let foldingChanged = folds != paintedFolds
+    let changed = mode != newMode || edited || foldingChanged
     let lines = activeLines(source, selection: selection)
     guard changed || active != lines else { return }
     rendering = true
@@ -52,11 +58,31 @@ enum EditorMode: String {
     defer { active = lines }
     storage.beginEditing()
     defer { storage.endEditing() }
+    defer {
+      paintedFolds = folds
+      if !folds.isEmpty {
+        let collapsed = NSMutableParagraphStyle()
+        collapsed.maximumLineHeight = 0.01
+        collapsed.lineBreakMode = .byClipping
+        for range in folds {
+          let line = (source as NSString).lineRange(
+            for: NSRange(location: range.location - 1, length: 0))
+          storage.addAttribute(.backgroundColor, value: muted.withAlphaComponent(0.15), range: line)
+        }
+        for range in folds {
+          storage.setAttributes(
+            [
+              .paragraphStyle: collapsed, .font: EditorFont.systemFont(ofSize: 0.01),
+              .foregroundColor: EditorColor.clear,
+            ], range: range)
+        }
+      }
+    }
     var repaint = NSRange(location: 0, length: 0)
     if changed {
-      let next = newMode == .formatted ? markdownSpans(source: source) : []
+      let next = !edited && mode == newMode ? spans : (newMode == .formatted ? markdownSpans(source: source) : [])
       repaint = NSRange(location: 0, length: storage.length)
-      if mode == newMode, let previous {
+      if !foldingChanged, mode == newMode, let previous {
         repaint = changedLines(from: previous, to: source, next: next)
       }
       spans = next
@@ -74,7 +100,7 @@ enum EditorMode: String {
       guard newMode == .formatted else { return }
       for span in spans {
         let range = NSRange(location: Int(span.start), length: Int(span.length))
-        if span.style == .delimiter {
+        if span.style == .delimiter || span.style == .comment {
           markers.append(range)
         } else {
           let part = NSIntersectionRange(range, repaint)
@@ -199,7 +225,7 @@ enum EditorMode: String {
     case .task(let checked):
       storage.addAttributes(
         [.foregroundColor: checked ? EditorColor.systemGreen : ink, .font: mono], range: range)
-    case .delimiter: break
+    case .delimiter, .comment: break
     }
   }
 }

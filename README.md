@@ -2,6 +2,8 @@
 
 Cairn is a local-first Markdown editor for Mac, iPhone and iPad. It opens an existing Obsidian vault as a folder and stores ordinary Markdown files and attachments. The shared Rust library handles parsing, link resolution and experimental sync. The Apple apps use SwiftUI and TextKit.
 
+[Obsidian compatibility audit](docs/obsidian-parity.md) · [Roadmap](docs/roadmap.md) · [Production readiness](docs/phase-8e.md)
+
 **Phase 7 · Seamless sync preview.** [Set up automatic vault sync, background refresh, QR pairing and collaborative editing](docs/phase-7.md). Shared-folder editors can type together, see labeled selections and merge offline changes. See [device sessions](docs/identity.md) and [server monitoring, quotas and recovery](docs/operations.md).
 
 **Phase 6E · Semantic retrieval preview.** [Find passages and related notes](docs/phase-6.md#phase-6e--semantic-retrieval) in local vaults and headless replicas. Run `cairn install-model` once for offline English embeddings. Ranked keyword search works without a model.
@@ -77,6 +79,14 @@ Run `xcodegen generate` once in each existing checkout after this update. Both D
 ## Editing and navigation
 
 Open **☰ → Commands** (⌘P) in a note to filter the available actions. Use the arrow keys and Return to run one. The palette includes Source and Formatted modes, Save, sync, template settings and formatting actions. Use ⌘B or ⌘I to wrap a selection in bold or italic Markdown. **Highlight selection** wraps text in `==`. Formatted mode highlights plain text between paired markers and reveals the markers on the active line.
+
+**Find and replace** (⌘F) searches the open note’s Markdown, including unsaved edits, in Source and Formatted modes. Use the arrows or ⌘G and ⇧⌘G to wrap through matches. Toggle **Match case** for case-sensitive searches. Expand the replacement field to change the selected match or choose **Replace All** for one undoable edit. An empty replacement deletes matches. Replace All limits the combined inserted text to 16 MiB. Escape closes the bar.
+
+**Outline and footnotes** lists headings, foldable list items and footnotes. Tap a label to jump. Use the chevrons to collapse or expand sections, then choose **Done**. A shaded line marks a fold. Searching or navigating into a fold reveals it. Editing the note or switching notes clears the folds.
+
+In Formatted mode, tap a numbered or named reference such as `[^map]` to jump to its definition. Choose **Return to reference** in the note menu to go back to the occurrence you tapped. Editing the text invalidates the return position.
+
+Put comments between `%%` markers. Source shows the original text, Formatted reveals a comment when editing its line, and Reading omits it. Cairn excludes commented links from rename operations. See the [Phase 9A notes](docs/phase-9a.md) for differences from Obsidian.
 
 **Properties** (⇧⌘P) edits text, numbers, checkboxes, dates and comma-separated lists. Apply updates the editor buffer and triggers autosave. The form preserves unchanged frontmatter lines and comments. Use Source for nested YAML, block lists and multiline values.
 

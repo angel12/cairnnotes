@@ -58,7 +58,9 @@ fn parse_note(source: &str, collect_search: bool) -> NoteIndex {
     let mut tags = std::collections::BTreeSet::new();
     let mut open: Vec<OpenLink> = Vec::new();
     let mut found = Vec::new();
-    for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
+    let comments = crate::structure::comments(source);
+    let masked = crate::structure::mask(source, &comments);
+    for (event, range) in Parser::new_ext(&masked, options).into_offset_iter() {
         // Everything inside a link's text extends it; its own end event does not.
         if let Some(link) = open.last_mut()
             && !matches!(event, Event::End(TagEnd::Link | TagEnd::Image))
@@ -75,7 +77,7 @@ fn parse_note(source: &str, collect_search: bool) -> NoteIndex {
                 }
             }
             Event::Text(_) if collect_search && range.start >= literal_end => {
-                for (offset, _) in source[range.clone()].match_indices('#') {
+                for (offset, _) in masked[range.clone()].match_indices('#') {
                     let pos = range.start + offset;
                     if pos != 0 && !source[..pos].ends_with(char::is_whitespace) {
                         continue;
@@ -106,7 +108,10 @@ fn parse_note(source: &str, collect_search: bool) -> NoteIndex {
                 if let Some(parent) = open.last_mut() {
                     parent.text_end = parent.text_end.max(link.range.end);
                 }
-                found.extend(locate(source, link));
+                let i = comments.partition_point(|r| r.end <= link.range.start);
+                if comments.get(i).is_none_or(|r| r.start >= link.range.end) {
+                    found.extend(locate(source, link));
+                }
             }
             _ => {}
         }
