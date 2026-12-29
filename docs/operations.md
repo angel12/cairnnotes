@@ -24,7 +24,7 @@ disaster recovery for `cairn-server`. Code: `server/src/operations.rs` (+ `opera
 | `GET /ops/v1/status` | monitor token | JSON: request/error/denial/quota counters, latency quantile buckets, storage totals, largest 20 shares with quota use, audit size. |
 | `GET /ops/v1/audit?limit=N&share=ID` | monitor token | Newest audit rows first. `limit` 1–1000 (default 100); `share` is a share ID, `*` (quota defaults) or `total` (combined quota). |
 
-Administrators can open **Monitoring** in the web console to view HTTP request totals, errors, per-share usage and the 50 latest audit events. HTTP counters include socket upgrades and exclude individual WebSocket messages. Compose passes both environment variables through. For a quota file at `deploy/config/quotas.json`, use `CAIRN_QUOTAS=/run/cairn/quotas.json`.
+Administrators can open **Monitoring** in the web console to view HTTP request totals, errors, combined payload usage and limit, per-share usage and the 50 latest audit events. HTTP counters include socket upgrades and exclude individual WebSocket messages. Compose passes both environment variables through. For a quota file at `deploy/config/quotas.json`, use `CAIRN_QUOTAS=/run/cairn/quotas.json`.
 
 The three token-protected endpoints are **off** unless `CAIRN_METRICS_TOKEN` is set (at least 32 characters; use
 `openssl rand -hex 32`). Then send `Authorization: Bearer <token>`; anything else gets 401,
@@ -69,6 +69,11 @@ Suggested alerts: `cairn_up == 0` or `/healthz` failing; `rate(cairn_http_reques
 `cairn_shares_near_quota > 0`; `histogram_quantile(0.95, …) > 0.5`; a sudden rise in
 `cairn_http_denied_total` (revoked or stolen device).
 
+For a combined limit, alert on
+`cairn_storage_payload_bytes >= 0.9 * cairn_quota_total_bytes`.
+This also fires for a zero-byte limit. With no combined limit the quota gauge
+is absent. The per-share pressure counters only evaluate individual limits.
+
 Track the WAL separately with `storage.wal_bytes` in the status API or
 `cairn_database_wal_bytes`. The combined database size already includes it.
 A long reader such as an online backup can keep WAL pages in use. SQLite can
@@ -110,7 +115,13 @@ Configure with a JSON file named by `CAIRN_QUOTAS`, applied atomically at startu
 * The file **replaces** all stored quotas. Without `CAIRN_QUOTAS` the stored quotas are
   kept, so restarts and restores do not silently lift them.
 * Lowering a quota below current use keeps existing data; only further growth is refused
-  (`cairn_shares_over_quota`).
+  (`cairn_shares_over_quota` counts individual shares). Live checkpoints that
+  replace a room with an equal or smaller payload can still commit. A new
+  snapshot upload needs room for the new parts before it can prune old data.
+* Before downgrading to a release that predates `total`, save the quota file
+  and remove that field from the older server’s configuration. Older servers
+  reject the field and applying their quota file clears the combined limit.
+  Reapply the saved file on upgrade.
 * A refused write returns **507 Insufficient Storage** and is audited as
   `http.<route>.put` with status 507. Clients keep the operation queued and retry later.
   Disk-full errors also map to 507; busy/locked databases to 503.
@@ -128,7 +139,8 @@ send never evict the record of what members and administrators did. `GET /ops/v1
   `quota.set`, `quota.clear` (actor empty).
 * New `pairing.create` events identify the issuing grant and `pairing.claim`
   identifies the device on first use. Match the 16-character hash prefix in
-  `actor` with `admin access list`. Older events keep their original empty actor.
+  `actor` with the start of `hash` from `admin access list --json`. The default
+  table shows only the first 12 characters. Older events keep their empty actor.
   A removal may be automatic, so it has no attributed actor.
 * The request middleware: every 401, 403 and 507, as `http.<route>.<method>`, except a 401
   from `/v1/account`, which the console records within [its limits](identity.md#tokens). `actor` is

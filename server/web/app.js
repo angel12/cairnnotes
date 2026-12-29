@@ -608,7 +608,16 @@ function monitoring() {
         ops.quota_bytes == null ? "Unlimited" : size(ops.quota_bytes),
         "Per share",
       ],
-      ["Shares", "Near limit", pressure.length, "At least 90% used"],
+      [
+        "Storage",
+        "Total payload",
+        size(ops.payload_bytes),
+        ops.total_quota_bytes == null
+          ? "No combined limit"
+          : (ops.payload_bytes >= ops.total_quota_bytes ? "Limit reached · " : "Limit · ") +
+            size(ops.total_quota_bytes),
+      ],
+      ["Shares", "Near share limit", pressure.length, "At least 90% used"],
     ]) +
     panel("Share storage", usage, search("shares")) +
     panel("Recent audit events", audit, search("events"))

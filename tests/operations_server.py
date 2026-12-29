@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 
-from admin_retention import call, digest
+from admin_retention import b64, call, digest, grant, sql
 
 os.umask(0o077)
 
@@ -60,29 +60,57 @@ def metric(text, name):
     raise AssertionError(f"{name} missing")
 
 
-def backup_during_sync(root, url, share, token):
-    # Hold the source snapshot across incremental backup steps. Run actual HTTP
-    # commits between steps so this check does not depend on thread timing.
-    with closing(sqlite3.connect(root / "db")) as source, closing(sqlite3.connect(":memory:")) as copy:
-        assert source.execute("PRAGMA journal_mode").fetchone() == ("wal",)
-        source.execute("BEGIN")
-        prefix = replay(url, share, token)
-        query = "SELECT envelope FROM ops WHERE share=? ORDER BY seq"
-        assert [r[0] for r in source.execute(query, (share,))] == prefix
-        writes = 0
-
-        def advance(_status, remaining, _total):
-            nonlocal writes
-            if remaining and writes < 3:
+def backup_during_sync(root):
+    # Keep writing through the production VACUUM, live-prefix comparison and
+    # verification. Acknowledgements after the copy's head prove overlap.
+    share, token = secrets.token_hex(16), secrets.token_hex(32)
+    grants, db, out = root / "grants", root / "db", root / "online"
+    grants.write_text(json.dumps([grant(share, token, True)]))
+    with serve(root) as url:
+        assert sql(db, "PRAGMA journal_mode") == [("wal",)]
+        for _ in range(8):
+            assert op(url, share, token, 1 << 20) == 200
+        cmd = [BINARY, "admin", "backup", "create", "--db", db, "--grants", grants, "--out", out]
+        acknowledged = 8
+        with subprocess.Popen(cmd) as backup:
+            for _ in range(1000):
+                if backup.poll() is not None:
+                    break
                 assert op(url, share, token, 100) == 200
-                writes += 1
-
-        source.backup(copy, pages=1, progress=advance)
-        assert writes == 3
-        assert copy.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-        assert [r[0] for r in copy.execute(query, (share,))] == prefix
+                if backup.poll() is None:
+                    acknowledged += 1
+            assert backup.wait(timeout=60) == 0
+        copy, = out.glob("*.sqlite")
+        subprocess.run([BINARY, "admin", "backup", "verify", copy], check=True)
+        query = "SELECT envelope FROM ops WHERE share=? ORDER BY seq"
+        prefix = [r[0] for r in sql(copy, query, share)]
         current = replay(url, share, token)
-        assert current[:len(prefix)] == prefix and len(current) == len(prefix) + writes
+        assert 8 <= len(prefix) < acknowledged <= len(current)
+        assert current[:len(prefix)] == prefix
+
+
+def checkpoint_over_budget(root):
+    share, token, room = secrets.token_hex(16), secrets.token_hex(32), secrets.token_hex(32)
+    (root / "grants").write_text(json.dumps([grant(share, token, True)]))
+    db = root / "db"
+    with serve(root) as url:
+        assert op(url, share, token, 100) == 200
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.executemany("INSERT INTO live_ops_v1 VALUES(?,?,?,?,?)",
+                         [(share, room, i, secrets.token_hex(16), b"x") for i in range(1, 128)])
+    limits = root / "quotas.json"
+    limits.write_text(json.dumps({"total": 90}))
+    with serve(root, CAIRN_QUOTAS=str(limits)) as url:
+        def checkpoint(head, size):
+            data = dict(checkpoint=True, expected=head, id=secrets.token_hex(16), data=b64(bytes(size)))
+            return call(url, f"/v1/shares/{share}/live/{room}", token, json.dumps(data).encode(),
+                        headers={"X-Cairn-Live": "2"})[0]
+
+        assert checkpoint(127, 10) == 200
+        assert checkpoint(128, 11) == 507
+        assert sql(db, "SELECT seq,length(data) FROM live_ops_v1") == [(128, 10)]
+        assert sql(db, "SELECT checkpoint FROM live_rooms_v1") == [(128,)]
+        assert sql(db, "SELECT bytes FROM share_usage_v1") == [(110,)]
 
 
 def run(root):
@@ -109,23 +137,29 @@ def run(root):
         # The default quota bounds a share; the override lets another grow.
         assert op(url, small, token, 600) == 200
         assert op(url, small, token, 600) == 507
-        backup_during_sync(root, url, small, token)
+        assert op(url, small, token, 300) == 200
+        # Only the first frame fits in the remaining 100 bytes. Neither may commit.
+        frames = b"".join(secrets.token_hex(16).encode() + (80).to_bytes(4, "big") + os.urandom(80)
+                          for _ in range(2))
+        assert call(url, f"/v1/shares/{small}/parts", token, frames,
+                    headers={"X-Cairn-Retention": "1"})[0] == 507
+        assert len(replay(url, small, token)) == 2
+
         assert op(url, large, token2, 5000) == 200
         assert call(url, f"/v1/shares/{small}/next/start", "wrong")[0] == 403
-        assert len(replay(url, small, token)) == 4
 
         status, body, headers = call(url, "/metrics", monitor)
         assert status == 200 and headers["Content-Type"].startswith("text/plain; version=0.0.4")
         assert headers["Cache-Control"] == "no-store"
         text = body.decode()
-        assert metric(text, "cairn_quota_rejections_total") == 1
+        assert metric(text, "cairn_quota_rejections_total") == 2
         assert metric(text, "cairn_http_denied_total") >= 3
         assert metric(text, "cairn_storage_payload_bytes") >= 5900
         assert metric(text, "cairn_quota_default_bytes") == 1000
         assert metric(text, "cairn_quota_total_bytes") == 6000
-        assert 0 < metric(text, "cairn_database_wal_bytes") <= metric(text, "cairn_database_file_bytes")
+        assert 0 <= metric(text, "cairn_database_wal_bytes") <= metric(text, "cairn_database_file_bytes")
         assert metric(text, "cairn_shares_near_quota") == 1
-        assert 'cairn_http_requests_total{route="ops",class="5xx"} 1' in text
+        assert 'cairn_http_requests_total{route="ops",class="5xx"} 2' in text
         assert token not in text and digest(token) not in text
 
         status, body, _ = call(url, "/ops/v1/status", monitor)
@@ -133,7 +167,7 @@ def run(root):
         assert state["total_quota_bytes"] == 6000
         storage = state["storage"]
         assert storage["database_file_bytes"] == (root / "db").stat().st_size + storage["wal_bytes"]
-        assert state["quota_rejections"] == 1 and state["errors"] == 1 and state["quota_bytes"] == 1000
+        assert state["quota_rejections"] == 2 and state["errors"] == 2 and state["quota_bytes"] == 1000
         largest = {s["share"]: s for s in state["storage"]["largest_shares"]}
         assert largest[small]["quota_bytes"] == 1000 and largest[small]["percent"] == 90
         assert largest[large]["quota_bytes"] == 100_000
@@ -149,13 +183,6 @@ def run(root):
         assert call(url, "/ops/v1/audit?share=../x", monitor)[0] == 400
         quota_rows = json.loads(call(url, "/ops/v1/audit?share=*", monitor)[1])["audit"]
         assert {r["action"] for r in quota_rows} == {"quota.set"}
-
-        # Only the first frame fits in the remaining 100 bytes. Neither may commit.
-        frames = b"".join(secrets.token_hex(16).encode() + (80).to_bytes(4, "big") + os.urandom(80)
-                          for _ in range(2))
-        assert call(url, f"/v1/shares/{small}/parts", token, frames,
-                    headers={"X-Cairn-Retention": "1"})[0] == 507
-        assert len(replay(url, small, token)) == 4
 
         # The large share has room, but the total budget also has just 100 bytes left.
         assert call(url, f"/v1/shares/{large}/parts", token2, frames,
@@ -223,6 +250,7 @@ def run(root):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as tmp:
-        run(Path(tmp))
+    for check in (run, checkpoint_over_budget, backup_during_sync):
+        with tempfile.TemporaryDirectory() as tmp:
+            check(Path(tmp))
     print("operations server checks passed")

@@ -298,18 +298,28 @@ pub async fn append(
                     if head != request.expected {
                         return Ok(Status::PRECONDITION_FAILED.into_response());
                     }
-                    // A checkpoint is a complete encrypted Yrs update, including
-                    // tombstones. Replace the prefix in the same transaction.
+                    // A checkpoint replaces the entire room. For non-growing
+                    // replacements update the head in place so a lowered quota
+                    // cannot prevent compaction. Usage triggers count the delta.
+                    let replaced = request.checkpoint && tx.execute(
+                        "UPDATE live_ops_v1 SET seq=seq+1,id=?4,data=?5
+                         WHERE share=?1 AND room=?2 AND seq=?3 AND length(?5) <=
+                           (SELECT sum(length(data)) FROM live_ops_v1 WHERE share=?1 AND room=?2)",
+                        params![share, room, head, request.id, data],
+                    )? == 1;
                     if request.checkpoint {
                         tx.execute(
                             "DELETE FROM live_ops_v1 WHERE share=? AND room=? AND seq<=?",
                             params![share, room, head],
                         )?;
                     }
-                    tx.execute(
-                        "INSERT INTO live_ops_v1(share,room,seq,id,data) VALUES(?1,?2,?3,?4,?5)",
-                        params![share, room, head + 1, request.id, data],
-                    )?;
+                    if !replaced {
+                        // Inserts check both quotas after crediting the old prefix.
+                        tx.execute(
+                            "INSERT INTO live_ops_v1(share,room,seq,id,data) VALUES(?1,?2,?3,?4,?5)",
+                            params![share, room, head + 1, request.id, data],
+                        )?;
+                    }
                     if request.checkpoint {
                         crate::storage::room_compacted(&tx, &share, &room, head + 1)?;
                     }

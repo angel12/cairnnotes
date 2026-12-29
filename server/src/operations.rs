@@ -196,6 +196,7 @@ pub fn dashboard(db: &Connection) -> anyhow::Result<Value> {
         "errors": metrics::errors(),
         "quota_bytes": default_quota(db)?,
         "total_quota_bytes": schema::exact_quota(db, schema::TOTAL_SHARE)?,
+        "payload_bytes": db.query_row("SELECT coalesce(sum(bytes),0) FROM share_usage_v1", [], |r| r.get::<_, i64>(0))?,
         "audit": recent_audit(db, DASHBOARD_AUDIT, None)?,
     }))
 }

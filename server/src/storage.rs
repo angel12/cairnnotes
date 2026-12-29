@@ -71,7 +71,12 @@ pub fn initialize(db: &Connection) -> rusqlite::Result<()> {
 /// a backup can tell compaction from lost operations.
 pub fn room_compacted(db: &Connection, share: &str, room: &str, seq: i64) -> rusqlite::Result<()> {
     db.execute(
-        "UPDATE live_rooms_v1 SET checkpoint=?3 WHERE share=?1 AND room=?2",
+        // In-place compaction must refresh the same fields as an append.
+        "UPDATE live_rooms_v1 SET checkpoint=?3,updated=unixepoch(),
+           created=coalesce(created,unixepoch()),
+           epoch=coalesce((SELECT epoch FROM groups_v1 WHERE share=?1),0),
+           retired_head=NULL,retired_snapshot=NULL,retired_at=NULL
+         WHERE share=?1 AND room=?2",
         params![share, room, seq],
     )?;
     Ok(())
