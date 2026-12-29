@@ -372,13 +372,22 @@ enum VaultAction: String, Identifiable {
     loading = true
     let scoped = url.startAccessingSecurityScopedResource()
     let isDemo = url == demo
-    let install = (try? SyncIdentity.account(url)).map { Self.currentInstall($0) }
+    let account = try? SyncIdentity.account(url)
     Task {
       defer {
         loading = false
         if root == nil && !isDemo { open(demo) }
       }
       do {
+        // Manual Apply calls open while it still owns the slot. Wait in this
+        // task, then capture the move history and scan under one reservation.
+        if let account {
+          while !Self.pollingVaults.insert(account).inserted {
+            try await Task.sleep(for: .milliseconds(50))
+          }
+        }
+        defer { if let account { Self.pollingVaults.remove(account) } }
+        let install = account.map { Self.currentInstall($0) }
         let result = try await Task.detached(priority: .userInitiated) {
           if isDemo && !FileManager.default.fileExists(atPath: url.path) {
             guard let resources = Bundle.main.resourceURL else {

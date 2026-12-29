@@ -302,8 +302,14 @@ struct InkReader: View {
                   let rendered = try await InkPDF(
                     document: document, index: library.index, path: path, disk: disk)
                   if let source {
-                    let stored = try await Task.detached { try disk.stored(source) }.value
-                    guard stored != nil, revision == draftRevision, draft == source else {
+                    // An older session can still exist after a newer draft takes precedence.
+                    let current = await Task.detached {
+                      var snapshot = VaultIndex()
+                      snapshot.reconcileDrafts(disk)
+                      return snapshot.drafts.first { $0.path == source.path }
+                    }.value
+                    guard current == source, current?.body.utf8.elementsEqual(source.body.utf8) == true,
+                      revision == draftRevision, draft == source else {
                       library.error = "The drawing draft changed. Review the drawing before exporting again."
                       return
                     }

@@ -54,19 +54,23 @@ final class TemplateSyncTests: XCTestCase {
       plan: plan, history: [], queued: 0, notices: [], access: .editor, needsBaseline: false,
       liveSafe: false, moves: ["Journal.md": "Week.md"])
     try disk.move(library.index.plan(from: next, to: finalPath))
-    library.didInstallSync(disk.root, folder: "Forms", preview: second, applied: plan)
-    try await delayed.refreshExternalChanges(disk)
-    XCTAssertEqual(delayed.selection, finalPath)
-    XCTAssertEqual(delayed.reference, finalPath)
-    XCTAssertTrue(delayed.tabs.contains(finalPath))
-
+    // A full refresh starts after the filesystem move but before sync publishes its map.
+    Library.pollingVaults.insert(account)
     library.reference = next
     library.open(disk.root, select: library.selection)
+    await Task.yield()
+    library.didInstallSync(disk.root, folder: "Forms", preview: second, applied: plan)
+    Library.pollingVaults.remove(account)
     for _ in 0..<500 where library.loading { try await Task.sleep(for: .milliseconds(10)) }
     XCTAssertFalse(library.loading)
     XCTAssertEqual(library.selection, finalPath)
     XCTAssertEqual(library.reference, finalPath)
     XCTAssertTrue(library.tabs.contains(finalPath))
+
+    try await delayed.refreshExternalChanges(disk)
+    XCTAssertEqual(delayed.selection, finalPath)
+    XCTAssertEqual(delayed.reference, finalPath)
+    XCTAssertTrue(delayed.tabs.contains(finalPath))
 
     try FileManager.default.removeItem(at: disk.file(finalPath).url)
     library.didInstallSync(disk.root, folder: "Forms", preview: preview, applied: restore)
