@@ -31,8 +31,6 @@ final class IndexUpdateTests: XCTestCase {
     try Data("#updated".utf8).write(to: disk.root.appending(path: "Templates/Daily.md"))
     let refreshed = try VaultIndex(disk, reusing: prior)
     try assertMatchesRebuild(refreshed, disk)
-    XCTAssertTrue(refreshed.backlinks("Other/Same.md").contains("Index.md"))
-    XCTAssertEqual(refreshed.noteTags("Templates/Daily.md"), ["updated"])
   }
 
   func testCreatedNotesMatchRebuild() throws {

@@ -470,6 +470,7 @@ enum VaultAction: String, Identifiable {
           incomingNote = nil
           renamedNote = nil
           automaticSyncResults.removeAll()
+          syncProgress = nil
           syncMessage = nil
           syncNeedsAttention = false
           tabs = []
