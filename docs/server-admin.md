@@ -64,7 +64,7 @@ Account deletion, ownership reassignment, revocation of the old owner credential
 
 The server releases a recovery copy through the console only to the successor account for its registered browser. Deleting or demoting an administrator removes that account's registrations and encrypted copies from the live database. Clearing browser storage loses the local private key. Treat database backups and administrator browsers as sensitive, and use a trusted server and a dedicated origin.
 
-The original grant remains in the grants file. SQLite records its replacement, so transfers also work on a read-only grants mount and remain effective with the web UI disabled. Removing the original grant disables the entire folder. After transfer, `admin access list` reports the effective owner hash. The emergency CLI grant removal command still takes the original hash from the grants file. Restore the database and grants together. Running an older server or restoring an older database can restore a former owner's access.
+The original grant remains in the grants file. SQLite records its replacement, so transfers also work on a read-only grants mount and remain effective with the web UI disabled. Removing the original grant disables the entire folder. After transfer, `admin access list` reports the effective owner hash. The emergency CLI grant removal command still takes the original hash from the grants file. When restoring, check ownership against current grants and subsequent transfers before allowing access. Running an older server or restoring an older database can restore a former owner's access.
 
 ### Verification
 
@@ -216,17 +216,20 @@ Without `--apply` it only reports, including why applying would be refused.
 
 ## Recovery
 
-Every removal leaves a verified backup taken immediately before it. To recover:
+Follow the [Operations restore procedure](operations.md#restore) for both
+Compose and native deployments. Block ingress first. Verify the backup and
+preserve the original database and journals. Review **current authorized
+grants before startup** because even a health probe can prune pairings.
+Keep the snapshot grants for verification and isolated rehearsals only.
 
-1. Run `cairn-server admin backup verify <backup>.sqlite`.
-2. Stop the server. In Compose, run `docker compose -f deploy/compose.yaml stop cairn`. The server finishes open requests and exits on SIGTERM.
-3. Pin every newer backup by creating an empty `….sqlite.pin` file beside it. They can hold the only copy of live-room edits that the restore rolls back, and pruning cannot tell once those rooms are compacted again.
-4. Move the current database aside together with any `-journal`, `-wal` and `-shm` file beside it, for example `log.sqlite-journal`. **Do not** delete them, and do not leave them next to the restored file, where SQLite could apply a leftover journal to it. Copy the backup to the database path with the service user's ownership and mode 0600. Restore `…grants.json` too if grants were changed.
-5. Start the server and run `admin stats`.
+A restore loses later writes and can revive revoked devices, former owners
+or consumed invitations. Reconcile access before reconnecting clients.
+Clients whose cursor is missing receive 409. See [private sync](private-sync.md#backup-and-recovery)
+and [shared folders](shared-folders.md) for client recovery.
 
-[Operations](operations.md#restore) gives the exact commands for Compose, where the database is `/data/log.sqlite` in the `data` volume.
-
-Restoring a backup rolls the whole server back. It brings back revoked grants, used invitations and earlier key generations. It also drops everything written after the backup was taken. Clients that synced later detect the rollback (409 on their cursor). See [private sync](private-sync.md#backup-and-recovery) and [shared folders](shared-folders.md) for client-side recovery. To recover only one pruned room or share, start a second server on a copy of the backup, bound to loopback, with a grants file for a recovery device. Read the data with a client, then publish it again to the production share. Never run two writable copies of the same share for longer than the recovery.
+For one pruned room or share, work from a disposable backup copy isolated
+from clients. Retrieve the data with a trusted recovery device and publish
+the recovered files to production. Never expose a second writable copy.
 
 Recovering an unreachable room's text needs the earlier folder key. Current apps keep earlier keys but do not open earlier-generation rooms. Such a recovery would need a dedicated tool, which does not exist yet.
 

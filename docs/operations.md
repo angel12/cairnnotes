@@ -206,16 +206,30 @@ exit means no new verified backup was written.
 
 ### Restore
 
-Stop the server, verify the backup, move the current database **and its journal
-files** aside together, and install the backup in their place.
+Block client traffic before recovery. Keep it blocked until you have checked
+current grants, account sessions, device pairings and group membership. A
+snapshot can bring back revoked access or consumed invitations. Reconcile
+changes since the snapshot before reconnecting clients. If you cannot establish
+the current permissions, recover files in isolation and provision a fresh share.
 
-First stop the server, so no backup is still running. Then pin every newer backup by
+For a rehearsal, use a disposable database copy and its matching backup grants
+on a host isolated from clients. Empty grants can prune all private pairings.
+For production, keep the **current authorized grants** at
+`deploy/config/grants.json` (mode 0600, owner UID 10001). Preserve the backup
+grants separately for verification. Check the current file **before starting
+Cairn**. The first health probe can prune pairings whose issuing grants are
+missing, even while ingress is blocked.
+
+With ingress blocked, stop Cairn and wait for running backups to finish. Pin newer backups by
 creating an empty file beside it with `.pin` added to its name. They can hold the only
 copy of live-room edits that the restore rolls back, and pruning cannot tell once those
-rooms are compacted again. In Compose:
+rooms are compacted again. With the bundled Compose configuration, stop the
+HTTPS proxy first. For an external proxy, disable the Cairn route instead
+and omit the `https` service commands.
 
 ```sh
 backup=cairn-20261215T070000Z.sqlite
+$compose stop https &&
 $compose stop cairn && $compose run --rm --no-deps --entrypoint sh cairn -ec "
   for f in /backups/cairn-*.sqlite; do
     if ! [ \"\${f%Z*}\" \\< /backups/${backup%Z*} ]; then touch \"\$f.pin\"; fi
@@ -227,6 +241,7 @@ This also pins the restored backup and any other from the same second. Continue 
 printed `pinned`. Then restore, for a backup in the `backups` volume:
 
 ```sh
+# Confirm deploy/config/grants.json has the current authorized grants first.
 $compose run --rm --no-deps --entrypoint sh cairn -ec "
   cairn-server admin backup verify /backups/$backup
   aside=/data/replaced-\$(date -u +%Y%m%dT%H%M%SZ)
@@ -250,11 +265,13 @@ into a host directory owned by UID 10001 (`sudo install -d -m 700 -o 10001 resto
 
 `docker compose stop` sends SIGTERM; the server finishes open requests and exits (see
 `init: true` in the Compose file). Moving a leftover journal together with its database
-keeps the pair usable, and keeps it from being applied to the restored file. Delete the
-`/data/replaced-<time>` directory once the restored server is confirmed. If grants changed since the
-backup, install the backup's `….grants.json` as `deploy/config/grants.json` (mode
-0600, owner UID 10001) before `start`. Quotas and the audit log travel with the
-database. Then confirm `/healthz`, `/ops/v1/status` storage totals and a client sync.
+keeps the pair usable, and keeps it from being applied to the restored file. Quotas and
+the audit log travel with the database. Confirm server health with
+`$compose exec -T cairn cairn-server --healthcheck` and check claimed devices
+and permissions. After reconciling access, restrict ingress to a test device
+at the firewall or proxy, then run `$compose start https` or re-enable the
+external route. Verify a controlled sync before lifting the restriction.
+Keep the preserved original until the recovery is confirmed.
 
 On a native install, `scripts/disaster-recovery.sh restore` does the copying with a
 built server (`CAIRN_SERVER`, else `target/debug/cairn-server`, else `cairn-server` on
@@ -262,33 +279,36 @@ built server (`CAIRN_SERVER`, else `target/debug/cairn-server`, else `cairn-serv
 backup's timestamp or later, as above:
 
 ```sh
-scripts/disaster-recovery.sh restore /backups/cairn-20261215T070000Z.sqlite /srv/cairn-restored
-cairn-server /srv/cairn-restored/cairn.sqlite /srv/cairn-restored/grants.json
-curl -fsS http://127.0.0.1:47392/healthz
+# Start only after a successful restore, with reviewed current grants.
+scripts/disaster-recovery.sh restore /backups/cairn-20261215T070000Z.sqlite /srv/cairn-restored &&
+cairn-server /srv/cairn-restored/cairn.sqlite /srv/cairn/grants.json
 ```
 
 The script verifies the backup against its manifest, refuses a non-empty target, copies
 database, grants and manifest with mode 0600 into a 0700 directory, re-verifies the copy
-(byte-identical), then opens it once (`admin stats`) to migrate the schema. Point the
-service at the restored files.
+(byte-identical), then opens it once (`admin stats`) to migrate the schema. Keep the copied
+grants for verification. Point the service at the restored database and reviewed grants.
 
 ### Drill
 
 `drill` backs up a store, restores the backup into `<work>/restored`, starts a
 throwaway server on a random loopback port, checks `/healthz` and stops the server on
-every exit path. It never modifies the source. It needs bash, curl and a built
+every exit path. It ignores inherited bind, quota file, dashboard origin and
+metrics token settings. The health check verifies startup only. Run the drill
+on a trusted machine since other local processes can reach loopback. It needs bash, curl and a built
 `cairn-server`, so for Compose run it on another machine against a backup you copied off
-the host; this proves that copy restores and serves:
+the host. Verify the original manifest before drilling that copy.
 
 ```sh
+cairn-server admin backup verify ./cairn-backups/cairn-20261215T070000Z.sqlite &&
 scripts/disaster-recovery.sh drill ./cairn-backups/cairn-20261215T070000Z.sqlite \
   ./cairn-backups/cairn-20261215T070000Z.grants.json "$(mktemp -d)/drill"
 ```
 
 On a native install it can also run against the live store, for example
 `scripts/disaster-recovery.sh drill /srv/cairn/log.sqlite /srv/cairn/grants.json /var/tmp/cairn-drill`
-(a new or empty work directory each time). Run it on a schedule; a non-zero exit means
-the backups cannot be trusted.
+(a new or empty work directory each time). Run it on a schedule; investigate a non-zero
+exit before relying on that backup.
 
 Recovery objectives: data written after the latest backup is lost on the server, but
 clients keep their local vaults and re-upload unacknowledged operations; a restored log that

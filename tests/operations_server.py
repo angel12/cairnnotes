@@ -202,7 +202,11 @@ def run(root):
     with serve(root) as url:
         assert op(url, small, token, 600) == 507
         assert op(url, large, token2, 101) == 507
+        device = secrets.token_hex(32)
+        assert call(url, f"/v1/shares/{small}/private-devices/{digest(device)}", token,
+                    method="PUT")[0] == 204
         before = {small: replay(url, small, token), large: replay(url, large, token2)}
+        assert replay(url, small, device) == before[small]
 
     # A stopped server leaves everything in the main database file.
     log = root / "db-wal"
@@ -212,9 +216,13 @@ def run(root):
     env = dict(os.environ, CAIRN_SERVER=str(Path(BINARY).resolve()))
     script = ROOT / "scripts" / "disaster-recovery.sh"
     drill = subprocess.run([script, "drill", root / "db", root / "grants", root / "drill"],
-                           env=env, capture_output=True, text=True)
+                           env=dict(env, CAIRN_BIND="invalid", CAIRN_QUOTAS=str(root / "missing"),
+                                    CAIRN_METRICS_TOKEN="short"), capture_output=True, text=True)
     assert drill.returncode == 0, drill.stderr + drill.stdout
-    assert "Drill passed" in drill.stdout
+    assert "Drill passed: restored server at http://127.0.0.1:" in drill.stdout
+    assert sql(root / "drill/restored/cairn.sqlite",
+               "SELECT count(*) FROM private_pairings WHERE device=? AND expires IS NULL",
+               digest(device)) == [(1,)]
     backup = next((root / "drill" / "backups").glob("cairn-*.sqlite")).resolve()
     (root / "db").unlink()
     refused = subprocess.run([script, "restore", backup, root / "drill" / "restored"],
@@ -226,12 +234,17 @@ def run(root):
     assert oct(restored.stat().st_mode & 0o777) == "0o700"
     assert oct((restored / "cairn.sqlite").stat().st_mode & 0o777) == "0o600"
     shutil.copy(restored / "cairn.sqlite", root / "db")
-    shutil.copy(restored / "grants.json", root / "grants")
+    # The large share rotated its grant after backup. Keep current grants
+    # while restoring the older database, including the small share's pairing.
+    current = secrets.token_hex(32)
+    (root / "grants").write_text(json.dumps([grant(small, token, True), grant(large, current, True)]))
     with serve(root, CAIRN_METRICS_TOKEN=monitor) as url:
         assert call(url, "/healthz")[0] == 200
-        assert {small: replay(url, small, token), large: replay(url, large, token2)} == before
+        assert call(url, f"/v1/shares/{large}/next/start", token2)[0] == 403
+        assert {small: replay(url, small, token), large: replay(url, large, current)} == before
+        assert replay(url, small, device) == before[small]
         assert op(url, small, token, 600) == 507, "quotas survive a restore"
-        assert op(url, large, token2, 101) == 507, "total quota survives a restore"
+        assert op(url, large, current, 101) == 507, "total quota survives a restore"
 
     # A short, repeatable load run with integrity checks.
     load = subprocess.run([sys.executable, ROOT / "scripts" / "load-test.py", "--shares", "2",
