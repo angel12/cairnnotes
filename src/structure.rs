@@ -17,16 +17,26 @@ pub(crate) fn comments(source: &str) -> Vec<Range<usize>> {
     }
     let mut opening = None;
     let mut literal_end = 0;
+    let mut resumed = false;
     for (event, range) in Parser::new_ext(source, options()).into_offset_iter() {
         match event {
             Event::Start(Tag::MetadataBlock(_) | Tag::CodeBlock(_)) => literal_end = range.end,
+            Event::Start(Tag::HtmlBlock) => resumed = false,
             Event::Text(_) | Event::Html(_) if range.start >= literal_end => {
                 let html = matches!(event, Event::Html(_));
-                for (i, _) in source[range.clone()].match_indices("%%") {
-                    // A block of HTML can swallow a closing marker on its own line.
-                    if html && opening.is_none() {
-                        break;
+                let raw = &source[range.clone()];
+                // Block HTML can swallow the closing line and subsequent prose.
+                // Only a standalone marker resumes prose, never an attribute.
+                if html && !resumed {
+                    if opening.is_none() || raw.trim() != "%%" {
+                        continue;
                     }
+                    resumed = true;
+                }
+                if html && raw.trim_start().starts_with('<') {
+                    continue;
+                }
+                for (i, _) in raw.match_indices("%%") {
                     let at = range.start + i;
                     if source.as_bytes()[..at]
                         .iter()
@@ -75,9 +85,31 @@ pub(crate) fn mask<'a>(source: &'a str, ranges: &[Range<usize>]) -> Cow<'a, str>
                 .rfind('\n')
                 .map_or(r.start, |i| r.start + i + 1);
             bytes[line] = b'%';
+            bytes[r.end - 1] = b'%';
         }
     }
     Cow::Owned(String::from_utf8(bytes).expect("only complete characters replaced"))
+}
+
+// Masking preserves offsets for the parser. Remove its padding from labels
+// by source position, keeping literal percent signs and decoded entities.
+pub(crate) fn visible<'a>(text: &'a str, start: usize, ranges: &[Range<usize>]) -> Cow<'a, str> {
+    let end = start + text.len();
+    let first = ranges.partition_point(|r| r.end <= start);
+    if ranges.get(first).is_none_or(|r| r.start >= end) {
+        return Cow::Borrowed(text);
+    }
+    let mut result = String::new();
+    let mut cursor = 0;
+    for r in ranges[first..].iter().take_while(|r| r.start < end) {
+        result.push_str(&text[cursor..r.start.saturating_sub(start)]);
+        cursor = r.end.min(end) - start;
+        if result.ends_with(' ') && text[cursor..].starts_with(' ') {
+            cursor += 1;
+        }
+    }
+    result.push_str(&text[cursor..]);
+    Cow::Owned(result)
 }
 
 #[uniffi::export]
@@ -118,7 +150,8 @@ pub struct NotePoint {
 
 #[uniffi::export]
 pub fn note_structure(source: &str) -> Vec<NotePoint> {
-    let masked = mask(source, &comments(source));
+    let ranges = comments(source);
+    let masked = mask(source, &ranges);
     let mut points: Vec<NotePoint> = Vec::new();
     let mut headings: Vec<usize> = Vec::new();
     let mut depth = 0;
@@ -147,12 +180,8 @@ pub fn note_structure(source: &str) -> Vec<NotePoint> {
                     headings.pop();
                 }
                 headings.push(points.len());
-                let label = raw
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .trim_start_matches('#')
-                    .trim();
+                let line = visible(raw.lines().next().unwrap_or(""), start, &ranges);
+                let label = line.trim_start_matches('#').trim();
                 (
                     PointKind::Heading,
                     label.to_owned(),
@@ -170,7 +199,11 @@ pub fn note_structure(source: &str) -> Vec<NotePoint> {
                 }
                 (
                     PointKind::Item,
-                    raw[..i].trim().chars().take(160).collect(),
+                    visible(&raw[..i], start, &ranges)
+                        .trim()
+                        .chars()
+                        .take(160)
+                        .collect(),
                     depth,
                     body,
                     range.end,

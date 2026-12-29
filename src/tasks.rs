@@ -56,6 +56,9 @@ pub fn note_tasks(source: &str) -> Vec<NoteTask> {
             }
             Event::End(TagEnd::Heading(_)) => {
                 in_heading = false;
+                if !comments.is_empty() {
+                    heading = heading.trim().to_owned();
+                }
                 if let Some((end, _)) = heading.char_indices().nth(MAX_HEADING) {
                     heading.truncate(end);
                 }
@@ -74,6 +77,11 @@ pub fn note_tasks(source: &str) -> Vec<NoteTask> {
                 });
             }
             Event::Text(text) | Event::Code(text) => {
+                let text = if text.as_ref() == &masked[range.clone()] {
+                    crate::structure::visible(&text, range.start, &comments)
+                } else {
+                    std::borrow::Cow::Borrowed(text.as_ref())
+                };
                 if let Some(task) = current.as_mut() {
                     task.text.push_str(&text);
                 } else if in_heading {

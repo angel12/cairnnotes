@@ -79,7 +79,15 @@ fn parse_note(source: &str, collect_search: bool) -> NoteIndex {
             Event::Text(_) if collect_search && range.start >= literal_end => {
                 for (offset, _) in masked[range.clone()].match_indices('#') {
                     let pos = range.start + offset;
-                    if pos != 0 && !source[..pos].ends_with(char::is_whitespace) {
+                    let mut before = pos;
+                    let i = comments.partition_point(|r| r.end <= pos);
+                    for r in comments[..i].iter().rev() {
+                        if r.end != before {
+                            break;
+                        }
+                        before = r.start;
+                    }
+                    if before != 0 && !source[..before].ends_with(char::is_whitespace) {
                         continue;
                     }
                     // Markdown can split a tag at an underscore, so read through the full name.

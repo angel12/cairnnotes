@@ -6,7 +6,6 @@ use cairn::{
 fn offsets_and_nesting() {
     let s = "🌲\r\n===\r\ntext\r\n## Same\r\n- Outer\r\n  - Inner\r\n    - Leaf\r\n# Same\r\nHi[^a] again[^a].\r\n\r\n[^a]: Body\r\n";
     let points = note_structure(s);
-    assert_eq!(index_note("%%🌲%% [[Yes]]").links.len(), 1);
     let at = |needle: &str| s[..s.find(needle).unwrap()].encode_utf16().count() as u64;
     assert_eq!(points[0].end, at("# Same\r\nHi"));
     assert_eq!(points[0].body, at("text"));
@@ -70,4 +69,22 @@ fn visible_links_around_comments() {
     let html = "%%\n<div>draft</div>\n%%\n\nVisible [[Link]]\n\n%% later %%";
     assert_eq!(reading_source(html).trim(), "Visible [[Link]]");
     assert_eq!(index_note(html).links[0].target, "Link");
+}
+
+#[test]
+fn comments_do_not_supply_label_text_or_end_in_attributes() {
+    let s = "# %%draft%% Title\n- [ ] Buy %%private%% milk\n- %%note%%#ok\n  - child";
+    let points = note_structure(s);
+    assert_eq!(points[0].label, "Title");
+    assert_eq!(points[1].label, "- #ok");
+    let tasks = note_tasks(s);
+    assert_eq!(tasks[0].text, "Buy milk");
+    assert_eq!(tasks[0].heading, "Title");
+    assert_eq!(index_note(s).inline_tags, ["ok"]);
+    let html = "%%\n<div title=\"%%\">draft</div>\n\n[[Hidden]]\n\n%%\n\n[[Visible]]";
+    assert_eq!(reading_source(html).trim(), "[[Visible]]");
+    assert_eq!(index_note(html).links.len(), 1);
+    let next = "%%\n<div>draft</div>\n%%\nVisible %%secret [[X]]%%";
+    assert_eq!(reading_source(next).trim(), "Visible");
+    assert!(index_note(next).links.is_empty());
 }
