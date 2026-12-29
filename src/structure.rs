@@ -17,41 +17,46 @@ pub(crate) fn comments(source: &str) -> Vec<Range<usize>> {
     }
     let mut opening = None;
     let mut literal_end = 0;
-    let mut resumed = false;
+    let mut scan = |range: Range<usize>, opening: &mut Option<usize>| {
+        for (i, _) in source[range.clone()].match_indices("%%") {
+            let at = range.start + i;
+            if source.as_bytes()[..at]
+                .iter()
+                .rev()
+                .take_while(|&&b| b == b'\\')
+                .count()
+                % 2
+                == 1
+            {
+                continue;
+            }
+            if let Some(start) = opening.take() {
+                out.push(start..at + 2);
+            } else {
+                *opening = Some(at);
+            }
+        }
+    };
     for (event, range) in Parser::new_ext(source, options()).into_offset_iter() {
         match event {
             Event::Start(Tag::MetadataBlock(_) | Tag::CodeBlock(_)) => literal_end = range.end,
-            Event::Start(Tag::HtmlBlock) => resumed = false,
-            Event::Text(_) | Event::Html(_) if range.start >= literal_end => {
-                let html = matches!(event, Event::Html(_));
-                let raw = &source[range.clone()];
-                // Block HTML can swallow the closing line and subsequent prose.
-                // Only a standalone marker resumes prose, never an attribute.
-                if html && !resumed {
-                    if opening.is_none() || raw.trim() != "%%" {
-                        continue;
-                    }
-                    resumed = true;
-                }
-                if html && raw.trim_start().starts_with('<') {
-                    continue;
-                }
-                for (i, _) in raw.match_indices("%%") {
-                    let at = range.start + i;
-                    if source.as_bytes()[..at]
-                        .iter()
-                        .rev()
-                        .take_while(|&&b| b == b'\\')
-                        .count()
-                        % 2
-                        == 1
-                    {
-                        continue;
-                    }
-                    if let Some(start) = opening.take() {
-                        out.push(start..at + 2);
-                    } else {
-                        opening = Some(at);
+            Event::Text(_) if range.start >= literal_end => scan(range, &mut opening),
+            Event::Start(Tag::HtmlBlock)
+                if opening.is_some() && source[range.clone()].contains("%%") =>
+            {
+                // A block HTML event swallows surrounding prose. Reparse as a
+                // single paragraph so tags (including multiline attributes)
+                // and backtick spans remain literal. Preserve byte offsets.
+                let mut paragraph = String::from("x ");
+                let prefix = paragraph.len();
+                paragraph.push_str(&source[range.clone()].replace(['\r', '\n'], " "));
+                for (part, bytes) in Parser::new(&paragraph).into_offset_iter() {
+                    if matches!(part, Event::Text(_)) && bytes.end > prefix {
+                        scan(
+                            range.start + bytes.start.saturating_sub(prefix)
+                                ..range.start + (bytes.end - prefix),
+                            &mut opening,
+                        );
                     }
                 }
             }
@@ -84,8 +89,8 @@ pub(crate) fn mask<'a>(source: &'a str, ranges: &[Range<usize>]) -> Cow<'a, str>
             let line = source[r.clone()]
                 .rfind('\n')
                 .map_or(r.start, |i| r.start + i + 1);
-            bytes[line] = b'%';
-            bytes[r.end - 1] = b'%';
+            bytes[line] = b'x';
+            bytes[r.end - 1] = b'x';
         }
     }
     Cow::Owned(String::from_utf8(bytes).expect("only complete characters replaced"))

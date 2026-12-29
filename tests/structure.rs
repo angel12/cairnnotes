@@ -88,3 +88,24 @@ fn comments_do_not_supply_label_text_or_end_in_attributes() {
     assert_eq!(reading_source(next).trim(), "Visible");
     assert!(index_note(next).links.is_empty());
 }
+
+#[test]
+fn html_comments_pair_in_prose_only() {
+    for source in [
+        "%%\n<div title=\"\n%%\n\">draft</div>\n\n[[Hidden]]\n\n%%\n\n[[Visible]]",
+        "%%\n<div>draft</div>\n%%\n[[Visible]] %%secret `%%` [[Hidden]]%%",
+        "%%\n<div>draft</div>\nold [[Hidden]] #secret %%\n\n[[Visible]]",
+        "%%\n<div>draft</div> %%\n\n[[Visible]]\n\n%% later [[Hidden]] %%",
+        "%%\n<div>draft</div>\n%% [[Visible]]",
+    ] {
+        assert_eq!(reading_source(source).trim(), "[[Visible]]", "{source}");
+        let index = index_note(source);
+        assert_eq!(index.links.len(), 1, "{source}");
+        assert_eq!(index.links[0].target, "Visible", "{source}");
+    }
+    assert!(
+        markdown_spans("a*%%note%%b*c")
+            .iter()
+            .any(|s| s.style == MarkdownStyle::Emphasis)
+    );
+}
