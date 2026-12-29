@@ -341,6 +341,15 @@ enum VaultAction: String, Identifiable {
   }
 
   func didInstallSync(_ url: URL, folder: String, preview: SyncPreview, applied: SyncPlan) {
+    let moves = Self.saveSyncedPaths(url, folder: folder, preview: preview, applied: applied)
+    if let id = try? SyncIdentity.account(url) { Self.publishMoves(moves, account: id) }
+  }
+
+  /// Point bookmarks, to-do sources and the daily template at renamed notes.
+  @discardableResult
+  static func saveSyncedPaths(
+    _ url: URL, folder: String, preview: SyncPreview, applied: SyncPlan
+  ) -> [String: String] {
     // Conflict choices keep the preview target. Restoring a revision creates a new one.
     let prefix = folder.isEmpty ? "" : folder + "/"
     var moves: [String: String] = [:]
@@ -364,14 +373,13 @@ enum VaultAction: String, Identifiable {
         moves[from] = to
       }
     }
-    if !moves.isEmpty { CaptureSettings.moved(moves, root: url) }
     if applied.target == preview.plan.target {
       let renamed = preview.plan.deviceMoves.map { (prefix + $0.key, prefix + $0.value) }
-      if !renamed.isEmpty {
-        WorkspaceSettings.moved(Dictionary(uniqueKeysWithValues: renamed), root: url)
-      }
+      WorkspaceSettings.synced(
+        Dictionary(uniqueKeysWithValues: renamed), template: moves, install: applied.target,
+        folder: folder, root: url)
     }
-    if let id = try? SyncIdentity.account(url) { Self.publishMoves(moves, account: id) }
+    return moves
   }
 
   private static func publishMoves(_ moves: [String: String], account: String) {

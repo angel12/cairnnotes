@@ -975,6 +975,7 @@ actor VaultSync {
   @discardableResult
   func apply(
     _ plan: SyncPlan, openPath: String? = nil, reservation: VaultReservation? = nil,
+    beforeFinish: (@MainActor @Sendable () -> Void)? = nil,
     canInstallAutomatically: (@MainActor @Sendable () -> Bool)? = nil
   ) async throws -> ApplyResult {
     let lock = try acquire()
@@ -1046,6 +1047,9 @@ actor VaultSync {
       // saved during transfer is a new change relative to that snapshot.
       try folder.validate()
     }
+    // Once the baseline is written, nothing records the renames for recovery.
+    // An interrupted sync can repeat this step.
+    await beforeFinish?()
     try JSONEncoder().encode(plan.target).write(to: baseline, options: VaultDisk.privateWrite)
     try FileManager.default.removeItem(at: journal)
     if FileManager.default.fileExists(atPath: deferredBase.path) {

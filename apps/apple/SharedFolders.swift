@@ -253,7 +253,10 @@ extension Library {
             let reservation = VaultReservation(account)
             defer { reservation.release() }
             let result = try await client.apply(
-              preview.plan, openPath: openPath, reservation: reservation
+              preview.plan, openPath: openPath, reservation: reservation,
+              beforeFinish: {
+                Self.saveSyncedPaths(vault, folder: entry.folder, preview: preview, applied: preview.plan)
+              }
             ) {
               guard allowed(), self.canSync(vault), self.selection == selectionAtPreview, self.revision == current,
                 self.syncGeneration == generation, SavedPair.generation == snapshot

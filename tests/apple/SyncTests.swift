@@ -390,7 +390,7 @@ final class SyncTests: XCTestCase {
     let mixed = try await publisher.preview(automatic: true)
     XCTAssertTrue(mixed.plan.uploads)
     XCTAssertTrue(mixed.liveSafe)
-    let deferred = try await publisher.apply(mixed.plan) { false }
+    let deferred = try await publisher.apply(mixed.plan, canInstallAutomatically: { false })
     XCTAssertEqual(deferred, .deferred)
     try Data("second".utf8).write(to: extra)
     let restarted = try await VaultSync.connect(root: vault, scope: "", pair: pair)
@@ -398,7 +398,7 @@ final class SyncTests: XCTestCase {
     XCTAssertTrue(retry.liveSafe)
     XCTAssertEqual(retry.plan.output["Added.md"], Data("second".utf8))
     XCTAssertEqual(retry.plan.output["Peer.md"], Data("incoming".utf8))
-    try await restarted.apply(retry.plan) { true }
+    try await restarted.apply(retry.plan, canInstallAutomatically: { true })
     try await remote.apply(remote.preview().plan)
     try FileManager.default.moveItem(
       at: remoteVault.appending(path: "New.md"), to: remoteVault.appending(path: "Renamed.md"))
@@ -590,6 +590,40 @@ final class SyncTests: XCTestCase {
     XCTAssertEqual(other.index.text["Share/Plan.md"], "two")
     XCTAssertEqual(library.editorRevision, editor)
     XCTAssertFalse(lockedDuringDownload)
+
+    // Quitting before the baseline is saved must not leave a bookmark on the old name.
+    task.cancel()
+    second.cancel()
+    await task.value
+    await second.value
+    let settings = WorkspaceSettings.key(dest)
+    defer { UserDefaults.standard.removeObject(forKey: settings) }
+    UserDefaults.standard.set(
+      try JSONEncoder().encode(WorkspaceSettings(bookmarks: ["Share/Plan.md"])), forKey: settings)
+    func bookmarks() -> [String] {
+      WorkspaceSettings.decode(UserDefaults.standard.data(forKey: settings) ?? Data()).bookmarks
+    }
+    try fm.moveItem(at: file, to: source.appending(path: "Share/Trip.md"))
+    try await writer.apply(writer.preview().plan)
+    let baseline = try SyncFileAction.directory(root: dest, scope: "Share", pair: guest, storage: nil)
+      .appending(path: guest.share).appending(path: "applied.json")
+    let prior = try Data(contentsOf: baseline)
+    let blocker = library.$syncMessage.sink { message in
+      guard message?.hasPrefix("Syncing ") == true else { return }
+      try? fm.removeItem(at: baseline)
+      try? fm.createDirectory(at: baseline, withIntermediateDirectories: false)
+    }
+    await library.watchShares(dest, once: true)
+    blocker.cancel()
+    XCTAssertTrue(library.syncNeedsAttention)
+    XCTAssertTrue(fm.fileExists(atPath: dest.appending(path: "Share/Trip.md").path))
+    XCTAssertEqual(bookmarks(), ["Share/Trip.md"])
+    try fm.removeItem(at: baseline)
+    try prior.write(to: baseline)
+    await library.watchShares(dest, once: true)
+    XCTAssertFalse(library.syncNeedsAttention)
+    XCTAssertNotEqual(try Data(contentsOf: baseline), prior)
+    XCTAssertEqual(bookmarks(), ["Share/Trip.md"])
   }
 
   func testAbandonedUploadIsNotReplayed() async throws {
