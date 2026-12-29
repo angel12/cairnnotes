@@ -365,13 +365,17 @@ struct ReadingLine {
         let range = NSRange(location: Int(link.start), length: Int(link.length))
         guard range.location >= cursor, NSMaxRange(range) <= raw.length else { continue }
         let markup = String(raw.substring(with: range).dropFirst(link.embed ? 1 : 0))
-        guard includeNotes || VaultIndex.isInk(target) || (!link.wiki && !link.embed && markup.contains("![")) else { continue }
+        // The destination and optional title can themselves contain “![”.
+        // Use the parser's UTF-16 boundary, even for nested image labels.
+        let imageLabel = !link.wiki && !link.embed
+          && (markup as NSString).substring(to: Int(link.destination - link.start)).contains("![")
+        guard includeNotes || VaultIndex.isInk(target) || imageLabel else { continue }
         source += raw.substring(with: NSRange(location: cursor, length: range.location - cursor))
         let label: String
         if link.wiki {
           label = String(
             markup.dropFirst(2).dropLast(2).split(separator: "|", maxSplits: 1).last ?? "")
-        } else if markup.contains("!["), let parsed = try? AttributedString(markdown: markup) {
+        } else if imageLabel, let parsed = try? AttributedString(markdown: markup) {
           // Keep surrounding text and image alt text, without carrying over
           // the inner URL. An empty image contributes a placeholder only.
           label = String(parsed.characters).replacingOccurrences(of: "\u{fffc}", with: "")
