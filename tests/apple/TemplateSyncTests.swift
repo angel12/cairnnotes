@@ -6,7 +6,11 @@ final class TemplateSyncTests: XCTestCase {
   private func vault() throws -> VaultDisk {
     let disk = try temporaryVault()
     let key = "capture." + disk.state.lastPathComponent
-    addTeardownBlock { UserDefaults.standard.removeObject(forKey: key) }
+    let workspace = WorkspaceSettings.key(disk.root)
+    addTeardownBlock {
+      UserDefaults.standard.removeObject(forKey: key)
+      UserDefaults.standard.removeObject(forKey: workspace)
+    }
     return disk
   }
 

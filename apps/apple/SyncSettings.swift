@@ -831,7 +831,11 @@ struct SyncSettings: View {
       defer { Library.pollingVaults.remove(account) }
       let reservation = VaultReservation(account)
       defer { reservation.release() }
-      let result = try await engine.apply(selected, reservation: reservation)
+      let result = try await engine.apply(
+        selected, reservation: reservation,
+        beforeFinish: {
+          Library.saveSyncedPaths(root, folder: saved.folder, preview: preview, applied: selected)
+        })
       if result == .noLocalWrites && !preview.moves.isEmpty { await reservation.acquire() }
       library.didInstallSync(root, folder: saved.folder, preview: preview, applied: selected)
       library.busy = false

@@ -209,7 +209,7 @@ import Foundation
       let saved = try Data(contentsOf: note)
       precondition(!pending && saved == Data("racing edit".utf8))
       try original.write(to: note)
-      let outcome = try await engine.apply(preview.plan) { false }
+      let outcome = try await engine.apply(preview.plan, canInstallAutomatically: { false })
       let deferred = await engine.hasPendingWork
       precondition(outcome == .deferred && !deferred)
       return

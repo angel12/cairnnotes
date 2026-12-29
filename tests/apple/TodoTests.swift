@@ -160,6 +160,27 @@ final class TodoTests: XCTestCase {
       moved.todos, TodoScope(everything: false, folders: ["Work"], notes: ["Lists/Inbox.md"]))
   }
 
+  func testSyncedRenamesApplyOncePerInstall() throws {
+    let disk = try temporaryVault()
+    let key = WorkspaceSettings.key(disk.root)
+    addTeardownBlock { UserDefaults.standard.removeObject(forKey: key) }
+    UserDefaults.standard.set(
+      try JSONEncoder().encode(WorkspaceSettings(bookmarks: ["Work/A.md"])), forKey: key)
+    let swap = ["Work/A.md": "Work/B.md", "Work/B.md": "Work/A.md"]
+    func sync(_ id: UUID) throws -> [String] {
+      WorkspaceSettings.synced(swap, template: [:], install: id, folder: "Work", root: disk.root)
+      return WorkspaceSettings.decode(
+        try XCTUnwrap(UserDefaults.standard.data(forKey: key))).bookmarks
+    }
+    let first = UUID()
+    XCTAssertEqual(try sync(first), ["Work/B.md"])
+    // Another folder can sync before the interrupted one is recovered.
+    WorkspaceSettings.synced(
+      ["Home/A.md": "Home/B.md"], template: [:], install: UUID(), folder: "Home", root: disk.root)
+    XCTAssertEqual(try sync(first), ["Work/B.md"])
+    XCTAssertEqual(try sync(UUID()), ["Work/A.md"])
+  }
+
   func testDeviceMovesSkipRenamesAlreadyMadeHere() throws {
     func file(_ path: String, _ id: UUID) -> SyncRevision {
       SyncRevision(fileID: id, path: path, bytes: Data(id.uuidString.utf8))

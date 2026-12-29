@@ -23,6 +23,8 @@ struct WorkspaceSettings: Codable {
   var searches = [String]()
   // Optional, so settings saved before to-dos existed still decode.
   var todos: TodoScope?
+  // The last sync in each folder whose renames were applied to these paths.
+  var renames: [String: UUID]?
   static func key(_ root: URL) -> String {
     "workspace."
       + ((try? SyncIdentity.account(root)) ?? VaultDisk(root: root).state.lastPathComponent)
@@ -36,19 +38,45 @@ struct WorkspaceSettings: Codable {
     guard let data = UserDefaults.standard.data(forKey: storageKey),
       var settings = try? JSONDecoder().decode(Self.self, from: data)
     else { return }
+    settings.move(moves)
+    if let encoded = try? JSONEncoder().encode(settings) {
+      UserDefaults.standard.set(encoded, forKey: storageKey)
+    }
+  }
+  /// Apply a sync's renames once. Recovery can report the same sync again, and
+  /// repeating a swap or chain of renames would point paths at the wrong notes.
+  static func synced(
+    _ moves: [String: String], template: [String: String], install: UUID, folder: String, root: URL
+  ) {
+    guard !moves.isEmpty || !template.isEmpty else { return }
+    let storageKey = key(root)
+    var settings = Self()
+    if let data = UserDefaults.standard.data(forKey: storageKey) {
+      guard let saved = try? JSONDecoder().decode(Self.self, from: data) else {
+        CaptureSettings.moved(template, root: root)
+        return
+      }
+      settings = saved
+    }
+    guard settings.renames?[folder] != install else { return }
+    CaptureSettings.moved(template, root: root)
+    settings.move(moves)
+    settings.renames = (settings.renames ?? [:]).merging([folder: install]) { $1 }
+    if let encoded = try? JSONEncoder().encode(settings) {
+      UserDefaults.standard.set(encoded, forKey: storageKey)
+    }
+  }
+  private mutating func move(_ moves: [String: String]) {
     func remap(_ paths: [String]) -> [String] {
       var seen = Set<String>()
       return paths.map { moves[$0] ?? $0 }.filter { seen.insert($0).inserted }
     }
-    settings.bookmarks = remap(settings.bookmarks)
-    if let notes = settings.todos?.notes { settings.todos?.notes = remap(notes) }
-    for i in settings.layouts.indices {
-      settings.layouts[i].tabs = remap(settings.layouts[i].tabs)
-      settings.layouts[i].selection = settings.layouts[i].selection.map { moves[$0] ?? $0 }
-      settings.layouts[i].reference = settings.layouts[i].reference.map { moves[$0] ?? $0 }
-    }
-    if let encoded = try? JSONEncoder().encode(settings) {
-      UserDefaults.standard.set(encoded, forKey: storageKey)
+    bookmarks = remap(bookmarks)
+    if let notes = todos?.notes { todos?.notes = remap(notes) }
+    for i in layouts.indices {
+      layouts[i].tabs = remap(layouts[i].tabs)
+      layouts[i].selection = layouts[i].selection.map { moves[$0] ?? $0 }
+      layouts[i].reference = layouts[i].reference.map { moves[$0] ?? $0 }
     }
   }
   static func decode(_ data: Data) -> Self {
