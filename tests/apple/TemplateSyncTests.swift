@@ -127,22 +127,36 @@ final class TemplateSyncTests: XCTestCase {
     let preview = SyncPreview(
       plan: upload, history: [], queued: 0, notices: [], access: .editor, needsBaseline: false,
       liveSafe: true, moves: ["Day.md": "Week.md"])
-    // Another note takes the old name, then the destination is removed (rename back).
+    // Another note takes the old name before acknowledgement or journal replay.
     try disk.create(original, data: Data("day".utf8))
     try CaptureSettings(templateFolder: "Forms", dailyTemplate: original).save(disk.root)
     let reader = Library()
     reader.open(disk.root, select: original)
     for _ in 0..<500 where reader.loading { try await Task.sleep(for: .milliseconds(10)) }
     reader.reference = original
-    for removeDestination in [false, true] {
-      if removeDestination { try FileManager.default.removeItem(at: disk.file(destination).url) }
-      reader.didInstallSync(disk.root, folder: "Forms", preview: preview, applied: upload)
+    let replay = upload.recovery(["Day.md": Data("day".utf8), "Week.md": bytes])
+    for applied in [upload, replay] {
+      reader.didInstallSync(disk.root, folder: "Forms", preview: preview, applied: applied)
       try await reader.refreshExternalChanges(disk)
       XCTAssertEqual(reader.selection, original)
       XCTAssertEqual(reader.reference, original)
       XCTAssertEqual(reader.tabs, [original])
       XCTAssertEqual(CaptureSettings.load(disk.root).dailyTemplate, original)
     }
+  }
+
+  @MainActor func testTemplateFollowsExactStoredSpelling() throws {
+    let disk = try vault()
+    try disk.create("Forms/day.md")
+    try CaptureSettings(templateFolder: "Forms", dailyTemplate: "Forms/Day.md").save(disk.root)
+    let plan = SyncPlan(
+      parent: nil, target: UUID(), local: ["day.md": Data()],
+      result: [SyncRevision(fileID: UUID(), path: "day.md", bytes: Data())], changes: [], warnings: [])
+    let preview = SyncPreview(
+      plan: plan, history: [], queued: 0, notices: [], access: .editor, needsBaseline: false,
+      liveSafe: true, moves: ["Day.md": "day.md"])
+    Library().didInstallSync(disk.root, folder: "Forms", preview: preview, applied: plan)
+    XCTAssertEqual(CaptureSettings.load(disk.root).dailyTemplate, "Forms/day.md")
   }
 
   func testDailyTemplateFollowsMoveWithoutSavedLayouts() throws {

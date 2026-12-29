@@ -331,15 +331,22 @@ enum VaultAction: String, Identifiable {
     // Conflict choices keep the preview target. Restoring a revision creates a new one.
     let prefix = folder.isEmpty ? "" : folder + "/"
     var moves: [String: String] = [:]
-    if applied.target == preview.plan.target {
+    if applied.target == preview.plan.target, !preview.moves.isEmpty {
+      let destinations = Dictionary(uniqueKeysWithValues: applied.result.map { ($0.fileID, $0.path) })
       for (source, destination) in preview.moves {
         let from = prefix + source
         let to = prefix + destination
-        // An outgoing rename was already on disk at preview. A later local move
-        // can restore or reuse its old name before the upload finishes.
-        if applied.local[source] == nil {
-          guard !FileManager.default.fileExists(atPath: url.appending(path: from).path),
-            FileManager.default.fileExists(atPath: url.appending(path: to).path) else { continue }
+        // Only a matching file ID proves we installed a rename from this path.
+        // Recovery can include an unrelated new file under the old name.
+        if applied.localIDs?[source].flatMap({ destinations[$0] }) != destination {
+          if linkKey(path: from) == linkKey(path: to) {
+            // On case-insensitive volumes both spellings resolve to the same file.
+            guard !VaultIndex.storedExactly(from, root: url),
+              VaultIndex.storedExactly(to, root: url) else { continue }
+          } else {
+            guard !FileManager.default.fileExists(atPath: url.appending(path: from).path),
+              FileManager.default.fileExists(atPath: url.appending(path: to).path) else { continue }
+          }
         }
         moves[from] = to
       }
