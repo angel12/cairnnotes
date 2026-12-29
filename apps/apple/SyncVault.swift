@@ -1014,7 +1014,10 @@ actor VaultSync {
     // A restore can publish deletions before local installation. Check again at
     // installation in case a recording started during the transfer.
     if writesFiles && !journalAtInstall { try folder.checkRecordingDeletions(plan, output: output) }
-    if !journalAtInstall { try record(plan, writesFiles: writesFiles) }
+    // A retry that only advances the baseline must retain the installed
+    // plan. A fresh baseline-only marker would discard its recovery evidence.
+    let finishingInstall = !writesFiles && !plan.uploads && hasPendingWork
+    if !journalAtInstall && !finishingInstall { try record(plan, writesFiles: writesFiles) }
     if plan.uploads {
       var updated = archive
       try await updated.publish(plan.result, id: plan.target, parent: plan.parent)

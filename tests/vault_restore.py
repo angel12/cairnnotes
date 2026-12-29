@@ -201,7 +201,15 @@ with tempfile.TemporaryDirectory() as tmp:
         (vault/"New.md").write_text("replacement")
         run(source, code)
         run(delayed, code, "interrupt-download")
+        pending, = (delayed/"State").rglob("pending.bin")
+        installed = pending.read_bytes()
+        # Another failure while saving the baseline must keep the installed plan.
+        run(delayed, code, "interrupt-baseline")
+        assert pending.read_bytes() == installed
         assert "verified rename New.md -> Journal.md" in run(delayed, code)
+        assert not pending.exists()
+        assert (delayed/"Vault"/"Journal.md").read_bytes() == b"added"
+        assert (delayed/"Vault"/"New.md").read_bytes() == b"replacement"
         assert files(delayed/"Vault") == files(vault)
     print("Recovery passed: compact upload and download journals, deferred installs and racing edits")
 
