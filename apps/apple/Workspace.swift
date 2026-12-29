@@ -5,6 +5,8 @@ enum VaultAction: String, Identifiable {
   case versions = "Local versions"
   case manageVaults = "Manage vaults"
   case agents = "AI Agents"
+  case tags = "Tags"
+  case mentions = "Unlinked mentions"
   case graph = "Graph"
   case todos = "To-dos"
   case collections = "Canvas and Bases"
@@ -82,6 +84,7 @@ enum VaultAction: String, Identifiable {
   @Published var root: URL? {
     didSet { if root != oldValue { currentPath = root.map(RecentVault.path) } }
   }
+  @Published var trail = NavigationTrail()
   @Published var tabs: [String] = []
   @Published var reference: String?
   @Published private(set) var selection: String? {
@@ -102,6 +105,7 @@ enum VaultAction: String, Identifiable {
   // Sidebar results for `searchedQuery`, computed off the main actor after a
   // short pause and again whenever the index changes (#124).
   @Published private(set) var searchResults: [String] = []
+  @Published private(set) var searchPage = SearchPage()
   @Published private(set) var searchedQuery = ""
   private var searchTask: Task<Void, Never>?
   private static let searchDelay = Duration.milliseconds(150)
@@ -111,6 +115,7 @@ enum VaultAction: String, Identifiable {
     guard !search.isEmpty else {
       searchTask = nil
       searchResults = []
+      searchPage = SearchPage()
       searchedQuery = ""
       return
     }
@@ -120,14 +125,15 @@ enum VaultAction: String, Identifiable {
       let query = self.search
       let revision = self.indexRevision
       let snapshot = self.index
-      let worker = Task.detached(priority: .userInitiated) { snapshot.search(query) }
+      let worker = Task.detached(priority: .userInitiated) { snapshot.searchPage(query) }
       let results = await withTaskCancellationHandler {
         await worker.value
       } onCancel: {
         worker.cancel()
       }
       guard !Task.isCancelled, self.search == query, self.indexRevision == revision else { return }
-      self.searchResults = results
+      self.searchPage = results
+      self.searchResults = results.paths
       self.searchedQuery = query
     }
   }
@@ -268,12 +274,20 @@ enum VaultAction: String, Identifiable {
   }
 
   @discardableResult
-  func select(_ path: String?) -> Bool {
+  func select(_ path: String?, fragment: String? = nil) -> Bool {
     guard !locked else { return false }
-    guard selection != path else { return true }
-    guard autosave() else { return false }
-    dirty = false
-    selection = path
+    let source = selection
+    if source != path {
+      guard autosave() else { return false }
+      dirty = false
+      selection = path
+    }
+    trail.visit(path.map { Visit(path: $0, fragment: fragment) })
+    anchor = fragment
+    if let path, VaultIndex.isInk(path) {
+      anchor = nil
+      inkJump = InkJump(fragment: fragment, source: source == path ? inkJump?.source : source)
+    }
     return true
   }
 
@@ -474,10 +488,12 @@ enum VaultAction: String, Identifiable {
           syncMessage = nil
           syncNeedsAttention = false
           tabs = []
+          trail = NavigationTrail()
           reference = nil
         } else {
           let documents = Set(result.documents)
           func follow(_ path: String) -> String { install?.follow(path, from: previous) ?? path }
+          trail.remap(follow, valid: documents)
           tabs = tabs.map(follow).filter(documents.contains)
           reference = reference.map(follow).flatMap { documents.contains($0) ? $0 : nil }
         }
@@ -520,7 +536,8 @@ enum VaultAction: String, Identifiable {
           search = ""
           inkJump = nil
         }
-        anchor = nil
+        if trail.current?.path != chosen { trail.visit(chosen.map { Visit(path: $0) }) }
+        anchor = keepEditor ? nil : trail.current?.fragment
         selection = chosen
         newDrawing = editNewDrawing && selection == preferred ? preferred : nil
         revision = UUID()
@@ -558,6 +575,7 @@ enum VaultAction: String, Identifiable {
     let previous = indexedInstall
     func follow(_ path: String) -> String { install.follow(path, from: previous) }
     let documents = Set(result.documents)
+    trail.remap(follow, valid: documents)
     tabs = tabs.map(follow).filter(documents.contains)
     reference = reference.map(follow).flatMap { documents.contains($0) ? $0 : nil }
     index = result
@@ -570,6 +588,7 @@ enum VaultAction: String, Identifiable {
     } else {
       selection = result.documents.first
     }
+    if trail.current?.path != selection { trail.visit(selection.map { Visit(path: $0) }) }
     revision = UUID()
     syncIndexRevision = UUID()
   }
@@ -675,6 +694,7 @@ enum VaultAction: String, Identifiable {
       func storedPath(_ path: String) -> String? {
         documents.firstIndex(of: path).map { documents[$0] }
       }
+      trail.remap({ storedPath($0) ?? $0 }, valid: documents)
       tabs = tabs.compactMap(storedPath)
       reference = reference.flatMap(storedPath)
       if let selected {
@@ -687,6 +707,7 @@ enum VaultAction: String, Identifiable {
           selection = result.documents.first
         }
       }
+      if trail.current?.path != selection { trail.visit(selection.map { Visit(path: $0) }) }
     case .notes(let updated, let contentChanged):
       index = updated
       if !contentChanged { return }
@@ -736,15 +757,8 @@ enum VaultAction: String, Identifiable {
   }
 
   func navigate(_ path: String, fragment: String? = nil) {
-    let source = selection
-    guard select(path) else { return }
+    guard select(path, fragment: fragment) else { return }
     search = ""
-    if VaultIndex.isInk(path) {
-      anchor = nil
-      inkJump = InkJump(fragment: fragment, source: source == path ? inkJump?.source : source)
-    } else {
-      anchor = fragment
-    }
   }
 
   /// With `editNewDrawing`, the created drawing opens in edit mode, and only if `work` succeeds.
@@ -771,6 +785,7 @@ enum VaultAction: String, Identifiable {
           if let account {
             Self.publishMoves([plan.from: plan.to], account: account)
           } else {
+            trail.remap { $0 == plan.from ? plan.to : $0 }
             tabs = tabs.map { $0 == plan.from ? plan.to : $0 }
             if reference == plan.from { reference = plan.to }
           }
@@ -851,8 +866,18 @@ struct Workspace: View {
             pending && results.isEmpty
               ? "Searching…" : results.isEmpty ? "No matches" : "\(results.count) matches"
           ) {
+            if !pending, let issue = library.searchPage.issue {
+              Text(issue).foregroundStyle(.secondary)
+            }
             ForEach(results, id: \.self) { path in
-              NavigationLink(value: path) { pathLabel(path, systemImage: VaultIndex.icon(path)) }
+              NavigationLink(value: path) {
+                VStack(alignment: .leading) {
+                  pathLabel(path, systemImage: VaultIndex.icon(path))
+                  if let excerpt = library.searchPage.contexts[path] {
+                    Text(verbatim: excerpt).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                  }
+                }
+              }
             }
           }
         }
@@ -977,6 +1002,8 @@ struct Workspace: View {
         LayoutsView(library: library, root: root)
       } else if action == .reader, let path = library.selection {
         ReadingView(library: library, path: path)
+      } else if action == .tags || action == .mentions {
+        BrowseNotes(library: library, mentions: action == .mentions)
       } else if action == .quick || action == .reference {
         QuickSwitcher(library: library, reference: action == .reference)
       } else if action == .capture {
@@ -1052,6 +1079,7 @@ struct Workspace: View {
     if let root = library.root {
       Divider()
       ExploreButtons(library: library)
+      Button("Browse tags…", systemImage: "tag") { library.action = .tags }
       Button("Quick switcher…", systemImage: "magnifyingglass") { library.action = .quick }
       Button("Open today’s note", systemImage: "calendar") { library.openToday() }
       Button("Daily notes and templates…", systemImage: "calendar.badge.clock") {
@@ -1212,6 +1240,7 @@ struct VaultSheet: View {
   @State private var paper = InkDocument.Paper.blank
   @State private var infiniteCanvas = false
   @State private var plan: MovePlan?
+  @State private var manual = [String]()
   @State private var previews: [String: [String]] = [:]
   @State private var reviewing = false
   @Environment(\.dismiss) var dismiss
@@ -1311,7 +1340,17 @@ struct VaultSheet: View {
           if reviewing { ProgressView("Checking links…") }
           if let plan {
             Section {
-              if plan.changes.isEmpty { Text("No links need updating.") }
+              if !manual.isEmpty {
+                Label(
+                  "Review manually · these references will not be updated",
+                  systemImage: "exclamationmark.triangle"
+                )
+                .foregroundStyle(.orange)
+                ForEach(manual.indices, id: \.self) { i in
+                  Text(verbatim: manual[i]).textSelection(.enabled)
+                }
+              }
+              if plan.changes.isEmpty { Text("No automatic link updates.") }
               ForEach(plan.changes, id: \.path) { change in
                 DisclosureGroup {
                   let preview = previews[change.path] ?? []
@@ -1371,12 +1410,14 @@ struct VaultSheet: View {
               let result = try index.plan(from: source, to: destination)
               return (
                 result,
-                Dictionary(uniqueKeysWithValues: result.changes.map { ($0.path, $0.linkPreview) })
+                Dictionary(uniqueKeysWithValues: result.changes.map { ($0.path, $0.linkPreview) }),
+                index.manualReferences(from: source)
               )
             }.value
             guard revision == library.revision, library.selection == source else {
               throw NoteError.changed
             }
+            manual = reviewed.2
             previews = reviewed.1
             plan = reviewed.0
           } catch { library.error = error.localizedDescription }

@@ -40,6 +40,8 @@ pub fn note_links(source: &str) -> Vec<NoteLink> {
 pub struct NoteIndex {
     pub links: Vec<NoteLink>,
     pub inline_tags: Vec<String>,
+    pub aliases: Vec<String>,
+    pub properties: std::collections::HashMap<String, Vec<String>>,
     pub has_open_tasks: bool,
     pub has_done_tasks: bool,
 }
@@ -47,6 +49,45 @@ pub struct NoteIndex {
 #[uniffi::export]
 pub fn index_note(source: &str) -> NoteIndex {
     parse_note(source, true)
+}
+
+// Aliases are suggestions only. A chosen result still opens its real path.
+fn index_properties(header: &str, result: &mut NoteIndex) {
+    use serde_yaml_ng::Value;
+    let Some((_, body)) = header.split_once('\n') else {
+        return;
+    };
+    let Some((yaml, "---" | "...")) = body.trim_end().rsplit_once('\n') else {
+        return;
+    };
+    let Ok(Value::Mapping(fields)) = crate::yaml::value(yaml) else {
+        return;
+    };
+    for (key, value) in fields {
+        let Some(name) = key.as_str() else {
+            continue;
+        };
+        let alias = name.eq_ignore_ascii_case("aliases") || name.eq_ignore_ascii_case("alias");
+        let items = match &value {
+            Value::Sequence(items) => items.as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        let values = result.properties.entry(name.to_owned()).or_default();
+        for item in items {
+            match item {
+                Value::String(s) => {
+                    let text = s.trim();
+                    if alias && !text.is_empty() && !text.contains(['\r', '\n']) {
+                        result.aliases.push(text.to_owned());
+                    }
+                    values.push(s.clone());
+                }
+                Value::Bool(b) => values.push(b.to_string()),
+                Value::Number(n) => values.push(n.to_string()),
+                _ => {}
+            }
+        }
+    }
 }
 
 fn parse_note(source: &str, collect_search: bool) -> NoteIndex {
@@ -68,7 +109,13 @@ fn parse_note(source: &str, collect_search: bool) -> NoteIndex {
             link.text_end = link.text_end.max(range.end);
         }
         match event {
-            Event::Start(Tag::CodeBlock(_) | Tag::MetadataBlock(_)) => literal_end = range.end,
+            Event::Start(Tag::MetadataBlock(_)) => {
+                literal_end = range.end;
+                if collect_search && range.start == 0 && !doc.touches_gap(&range) {
+                    index_properties(&visible[range], &mut result);
+                }
+            }
+            Event::Start(Tag::CodeBlock(_)) => literal_end = range.end,
             Event::TaskListMarker(done) => {
                 if doc
                     .original(crate::markdown::task_marker(visible, range))

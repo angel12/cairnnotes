@@ -61,7 +61,7 @@ Run `xcodegen generate` once in each existing checkout after this update. Both D
 - **Vault options** in the sidebar opens a folder, switches back to the sample, refreshes the index, creates folders and opens Trash. Review the vault report for unavailable files, duplicate names and formats preserved without editing.
 - **Manage vaults** in Vault options shows the full path of each recent folder. Select a folder to switch vaults, or choose **Remove** to forget it without changing its files. Cairn reopens the last vault on launch. If that folder is unavailable, Cairn opens the sample and keeps the entry so you can try again.
 - **New note** or ⌘N accepts nested paths such as `Projects/Field trip`. Cairn creates missing directories. Search matches filenames and saved note text, including tags.
-- **Quick switcher** (⌘O) searches note names and folders. Type words in any order, such as `camp north`, to narrow the list. Use ↑ and ↓ then Return, or tap a result.
+- **Quick switcher** (⌘O) searches note names, folders and saved frontmatter aliases. For example, `camp north` finds `North/Base.md` with `aliases: [Camp]`. Exact filenames rank ahead of aliases. Check the path when several notes share a name. The reference pane uses the same suggestions. Use ↑ and ↓ then Return, or tap a result.
 - **Open today’s note** (⇧⌘D) opens `Daily/YYYY-MM-DD.md` using the device’s local date. Cairn creates the note with a date heading or your chosen template on first use. Opening it again leaves existing text intact.
 - **Templates** are ordinary notes. Create `Templates/Meeting.md`, write `# {{title}} · {{date}} {{time}}` and save. Choose it in **New note** or use **☰ → Insert template** to replace the current selection. Cairn substitutes the destination filename without its extension, local date (`YYYY-MM-DD`) and 24-hour time (`HH:mm`). Other expressions stay literal. Inserting a template with properties adds missing keys to the note’s header and keeps existing values.
 - **Vault options → Daily notes and templates** sets the folders and starting template per vault on this device. Enter paths relative to the vault, without a trailing slash. Leave the daily folder empty to use the vault root. Refresh after editing templates outside Cairn.
@@ -92,6 +92,10 @@ Put comments between `%%` markers. Source shows the original text, Formatted rev
 
 The workspace keeps up to eight tabs per window. Use ⇧⌘[ and ⇧⌘] to cycle through them. **Open reference pane** (`⌘\`) shows the saved version of a second note beside the editor, or below it in narrow windows. Use the arrows to swap the two notes. The magnifier changes the reference without leaving the editor.
 
+### Links and navigation
+
+Type `[[` to see note suggestions, or open **Links** to insert a link, preview a note, browse tags or find unlinked mentions. Use Back and Forward to revisit headings and blocks. [Phase 9C](docs/phase-9c.md) covers safe quick creation, saved navigation and manual move checks.
+
 ### Search saved notes
 
 Combine terms to require every match. Quote phrases and prefix a term with a minus sign to exclude it.
@@ -101,6 +105,8 @@ Combine terms to require every match. Quote phrases and prefix a term with a min
 | `path:Work file:"trip plan"` | Names containing “trip plan” under a path containing “Work” |
 | `content:"next steps" -path:Archive` | Notes containing the phrase outside paths matching “Archive” |
 | `tag:field task:open` | Notes tagged `field` or a child such as `field/trips` with an unchecked task |
+| `task-todo:pack` | Unchecked task lines containing “pack” |
+| `[region:west] (Lake OR Forest)` | Notes matching the region property and either term |
 | `task:done -task:open` | Notes with completed tasks and no open tasks |
 
 ## Limits

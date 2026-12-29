@@ -36,6 +36,10 @@ struct NoteTabs: View {
     ScrollViewReader { proxy in
       ScrollView(.horizontal, showsIndicators: false) {
         HStack(spacing: 6) {
+          Button("Back", systemImage: "chevron.backward") { library.travel(forward: false) }
+            .labelStyle(.iconOnly).disabled(library.trail.back.isEmpty || library.locked)
+          Button("Forward", systemImage: "chevron.forward") { library.travel(forward: true) }
+            .labelStyle(.iconOnly).disabled(library.trail.forward.isEmpty || library.locked)
           ForEach(library.tabs, id: \.self) { path in
             let selected = path == library.selection
             let title = (path as NSString).deletingPathExtension
@@ -130,7 +134,7 @@ struct NotePanes: View {
 
   var body: some View {
     VStack(spacing: 0) {
-      if library.tabs.count > 1 {
+      if library.tabs.count > 1 || !library.trail.back.isEmpty || !library.trail.forward.isEmpty {
         NoteTabs(library: library)
         Divider()
       }

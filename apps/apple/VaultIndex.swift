@@ -139,6 +139,8 @@ struct VaultIndex {
   }
   private var byName: [String: [String]] = [:]
   private var assetNames: [String: [String]] = [:]
+  private(set) var aliases: [String: [String]] = [:]
+  private var properties: [String: [String: [String]]] = [:]
   private var tags: [String: Set<String>] = [:]
   private var tasks: [String: Set<Bool>] = [:]
   // Include unresolved and ambiguous links. Adding a matching basename can
@@ -296,6 +298,8 @@ struct VaultIndex {
           if let prior, metadata == nil, let parsed = prior.links[path] {
             text[path] = body
             tags[path] = prior.tags[path]
+            aliases[path] = prior.aliases[path]
+            properties[path] = prior.properties[path]
             tasks[path] = prior.tasks[path]
             recordLinks(parsed, path: path)
           } else {
@@ -358,63 +362,69 @@ struct VaultIndex {
       (path as NSString).pathExtension.lowercased())
   }
 
-  func search(_ query: String) -> [String] {
-    let tokens = query.matches(of: #/(?:[^\s"]+|"[^"]*")+/#).map { String($0.output) }
-    let groups = tokens.split(whereSeparator: { tokens.count > 1 && $0 == "OR" }).map { group in
-      group.map { raw in
-        var token = raw.replacingOccurrences(of: "\"", with: "")
-        let excluded = token.hasPrefix("-") && token.count > 1
-        if excluded { token.removeFirst() }
-        let parts = token.split(separator: ":", maxSplits: 1)
-        let key = parts.first?.lowercased() ?? ""
-        if parts.count == 2,
-          ["file", "path", "content", "tag", "task", "links", "linkedby", "is"].contains(key)
-        {
-          return (excluded, key, String(parts[1]))
-        }
-        return (excluded, "", token)
-      }
+  func search(_ query: String) -> [String] { searchPage(query).paths }
+
+  func searchPage(_ input: String, limit: Int = .max) -> SearchPage {
+    let query: NoteQuery
+    do { query = try NoteQuery.parse(input) } catch {
+      return SearchPage(issue: error.localizedDescription)
     }
-    guard !groups.isEmpty else { return tokens.isEmpty ? documents : [] }
-    var matches: [String] = []
+    var page = SearchPage()
     for path in documents {
-      if Task.isCancelled { return [] }
-      let included = groups.contains { terms in
-        terms.allSatisfy { excluded, key, value in
-          let body = text[path] ?? drawingText[path] ?? ""
+      if Task.isCancelled || page.paths.count >= limit { break }
+      let body = text[path] ?? drawingText[path] ?? ""
+      var parsedTasks: [NoteTask]?
+      let context = query.match(
+        { key, value in
           let found: Bool
           switch key {
           case "links":
-            found = outgoing[path]?.contains { $0.localizedCaseInsensitiveContains(value) } == true
+            return outgoing[path]?.sorted().first { $0.localizedCaseInsensitiveContains(value) }
           case "linkedby":
-            found = incoming[path]?.contains { $0.localizedCaseInsensitiveContains(value) } == true
-          case "is":
-            found =
-              value.lowercased() == "orphan" && (incoming[path] ?? []).isEmpty
-              && (outgoing[path] ?? []).isEmpty
+            return incoming[path]?.sorted().first { $0.localizedCaseInsensitiveContains(value) }
+          case "is": found = (incoming[path] ?? []).isEmpty && (outgoing[path] ?? []).isEmpty
           case "file":
             found = (path as NSString).lastPathComponent.localizedCaseInsensitiveContains(value)
           case "path": found = path.localizedCaseInsensitiveContains(value)
-          case "content": found = body.localizedCaseInsensitiveContains(value)
+          case "content": return body.excerpt(matching: value)
           case "tag":
             let tag = value.drop(while: { $0 == "#" }).lowercased()
-            found = tags[path]?.contains { $0 == tag || $0.hasPrefix(tag + "/") } == true
-          case "task":
-            let checked = value.lowercased() == "done"
-            found =
-              (checked || value.lowercased() == "open")
-              && tasks[path]?.contains(checked) == true
-          default:
-            found =
-              path.localizedCaseInsensitiveContains(value)
-              || body.localizedCaseInsensitiveContains(value)
+            return tags[path]?.sorted().first { $0 == tag || $0.hasPrefix(tag + "/") }.map {
+              "#" + $0
+            }
+          case "task" where ["open", "done"].contains(value.lowercased()):
+            found = tasks[path]?.contains(value.lowercased() == "done") == true
+          case "task", "task-todo", "task-done":
+            guard tasks[path] != nil else { return nil }
+            if parsedTasks == nil { parsedTasks = noteTasks(source: body) }
+            for task in parsedTasks ?? []
+            where key == "task" || task.checked == (key == "task-done") {
+              let raw = body as NSString
+              let line = raw.lineRange(for: NSRange(location: Int(task.marker), length: 0))
+              if let excerpt = raw.substring(with: line).excerpt(matching: value) { return excerpt }
           }
-          return found != excluded
+            return nil
+          default:
+            return path.localizedCaseInsensitiveContains(value) ? "" : body.excerpt(matching: value)
         }
+          return found ? "" : nil
+        },
+        property: { name, value in
+          for (key, values) in properties[path] ?? [:]
+          where key.caseInsensitiveCompare(name) == .orderedSame {
+            if value.isEmpty { return key }
+            for item in values {
+              if let excerpt = item.excerpt(matching: value) { return key + ": " + excerpt }
+            }
+          }
+          return nil
+        })
+      if let context {
+        page.paths.append(path)
+        if !context.isEmpty { page.contexts[path] = String(context.prefix(180)) }
       }
-      if included { matches.append(path) }
     }
-    return matches
+    return page
   }
 
   private static func frontmatterTags(_ body: String) -> [String] {
@@ -526,6 +536,8 @@ struct VaultIndex {
     var states = Set<Bool>()
     if metadata.hasDoneTasks { states.insert(true) }
     if metadata.hasOpenTasks { states.insert(false) }
+    properties[path] = metadata.properties.isEmpty ? nil : metadata.properties
+    aliases[path] = metadata.aliases.isEmpty ? nil : metadata.aliases
     tags[path] = names.isEmpty ? nil : names
     tasks[path] = states.isEmpty ? nil : states
     text[path] = body
@@ -588,6 +600,56 @@ struct VaultIndex {
       parts.removeFirst()
     }
     return String(repeating: "../", count: base.count) + parts.joined(separator: "/")
+  }
+
+  // These sources are outside the inline Markdown rewrite contract. Surface
+  // them in the preview, including relative references inside the moving note.
+  func manualReferences(from: String) -> [String] {
+    var warnings = [String]()
+    let leaf = (from as NSString).lastPathComponent
+    let stem = (leaf as NSString).deletingPathExtension
+    for path in paths {
+      guard let body = text[path] else {
+        warnings.append(path + " · unavailable for review")
+        continue
+      }
+      let decoded = body.removingPercentEncoding ?? body
+      guard path == from || decoded.localizedCaseInsensitiveContains(stem) || body.contains("%")
+      else { continue }
+      var header = false
+      for (i, line) in body.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        .enumerated()
+      {
+        if i == 0, line == "---" { header = true; continue }
+        if header, line == "---" || line == "..." { header = false; continue }
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        let definition = trimmed.hasPrefix("[") && trimmed.contains("]:")
+        guard definition || (header && (trimmed.contains("[") || trimmed.contains("]("))) else {
+          continue
+        }
+        if path == from
+          || (trimmed.removingPercentEncoding ?? trimmed).localizedCaseInsensitiveContains(stem)
+          || trimmed.contains("%")
+        {
+          warnings.append(
+            "\(path) · line \(i+1) · " + (header ? "property link" : "reference definition"))
+        }
+      }
+    }
+    for path in assets where path.lowercased().hasSuffix(".canvas") {
+      guard let disk = drawingDisk, let canvas = try? CanvasBuffer(file: disk.file(path)) else {
+        warnings.append(path + " · Canvas unavailable for review")
+        continue
+      }
+      for card in canvas.scene.cards where card.kind == "file" {
+        if linkKey(path: card.caption) == linkKey(path: from)
+          || linkKey(path: (card.caption as NSString).lastPathComponent) == linkKey(path: leaf)
+        {
+          warnings.append(path + " · Canvas file card " + card.id + " · " + card.caption)
+        }
+      }
+    }
+    return warnings
   }
 
   func plan(from: String, to: String) throws -> MovePlan {
@@ -850,6 +912,8 @@ extension VaultIndex {
     check("text", text == other.text)
     check("links", links.mapValues { $0.map(\.target) } == other.links.mapValues { $0.map(\.target) })
     check("tags", tags == other.tags)
+    check("properties", properties == other.properties)
+    check("aliases", aliases == other.aliases)
     check("tasks", tasks == other.tasks)
     check("sourcesByName", sourcesByName == other.sourcesByName)
     check("incoming", sets(incoming) == sets(other.incoming))
