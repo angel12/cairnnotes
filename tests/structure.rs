@@ -151,6 +151,28 @@ fn mixed_literals_keep_only_visible_rename_destinations() {
 }
 
 #[test]
+fn quoted_list_keeps_rename_offsets_across_multiline_comments() {
+    for prefix in ["> ", "> > "] {
+        let source = format!(
+            "{prefix}10. 🌲 %%draft\r\n{prefix}    [[Secret]]\r\n{prefix}    %%\r\n{prefix}\r\n{prefix}    [[Visible]]"
+        );
+        let links = index_note(&source).links;
+        assert_eq!(links.len(), 1, "{source}");
+        assert_eq!(links[0].target, "Visible");
+        let mut units: Vec<_> = source.encode_utf16().collect();
+        let start = links[0].destination as usize;
+        units.splice(
+            start..start + links[0].destination_length as usize,
+            "New".encode_utf16(),
+        );
+        assert_eq!(
+            String::from_utf16(&units).unwrap(),
+            source.replace("Visible", "New")
+        );
+    }
+}
+
+#[test]
 fn comments_preserve_visible_markdown_flanking() {
     for s in [
         "*word %%note%%*",

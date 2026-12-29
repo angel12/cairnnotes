@@ -137,16 +137,23 @@ fn prose(source: &str) -> Cow<'_, str> {
     Cow::Owned(String::from_utf8(bytes).expect("HTML ranges cover complete characters"))
 }
 
-fn comments(source: &str) -> Vec<Range<usize>> {
+fn comments(source: &str) -> Vec<(Range<usize>, usize)> {
     let mut out = Vec::new();
     if !source.contains("%%") {
         return out;
     }
     let input = prose(source);
     let mut opening = None;
+    let mut quotes = 0;
+    let mut shared_quotes = 0;
     let mut literal_end = 0;
     for (event, range) in Parser::new_ext(&input, super::structure::options()).into_offset_iter() {
         match event {
+            Event::Start(Tag::BlockQuote(_)) => quotes += 1,
+            Event::End(TagEnd::BlockQuote(_)) => {
+                quotes -= 1;
+                shared_quotes = shared_quotes.min(quotes);
+            }
             Event::Start(Tag::MetadataBlock(_) | Tag::CodeBlock(_)) => literal_end = range.end,
             Event::Text(_) if range.start >= literal_end => {
                 for (i, _) in input[range.clone()].match_indices("%%") {
@@ -162,9 +169,10 @@ fn comments(source: &str) -> Vec<Range<usize>> {
                         continue;
                     }
                     if let Some(start) = opening.take() {
-                        out.push(start..at + 2);
+                        out.push((start..at + 2, shared_quotes));
                     } else {
                         opening = Some(at);
+                        shared_quotes = quotes;
                     }
                 }
             }
@@ -176,7 +184,7 @@ fn comments(source: &str) -> Vec<Range<usize>> {
 
 pub(crate) struct Markdown<'a> {
     pub text: Cow<'a, str>,
-    pub comments: Vec<Range<usize>>,
+    pub comments: Vec<(Range<usize>, usize)>,
     // Visible byte boundary and cumulative bytes removed there.
     gaps: Vec<(usize, usize)>,
 }
@@ -190,7 +198,7 @@ impl<'a> Markdown<'a> {
         } else {
             let mut out = String::with_capacity(source.len());
             let mut cursor = 0;
-            for range in &comments {
+            for (range, depth) in &comments {
                 out.push_str(&source[cursor..range.start]);
                 cursor = range.start;
                 for (i, _) in source[range.clone()].match_indices(['\r', '\n']) {
@@ -200,6 +208,17 @@ impl<'a> Markdown<'a> {
                     }
                     out.push(source.as_bytes()[at] as char);
                     cursor = at + 1;
+                    // Blank lines without their quote markers end the quote
+                    // and can turn the next list continuation into code.
+                    for _ in 0..*depth {
+                        let rest = source[cursor..range.end].trim_start_matches([' ', '\t']);
+                        let Some(after) = rest.strip_prefix('>') else {
+                            break;
+                        };
+                        let end = range.end - after.len();
+                        out.push_str(&source[cursor..end]);
+                        cursor = end;
+                    }
                 }
                 gaps.push((out.len(), range.end - out.len()));
                 cursor = range.end;
