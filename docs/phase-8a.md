@@ -13,7 +13,21 @@ The baseline at `ab29e8a` already contains these safeguards. Keep the tests when
 | #175 | Renaming to A#B.md keeps the link on the renamed file even when A.md exists. | [Rename and backlinks](../tests/apple/VaultIndexRegressionTests.swift) |
 | #73 | Quitting inside the autosave delay flushes edits from all windows. | [Pending saves](../tests/apple/DraftSafetyTests.swift) exercises the flush directly. Verify actual ⌘Q separately. |
 
-## Next reproduction
+## Editing and recovery checks
+
+| Reports | Evidence and limits |
+| --- | --- |
+| #163 | The active editor receives a delayed image embed only when the vault, note and editor revision still match. [Native tests](../tests/apple/NativeTests.swift) exercise completion after a tab round trip. A different, locked, read-only or composing editor keeps its text unchanged. The attachment remains on disk. |
+| #165 | [Creation tests](../tests/apple/IndexUpdateTests.swift) create `notes/x.md` under an existing `Notes` folder on a case-insensitive volume and check the selection requested for the rescan. The original file-exists error was not reproduced. |
+| #162 | [Reading tests](../tests/apple/ReadingFenceTests.swift) check that linked image labels navigate to the enclosing vault note and fragment. Reading view uses alt text or the destination name. It does not open external URLs. |
+| #82, #154 | [Link tests](../tests/links.rs) cover escaped and entity-encoded inline destinations. Reference-style links remain a manual check after renames. [Vault tests](../tests/apple/VaultTests.swift) cover foreground refresh with unsaved edits. |
+| #176, #179 | [Ink tests](../src/ink.rs) check opposite page expansions and escaped extension keys. |
+| #177, #184 | [Bases tests](../src/bases.rs) check missing values and large integer ordering. [Markdown tests](../tests/markdown.rs) check inline labels and clipping. |
+| #178, #182 | [Index regressions](../tests/apple/VaultIndexRegressionTests.swift) cover draft archival after refresh and backlinks after asset creation. |
+| #180, #181 | Mac hit tests check masked gaps. [Collaboration tests](../tests/apple/InkTogetherTests.swift) check redo previews and truncated participant names. |
+| #183, #185 | [Template tests](../tests/apple/TemplateSyncTests.swift) cover refresh and rename. [Mac paste tests](../tests/apple/MacPasteTests.swift) cover image-only menu validation. |
+
+## Device checks still to run
 
 For #163, paste a large image into note A, switch to B, then reopen A before conversion completes. Verify that the reopened A gets exactly one embed and B stays unchanged. Save, reopen and check that the embed resolves to the saved image. Repeat while staying in B. In that case only the attachment should be saved.
 

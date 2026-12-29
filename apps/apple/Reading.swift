@@ -264,7 +264,7 @@ private struct ReadingContent: View {
     }
   }
   private func prose(_ value: String) -> some View {
-    let line = ReadingLine(value, index: index, path: path)
+    let line = ReadingLine(value, index: index, path: path, includeNotes: true)
     return Text(line.text).environment(
       \.openURL,
       OpenURLAction { url in
@@ -355,7 +355,9 @@ struct ReadingLine {
     let raw = value as NSString
     var cursor = 0
     if includeNotes || value.lowercased().contains(".cairnink") {
-      for link in noteLinks(source: value) {
+      // Images finish parsing before their enclosing link. Give a resolved
+      // outer link first choice of the range, including an embedded drawing.
+      for link in noteLinks(source: value).sorted(by: { $0.start < $1.start }) {
         guard let target = index.target(link, from: path),
           VaultIndex.isInk(target) || (includeNotes && !link.embed && index.text[target] != nil),
           let url = URL(string: "cairn-reading://drawing/\(link.start)")
@@ -369,6 +371,10 @@ struct ReadingLine {
         if link.wiki {
           label = String(
             markup.dropFirst(2).dropLast(2).split(separator: "|", maxSplits: 1).last ?? "")
+        } else if markup.contains("!["), let parsed = try? AttributedString(markdown: markup) {
+          // Keep surrounding text and image alt text, without carrying over
+          // the inner URL. An empty image contributes a placeholder only.
+          label = String(parsed.characters).replacingOccurrences(of: "\u{fffc}", with: "")
         } else {
           label = String(markup.dropFirst().components(separatedBy: "](").first ?? "")
         }

@@ -661,14 +661,28 @@ extension VaultIndex {
   /// spelling. A case- or normalization-insensitive volume can put "notes/A.md"
   /// inside an existing "Notes" folder; a rebuild would list the stored name.
   static func storedExactly(_ path: String, root: URL) -> Bool {
+    storedPath(path, root: root)?.utf8.elementsEqual(path.utf8) == true
+  }
+
+  static func storedPath(_ path: String, root: URL) -> String? {
     var parent = root
+    var stored: [String] = []
     for name in path.split(separator: "/", omittingEmptySubsequences: false).map(String.init) {
-      guard let entries = try? FileManager.default.contentsOfDirectory(atPath: parent.path),
-        entries.contains(where: { $0.utf8.elementsEqual(name.utf8) })
-      else { return false }
+      guard let entries = try? FileManager.default.contentsOfDirectory(atPath: parent.path)
+      else { return nil }
+      if entries.contains(where: { $0.utf8.elementsEqual(name.utf8) }) {
+        stored.append(name)
+      } else {
+        // Ask the volume for the spelling. A folded string match alone could
+        // select another directory on a case-sensitive volume.
+        guard let actual = try? parent.appending(path: name).resourceValues(forKeys: [.nameKey]).name,
+          entries.contains(where: { $0.utf8.elementsEqual(actual.utf8) })
+        else { return nil }
+        stored.append(actual)
+      }
       parent.append(path: name)
     }
-    return true
+    return stored.joined(separator: "/")
   }
 
   private mutating func relinkAll() {

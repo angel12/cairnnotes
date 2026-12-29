@@ -692,7 +692,8 @@ enum VaultAction: String, Identifiable {
   }
 
   nonisolated static func createdNote(_ path: String, disk: VaultDisk) throws -> Created {
-    guard VaultIndex.storedExactly(path, root: disk.root) else { return .rescan(select: path) }
+    guard let stored = VaultIndex.storedPath(path, root: disk.root) else { return .rescan(select: path) }
+    guard stored.utf8.elementsEqual(path.utf8) else { return .rescan(select: stored) }
     guard let body = String(data: try disk.file(path).read(), encoding: .utf8) else {
       throw NoteError.invalidText
     }

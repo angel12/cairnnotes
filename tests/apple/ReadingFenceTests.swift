@@ -14,6 +14,19 @@ final class ReadingFenceTests: XCTestCase {
       [.literal("```"), .literal("x")])
   }
 
+  func testLinkedImageOpensOuterNote() throws {
+    var index = VaultIndex()
+    index.addNote("B.md", body: "# Intro")
+    index.addAsset("badge.cairnink")
+    let line = ReadingLine(
+      "See [![Map](badge.cairnink) details](B.md#Intro) and [![](i.png)](B.md)",
+      index: index, path: "A.md", includeNotes: true)
+    XCTAssertEqual(String(line.text.characters), "See Map details and B.md")
+    let links = line.text.runs.compactMap { $0.link }.compactMap { line.drawings[$0] }
+    XCTAssertEqual(links.map(\.path), ["B.md", "B.md"])
+    XCTAssertEqual(links.map(\.fragment), ["Intro", nil])
+  }
+
   func testEmbedDistinguishesEmptyAndAbsentFragments() {
     var index = VaultIndex()
     index.addNote("B.md", body: "Body")
