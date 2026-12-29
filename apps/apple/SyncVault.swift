@@ -418,6 +418,37 @@ struct SyncPreview: Sendable {
   }
 }
 
+/// Serialize full scans with local installs through publication of their rename
+/// maps. The network poll has its own lifetime and never holds this reservation.
+@MainActor final class VaultReservation {
+  private static var queues: [String: [CheckedContinuation<Void, Never>]] = [:]
+  private let account: String
+  private var held = false
+
+  init(_ account: String) { self.account = account }
+
+  static func isHeld(_ account: String) -> Bool { queues[account] != nil }
+
+  func acquire() async {
+    if Self.queues[account] == nil {
+      Self.queues[account] = []
+    } else {
+      await withCheckedContinuation { Self.queues[account, default: []].append($0) }
+    }
+    held = true
+  }
+
+  func release() {
+    guard held else { return }
+    held = false
+    if Self.queues[account]?.isEmpty == false {
+      Self.queues[account]?.removeFirst().resume()
+    } else {
+      Self.queues[account] = nil
+    }
+  }
+}
+
 actor VaultSync {
   private let privateVault: Bool
   private let roleKey: String
@@ -700,8 +731,8 @@ actor VaultSync {
     let uploads: Bool
     let warnings: [String]
     let originals: [String: Data?]?
-    /// Identities of the local files this plan renames, for `SyncPlan.deviceMoves`.
-    var renamed: [String: UUID]? = nil
+    // Optional for journals written before rename tracking.
+    let moveIDs: [String: UUID]?
   }
 
   private func loadPlan(applied: UUID?, local: [String: Data]) async throws -> SyncPlan? {
@@ -731,8 +762,7 @@ actor VaultSync {
     for (path, bytes) in marker.originals ?? [:] { original[path] = bytes }
     return SyncPlan(
       parent: marker.uploads ? version.parent : version.id, target: version.id,
-      local: original, result: files, changes: [], warnings: marker.warnings,
-      localIDs: marker.renamed)
+      local: original, result: files, changes: [], warnings: marker.warnings, localIDs: marker.moveIDs)
   }
 
   private func record(_ plan: SyncPlan, writesFiles: Bool) throws {
@@ -740,12 +770,19 @@ actor VaultSync {
     if writesFiles && plan.downloadOriginals == nil {
       data = try JSONEncoder().encode(plan)
     } else {
-      let moves = plan.deviceMoves
+      // Preserve the pre-install identity even if the download also replaces
+      // the old name. Keep compact journals independent of unchanged files.
+      var moveIDs: [String: UUID] = [:]
+      if writesFiles, let ids = plan.localIDs {
+        let destinations = Dictionary(uniqueKeysWithValues: plan.result.map { ($0.fileID, $0.path) })
+        for (path, id) in ids {
+          if let destination = destinations[id], destination != path { moveIDs[path] = id }
+        }
+      }
       data = try JSONEncoder().encode(
         PendingMarker(
           snapshot: plan.target, uploads: plan.uploads, warnings: plan.warnings,
-          originals: writesFiles ? plan.downloadOriginals : nil,
-          renamed: writesFiles ? plan.localIDs?.filter { moves[$0.key] != nil } : nil))
+          originals: writesFiles ? plan.downloadOriginals : nil, moveIDs: moveIDs.isEmpty ? nil : moveIDs))
     }
     guard let sealed = try AES.GCM.seal(data, using: key).combined else {
       throw SyncFault.invalidConfiguration
@@ -937,7 +974,8 @@ actor VaultSync {
 
   @discardableResult
   func apply(
-    _ plan: SyncPlan, openPath: String? = nil, canInstallAutomatically: (@MainActor @Sendable () -> Bool)? = nil
+    _ plan: SyncPlan, openPath: String? = nil, reservation: VaultReservation? = nil,
+    canInstallAutomatically: (@MainActor @Sendable () -> Bool)? = nil
   ) async throws -> ApplyResult {
     let lock = try acquire()
     defer { Darwin.close(lock) }
@@ -976,7 +1014,10 @@ actor VaultSync {
     // A restore can publish deletions before local installation. Check again at
     // installation in case a recording started during the transfer.
     if writesFiles && !journalAtInstall { try folder.checkRecordingDeletions(plan, output: output) }
-    if !journalAtInstall { try record(plan, writesFiles: writesFiles) }
+    // A retry that only advances the baseline must retain the installed
+    // plan. A fresh baseline-only marker would discard its recovery evidence.
+    let finishingInstall = !writesFiles && !plan.uploads && hasPendingWork
+    if !journalAtInstall && !finishingInstall { try record(plan, writesFiles: writesFiles) }
     if plan.uploads {
       var updated = archive
       try await updated.publish(plan.result, id: plan.target, parent: plan.parent)
@@ -984,6 +1025,8 @@ actor VaultSync {
     } else {
       try await archive.transport.stagePart(nil)
     }
+    // The caller releases after recording the move map, including on error.
+    if writesFiles { await reservation?.acquire() }
     if writesFiles, let canInstallAutomatically, !(await canInstallAutomatically()) {
       return try deferInstall(plan)
     }

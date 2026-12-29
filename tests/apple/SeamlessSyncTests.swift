@@ -19,6 +19,7 @@ final class SeamlessSyncTests: XCTestCase {
     XCTAssertEqual(plan.output[file], remote.bytes)
     XCTAssertEqual(plan.output[copy], local.bytes)
     let choice = plan.choosingLocal([file])
+    XCTAssertEqual(choice.localIDs?[file], id)
     XCTAssertEqual(choice.output[file], local.bytes)
     XCTAssertEqual(choice.output[copy], remote.bytes)
     XCTAssertEqual(choice.result.first { $0.path == file }?.fileID, id)

@@ -1,4 +1,5 @@
 import SwiftUI
+import os
 
 func collectionError(_ error: Error) -> String {
   if case Failure.Invalid(let reason) = error { return reason }
@@ -10,11 +11,49 @@ struct CanvasBuffer {
   private(set) var original: Data
   private(set) var source: String
   private(set) var scene: CanvasScene
-  var dirty: Bool { !source.utf8.elementsEqual(original) }
+  private var base: String
+  private(set) var checkpoint: Draft?
+  private var conflicted = false
+  var dirty: Bool { conflicted || !source.utf8.elementsEqual(original) }
+
+  init(disk: VaultDisk, path: String) throws {
+    guard let draft = try disk.pendingDraft(path) else {
+      try self.init(file: disk.file(path))
+      return
+    }
+    let file = try disk.file(path)
+    let bytes = try? file.read()
+    try self.init(file: file, data: Data(draft.body.utf8))
+    original = bytes ?? Data()
+    base = draft.base
+    checkpoint = draft
+    conflicted = bytes.map { VaultDisk.digest($0) != base } ?? true
+  }
+
+  mutating func protect(_ disk: VaultDisk, path: String) throws -> Draft? {
+    if dirty {
+      let draft = Draft(path: path, base: base, body: source)
+      try disk.replaceCanvasDraft(path, expecting: checkpoint, with: draft)
+      checkpoint = draft
+    } else {
+      try discard(disk, path: path)
+    }
+    return checkpoint
+  }
+
+  mutating func discard(_ disk: VaultDisk, path: String) throws {
+    try disk.replaceCanvasDraft(path, expecting: checkpoint, with: nil)
+    checkpoint = nil
+  }
 
   init(file: NoteFile) throws {
+    try self.init(file: file, data: file.read())
+  }
+
+  private init(file: NoteFile, data: Data) throws {
     self.file = file
-    original = try file.read()
+    original = data
+    base = VaultDisk.digest(data)
     guard let text = String(data: original, encoding: .utf8) else {
       throw VaultIssue("Expected UTF-8 JSON Canvas.")
     }
@@ -37,9 +76,13 @@ struct CanvasBuffer {
   }
   mutating func save() throws {
     guard dirty else { return }
+    guard !conflicted, FileManager.default.fileExists(atPath: file.url.path) else {
+      throw NoteError.changed
+    }
     let bytes = Data(source.utf8)
     try file.replace(bytes, expecting: original)
     original = bytes
+    base = VaultDisk.digest(bytes)
   }
 }
 
@@ -108,11 +151,32 @@ private struct CardForm: Identifiable {
   }
 }
 
+// Keep a single writer per board, including while its card sheet is open.
+// A dismissed window releases its lease without removing the saved checkpoint.
+final class BoardLease {
+  private static let owners = OSAllocatedUnfairLock(initialState: Set<String>())
+  private var key: String?
+
+  @MainActor func claim(_ disk: VaultDisk, path: String) throws {
+    let requested = disk.recovery.appending(path: linkKey(path: path)).path
+    if key == requested { return }
+    guard key == nil, Self.owners.withLock({ $0.insert(requested).inserted }) else {
+      throw VaultIssue("This board is open in another window. Close it there and reopen it here.")
+    }
+    key = requested
+  }
+
+  deinit {
+    if let key { _ = Self.owners.withLock { $0.remove(key) } }
+  }
+}
+
 struct BoardView: View {
   @ObservedObject var library: Library
   let root: URL
   let path: String
   @Environment(\.dismiss) var dismiss
+  @State private var lease = BoardLease()
   @State private var buffer: CanvasBuffer?
   @State private var failure: String?
   @State private var edit: CardForm?
@@ -192,7 +256,7 @@ struct BoardView: View {
             }
           }.disabled(scene.cards.isEmpty)
           Spacer()
-          Text(dirty ? "Unsaved · Save before quitting" : status).font(.caption).lineLimit(2)
+          Text(status).font(.caption).lineLimit(2)
         }.padding(10)
       } else {
         ContentUnavailableView(
@@ -209,14 +273,23 @@ struct BoardView: View {
           Button("Save") { save() }.keyboardShortcut("s")
         }
       }
-      .task { load() }
+      .task { if buffer == nil { load() } }
       .sheet(item: $edit) { form in
-        CardEditor(form: form, scene: buffer?.scene, commit: apply)
+        CardEditor(form: form, scene: buffer?.scene) { changes in
+          try editBoard { next in
+            for change in changes { try next.apply(change) }
+          }
+        }
       }
       .confirmationDialog(
         "Discard canvas changes?", isPresented: $discard, titleVisibility: .visible
       ) {
-        Button("Discard", role: .destructive) { load() }
+        Button("Discard", role: .destructive) {
+          do {
+            try clearDraft()
+            dismiss()
+          } catch { failure = collectionError(error) }
+        }
       }
       .alert("Canvas changed on disk", isPresented: $conflict) {
         Button("Save as copy") { copy() }
@@ -271,19 +344,46 @@ struct BoardView: View {
   }
   private func load() {
     do {
-      buffer = try CanvasBuffer(file: VaultDisk(root: root).file(path))
-      status = "Drag to move · Tap to edit · Arrow keys or actions move a card"
+      let loaded = try CanvasBuffer(disk: disk, path: path)
+      try lease.claim(disk, path: path)
+      buffer = loaded
+      status = dirty ? "Recovered draft · Review before saving" : "Drag to move · Tap to edit · Arrow keys or actions move a card"
     } catch { failure = collectionError(error) }
   }
+  private var disk: VaultDisk { VaultDisk(root: root) }
+
+  private func clearDraft() throws {
+    // Another window may own a newer draft. Closing this one must leave it intact.
+    let current = try disk.pendingDraft(path)
+    let owned = current == buffer?.checkpoint
+    if owned || current == nil { try buffer?.discard(disk, path: path) }
+    library.index.drafts.removeAll { $0.path == path }
+    if !owned, let current { library.index.drafts.append(current) }
+  }
+
+  private func editBoard(_ change: (inout CanvasBuffer) throws -> Void) throws {
+    guard var next = buffer else { throw NoteError.unavailable }
+    try SavedPair.requireInkAccess(root, path: path)
+    try change(&next)
+    let draft = try next.protect(disk, path: path)
+    buffer = next
+    library.index.drafts.removeAll { $0.path == path }
+    if let draft { library.index.drafts.append(draft) }
+    status = dirty ? "Draft protected" : "Saved"
+  }
   private func apply(_ change: CanvasChange) {
-    do { try buffer?.apply(change) } catch { failure = collectionError(error) }
+    do { try editBoard { try $0.apply(change) } } catch { failure = collectionError(error) }
   }
   private func nudge(_ id: String, _ dx: Int32, _ dy: Int32) {
-    do { try buffer?.move(id, by: dx, dy) } catch { failure = collectionError(error) }
+    do { try editBoard { try $0.move(id, by: dx, dy) } } catch { failure = collectionError(error) }
   }
   private func save() {
     do {
+      try SavedPair.requireInkAccess(root, path: path)
+      guard try disk.pendingDraft(path) == buffer?.checkpoint
+      else { throw NoteError.changed }
       try buffer?.save()
+      try clearDraft()
       library.syncGeneration = UUID()
       status = "Saved"
     } catch NoteError.changed { conflict = true } catch { failure = collectionError(error) }
@@ -293,7 +393,9 @@ struct BoardView: View {
     do {
       let name =
         (path as NSString).deletingPathExtension + " recovered " + UUID().uuidString + ".canvas"
-      try VaultDisk(root: root).installNew(name, data: Data(buffer.source.utf8))
+      try SavedPair.requireInkAccess(root, path: name)
+      try disk.installNew(name, data: Data(buffer.source.utf8))
+      try clearDraft()
       library.index.addAsset(name)
       library.syncGeneration = UUID()
       dismiss()
@@ -304,7 +406,15 @@ struct BoardView: View {
 private struct CardEditor: View {
   @State var form: CardForm
   let scene: CanvasScene?
-  let commit: (CanvasChange) -> Void
+  let commit: ([CanvasChange]) throws -> Void
+  @State private var failure: String?
+
+  private func submit(_ changes: [CanvasChange]) {
+    do {
+      try commit(changes)
+      dismiss()
+    } catch { failure = collectionError(error) }
+  }
   @Environment(\.dismiss) var dismiss
   var body: some View {
     NavigationStack {
@@ -334,8 +444,7 @@ private struct CardEditor: View {
                 "Remove → " + (scene.cards.first { $0.id == wire.target }?.caption ?? wire.target),
                 role: .destructive
               ) {
-                commit(.remove(id: wire.id))
-                dismiss()
+                submit([.remove(id: wire.id)])
               }
             }
             Picker("Connect to", selection: $form.target) {
@@ -347,8 +456,7 @@ private struct CardEditor: View {
             if !form.target.isEmpty { TextField("Connection label", text: $form.label) }
           }
           Button("Delete card and connections", role: .destructive) {
-            commit(.remove(id: form.id))
-            dismiss()
+            submit([.remove(id: form.id)])
           }
         }
       }.formStyle(.grouped).navigationTitle("Canvas card")
@@ -356,25 +464,26 @@ private struct CardEditor: View {
           ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
           ToolbarItem(placement: .confirmationAction) {
             Button("Apply") {
+              var changes: [CanvasChange] = []
               if form.existing {
-                commit(
+                changes.append(
                   .update(id: form.id, content: form.value, width: form.width, height: form.height))
                 if let card = scene?.cards.first(where: { $0.id == form.id }),
                   card.x != form.x || card.y != form.y
                 {
-                  commit(.move(id: form.id, x: form.x, y: form.y))
+                  changes.append(.move(id: form.id, x: form.x, y: form.y))
                 }
                 if !form.target.isEmpty {
-                  commit(
+                  changes.append(
                     .connect(
                       id: String(UUID().uuidString.prefix(18)).replacingOccurrences(
                         of: "-", with: ""
                       ).lowercased(), source: form.id, target: form.target, label: form.label))
                 }
               } else {
-                commit(.insert(id: form.id, kind: form.kind, content: form.value, x: form.x, y: form.y))
+                changes.append(.insert(id: form.id, kind: form.kind, content: form.value, x: form.x, y: form.y))
               }
-              dismiss()
+              submit(changes)
             }.disabled(
               !(1...50000).contains(form.width) || !(1...50000).contains(form.height)
                 || !(-10_000_000...10_000_000).contains(form.x)
@@ -385,6 +494,9 @@ private struct CardEditor: View {
           }
         }
     }.frame(minWidth: 300, idealWidth: 480, minHeight: 350)
+      .alert("Could not save card", isPresented: Binding(
+        get: { failure != nil }, set: { if !$0 { failure = nil } })
+      ) { Button("OK") {} } message: { Text(failure ?? "") }
   }
 }
 

@@ -105,6 +105,38 @@ final class ParityTests: XCTestCase {
     XCTAssertNil(restored.reference)
   }
 
+  func testBoardCheckpointAndConflicts() throws {
+    let disk = try vault()
+    let path = try CollectionFile.canvas.create("Board", in: disk.root)
+    let file = try disk.file(path)
+    var first = try CanvasBuffer(disk: disk, path: path)
+    var other = first
+    try first.apply(.insert(id: "0000000000000001", kind: "text", content: "Local", x: 0, y: 0))
+    let draft = try XCTUnwrap(first.protect(disk, path: path))
+    XCTAssertThrowsError(try other.discard(disk, path: path))
+    XCTAssertEqual(try VaultIndex(disk).drafts, [draft])
+    var resumed = try CanvasBuffer(disk: disk, path: path)
+    XCTAssertEqual(resumed.source, first.source)
+    try resumed.save()
+    XCTAssertTrue(try VaultIndex(disk).drafts.isEmpty)
+    try resumed.discard(disk, path: path)
+    try resumed.apply(.move(id: "0000000000000001", x: 8, y: 9))
+    XCTAssertNotNil(try resumed.protect(disk, path: path))
+    try disk.checkpoint(draft)
+    let external = Data("external".utf8)
+    try file.replace(external, expecting: file.read())
+    for deleted in [false, true] {
+      if deleted { try FileManager.default.removeItem(at: file.url) }
+      XCTAssertEqual(try VaultIndex(disk).drafts, [draft])
+      var conflict = try CanvasBuffer(disk: disk, path: path)
+      XCTAssertThrowsError(try conflict.save())
+      XCTAssertEqual(try? file.read(), deleted ? nil : external)
+      try conflict.apply(.move(id: "0000000000000001", x: 1, y: 2))
+      XCTAssertEqual(try conflict.protect(disk, path: path)?.base, draft.base)
+      try disk.checkpoint(draft)
+    }
+  }
+
   func testCollectionCreationAndRoundTrip() throws {
     let disk = try vault()
     var sidebar = try VaultIndex(disk)

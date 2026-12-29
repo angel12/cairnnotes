@@ -59,6 +59,7 @@ struct InkReader: View {
   @State private var preparing = false
   @State private var confirmTrash = false
   @State private var showingDraft = false
+  @State private var draftRevision = UUID()
   @State private var archiveDraft = false
   private var pending: Draft? { reference ? nil : library.index.drafts.first { $0.path == path } }
   private var draft: Draft? { showingDraft ? pending : nil }
@@ -291,13 +292,29 @@ struct InkReader: View {
             }
             Button("Export PDF…", systemImage: "square.and.arrow.up") {
               guard let document else { return }
+              let source = draft
+              let revision = draftRevision
               preparing = true
               Task {
                 defer { preparing = false }
                 do {
-                  pdf = try await InkPDF(
-                    document: document, index: library.index, path: path,
-                    disk: VaultDisk(root: root))
+                  let disk = VaultDisk(root: root)
+                  let rendered = try await InkPDF(
+                    document: document, index: library.index, path: path, disk: disk)
+                  if let source {
+                    // An older session can still exist after a newer draft takes precedence.
+                    let current = await Task.detached {
+                      var snapshot = VaultIndex()
+                      snapshot.reconcileDrafts(disk)
+                      return snapshot.drafts.first { $0.path == source.path }
+                    }.value
+                    guard current == source, current?.body.utf8.elementsEqual(source.body.utf8) == true,
+                      revision == draftRevision, draft == source else {
+                      library.error = "The drawing draft changed. Review the drawing before exporting again."
+                      return
+                    }
+                  }
+                  pdf = rendered
                   exporting = true
                 } catch { library.error = error.localizedDescription }
               }
@@ -471,7 +488,16 @@ struct InkReader: View {
     }
     .task(id: joining) { if joining { await joinDrawing() } }
     .task(id: previewID) { await viewPreview() }
-    .task(id: library.syncIndexRevision.uuidString + String(showingDraft)) {
+    .onChange(of: pending) { _, current in
+      // Another window may replace or discard the draft without touching the saved file.
+      guard showingDraft else { return }
+      document = nil
+      original = nil
+      issue = nil
+      if current == nil { showingDraft = false }
+      draftRevision = UUID()
+    }
+    .task(id: library.syncIndexRevision.uuidString + String(showingDraft) + draftRevision.uuidString) {
       clearPreview()
       let revision = library.syncIndexRevision
       let prior =

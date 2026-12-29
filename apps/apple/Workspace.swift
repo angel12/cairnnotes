@@ -2,6 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum VaultAction: String, Identifiable {
+  case versions = "Local versions"
   case manageVaults = "Manage vaults"
   case agents = "AI Agents"
   case graph = "Graph"
@@ -178,6 +179,7 @@ enum VaultAction: String, Identifiable {
     guard let edit = activeDraft else { return true }
     var data = Data(edit.text.utf8)
     var text = edit.text
+    var historyAvailable = true
     let destination = renamedNote.flatMap { $0.from == edit.path ? $0.to : nil } ?? edit.path
     do {
       if installingRename == edit.path {
@@ -191,7 +193,8 @@ enum VaultAction: String, Identifiable {
           // Undo can restore the old buffer while the file has changed elsewhere.
           guard try file.read() == data else { throw NoteError.changed }
         } else {
-          try file.replace(data, expecting: edit.original)
+          historyAvailable = try edit.pipeline.saveWithHistory(
+            edit.disk, path: destination, data: data, expecting: edit.original)
         }
       } catch NoteError.changed {
         guard let incomingNote, incomingNote.path == edit.path,
@@ -216,7 +219,8 @@ enum VaultAction: String, Identifiable {
         guard let merged = mergeMarkdown(base: base, local: text, remote: remote)
         else { throw NoteError.changed }
         data = Data(merged.utf8)
-        try file.replace(data, expecting: incomingNote.after)
+        historyAvailable = try edit.pipeline.saveWithHistory(
+          edit.disk, path: destination, data: data, expecting: incomingNote.after)
         text = merged
       }
     } catch {
@@ -250,7 +254,7 @@ enum VaultAction: String, Identifiable {
     }
     if destination != edit.path { index.drafts.removeAll { $0.path == edit.path } }
     saved(path: destination, body: text)
-    var status = "Saved locally"
+    var status = historyAvailable ? "Saved locally" : "Saved · local history unavailable"
     do { try edit.pipeline.clear(disk: edit.disk, path: edit.path) } catch {
       status = "Saved · could not clear recovery draft · " + error.localizedDescription
     }
@@ -304,20 +308,62 @@ enum VaultAction: String, Identifiable {
   @Published var liveRevision = UUID()
   @Published var inkSyncRequest = UUID()
   static var pollingVaults = Set<String>()
-  private struct InstalledSnapshot {
-    let id = UUID()
+  // A window retains the moves since its last reload. The shared tip never
+  // retains older snapshots, so catching up or closing releases the backlog.
+  private final class InstalledSnapshot {
     let moves: [String: String]
+    var next: InstalledSnapshot?
+    init(moves: [String: String] = [:]) { self.moves = moves }
+
+    // Stop at the snapshot captured before the scan, even if another install
+    // has since been appended. A different vault identity has no shared chain.
+    func follow(_ path: String, from previous: InstalledSnapshot?) -> String {
+      guard previous !== self else { return path }
+      var result = path
+      var step = previous == nil ? self : previous?.next
+      while let current = step {
+        result = current.moves[result] ?? result
+        if current === self { return result }
+        step = current.next
+      }
+      return path
+    }
   }
   private static var installs: [String: InstalledSnapshot] = [:]
   @Published private(set) var syncIndexRevision = UUID()
-  private var indexedInstall: UUID?
+  private var indexedInstall: InstalledSnapshot?
+
+  private static func currentInstall(_ account: String) -> InstalledSnapshot {
+    if let current = installs[account] { return current }
+    let initial = InstalledSnapshot()
+    installs[account] = initial
+    return initial
+  }
 
   func didInstallSync(_ url: URL, folder: String, preview: SyncPreview, applied: SyncPlan) {
     // Conflict choices keep the preview target. Restoring a revision creates a new one.
     let prefix = folder.isEmpty ? "" : folder + "/"
-    let moves = applied.target == preview.plan.target
-      ? Dictionary(uniqueKeysWithValues: preview.moves.map { (prefix + $0.key, prefix + $0.value) })
-      : [:]
+    var moves: [String: String] = [:]
+    if applied.target == preview.plan.target, !preview.moves.isEmpty {
+      let destinations = Dictionary(uniqueKeysWithValues: applied.result.map { ($0.fileID, $0.path) })
+      for (source, destination) in preview.moves {
+        let from = prefix + source
+        let to = prefix + destination
+        // Only a matching file ID proves we installed a rename from this path.
+        // Recovery can include an unrelated new file under the old name.
+        if applied.localIDs?[source].flatMap({ destinations[$0] }) != destination {
+          if linkKey(path: from) == linkKey(path: to) {
+            // On case-insensitive volumes both spellings resolve to the same file.
+            guard !VaultIndex.storedExactly(from, root: url),
+              VaultIndex.storedExactly(to, root: url) else { continue }
+          } else {
+            guard !FileManager.default.fileExists(atPath: url.appending(path: from).path),
+              FileManager.default.fileExists(atPath: url.appending(path: to).path) else { continue }
+          }
+        }
+        moves[from] = to
+      }
+    }
     if !moves.isEmpty { CaptureSettings.moved(moves, root: url) }
     if applied.target == preview.plan.target {
       let renamed = preview.plan.deviceMoves.map { (prefix + $0.key, prefix + $0.value) }
@@ -325,10 +371,16 @@ enum VaultAction: String, Identifiable {
         WorkspaceSettings.moved(Dictionary(uniqueKeysWithValues: renamed), root: url)
       }
     }
-    if let id = try? SyncIdentity.account(url) { Self.installs[id] = InstalledSnapshot(moves: moves) }
+    if let id = try? SyncIdentity.account(url) { Self.publishMoves(moves, account: id) }
   }
 
-  func needsSyncReload(_ id: String) -> Bool { indexedInstall != Self.installs[id]?.id }
+  private static func publishMoves(_ moves: [String: String], account: String) {
+    let installed = InstalledSnapshot(moves: moves)
+    currentInstall(account).next = installed
+    installs[account] = installed
+  }
+
+  func needsSyncReload(_ id: String) -> Bool { indexedInstall !== Self.installs[id] }
 
   // Completed checks belong to a connection. A different folder in the
   // same vault can still be local-only or waiting for its first check.
@@ -359,13 +411,17 @@ enum VaultAction: String, Identifiable {
     loading = true
     let scoped = url.startAccessingSecurityScopedResource()
     let isDemo = url == demo
-    let install = (try? SyncIdentity.account(url)).flatMap { Self.installs[$0]?.id }
+    let account = try? SyncIdentity.account(url)
     Task {
       defer {
         loading = false
         if root == nil && !isDemo { open(demo) }
       }
       do {
+        let reservation = account.map { VaultReservation($0) }
+        await reservation?.acquire()
+        defer { reservation?.release() }
+        let install = account.map { Self.currentInstall($0) }
         let result = try await Task.detached(priority: .userInitiated) {
           if isDemo && !FileManager.default.fileExists(atPath: url.path) {
             guard let resources = Bundle.main.resourceURL else {
@@ -393,6 +449,9 @@ enum VaultAction: String, Identifiable {
         }.value
         scope?.stopAccessingSecurityScopedResource()
         scope = scoped ? url : nil
+        let previous = indexedInstall
+        let preferred = root == url && preferred == selection
+          ? preferred.map { install?.follow($0, from: previous) ?? $0 } : preferred
         if root != url {
           incomingNote = nil
           renamedNote = nil
@@ -402,8 +461,10 @@ enum VaultAction: String, Identifiable {
           tabs = []
           reference = nil
         } else {
-          tabs.removeAll { !result.documents.contains($0) }
-          if let reference, !result.documents.contains(reference) { self.reference = nil }
+          let documents = Set(result.documents)
+          func follow(_ path: String) -> String { install?.follow(path, from: previous) ?? path }
+          tabs = tabs.map(follow).filter(documents.contains)
+          reference = reference.map(follow).flatMap { documents.contains($0) ? $0 : nil }
         }
         // A live update to another file should leave the native editor and undo stack intact.
         if liveSync, root == url, let path = selection, path == preferred,
@@ -448,6 +509,7 @@ enum VaultAction: String, Identifiable {
         selection = chosen
         newDrawing = editNewDrawing && selection == preferred ? preferred : nil
         revision = UUID()
+        reservation?.release()
         await onOpened?()
         if report { action = .report }
       } catch {
@@ -463,9 +525,12 @@ enum VaultAction: String, Identifiable {
 
   // Build the incoming index without entering the loading state. A new edit,
   // navigation, or install during the scan takes precedence over this result.
-  func refreshSyncIndex(_ vault: URL, account: String) async throws {
+  func refreshSyncIndex(_ vault: URL, account: String, alreadyPolling: Bool = false) async throws {
+    // Hold the install slot until publication, including reloads started by another window.
+    guard alreadyPolling || Self.pollingVaults.insert(account).inserted else { return }
+    defer { if !alreadyPolling { Self.pollingVaults.remove(account) } }
     guard canSync(vault) else { return }
-    guard let install = Self.installs[account] else { return }
+    let install = Self.currentInstall(account)
     let priorRevision = revision
     let generation = syncGeneration
     let before = selection
@@ -473,14 +538,15 @@ enum VaultAction: String, Identifiable {
       try VaultIndex(VaultDisk(root: vault), recoverDrafts: false)
     }.value
     guard canSync(vault), selection == before, generation == syncGeneration, revision == priorRevision,
-      install.id == Self.installs[account]?.id else { return }
-    func follow(_ path: String) -> String { install.moves[path] ?? path }
+      !VaultReservation.isHeld(account), install === Self.installs[account] else { return }
+    let previous = indexedInstall
+    func follow(_ path: String) -> String { install.follow(path, from: previous) }
     let documents = Set(result.documents)
     tabs = tabs.map(follow).filter(documents.contains)
     reference = reference.map(follow).flatMap { documents.contains($0) ? $0 : nil }
     index = result
     capture = CaptureSettings.load(vault)
-    indexedInstall = install.id
+    indexedInstall = install
     if let before {
       let path = follow(before)
       selection = documents.contains(path) ? path : result.documents.first
@@ -544,6 +610,62 @@ enum VaultAction: String, Identifiable {
     }
   }
 
+  func refreshExternalChanges(_ disk: VaultDisk) async throws {
+    guard root == disk.root, !locked, !dirty, action == nil, !noteSheetOpen else { return }
+    // Sessions can be created, adopted or discarded without changing a vault file.
+    if !index.drafts.isEmpty || !index.draftsUnchanged(in: disk.root) {
+      let before = indexRevision
+      let updated = await Task.detached(priority: .utility) { [index] in
+        var copy = index
+        copy.reconcileDrafts(disk)
+        return copy
+      }.value
+      guard root == disk.root, before == indexRevision, !locked, !dirty, action == nil,
+        !noteSheetOpen else { return }
+      if updated.drafts != index.drafts || updated.drafts.isEmpty { index = updated }
+    }
+    let account = try SyncIdentity.account(disk.root)
+    guard canSync(disk.root), !Self.pollingVaults.contains(account) else { return }
+    if needsSyncReload(account) {
+      try await refreshSyncIndex(disk.root, account: account)
+      return
+    }
+    let generation = syncGeneration
+    let before = indexRevision
+    let snapshot = index
+    let selected = selection
+    let change = try await Task.detached(priority: .utility) {
+      try snapshot.changes(in: disk)
+    }.value
+    func stillCurrent() -> Bool {
+      !Self.pollingVaults.contains(account) && !VaultReservation.isHeld(account) && !needsSyncReload(account)
+        && canSync(disk.root) && generation == syncGeneration && before == indexRevision
+        && selected == selection && composer?.liveComposing != true
+    }
+    guard stillCurrent() else { return }
+    switch change {
+    case .unchanged: return
+    case .rebuild:
+      // Refresh without taking the editor offline or publishing another window's drafts.
+      let result = try await Task.detached(priority: .utility) {
+        try VaultIndex(disk, recoverDrafts: false)
+      }.value
+      guard stillCurrent() else { return }
+      let documents = Set(result.documents)
+      index = result
+      templates = capture.templates(in: index.paths)
+      tabs.removeAll { !documents.contains($0) }
+      if let reference, !documents.contains(reference) { self.reference = nil }
+      if let selected, !documents.contains(selected) { selection = result.documents.first }
+    case .notes(let current, let updates):
+      index.refresh(current, notes: updates)
+      if updates.isEmpty { return }
+    }
+    revision = UUID()
+    syncGeneration = UUID()
+    syncIndexRevision = UUID()
+  }
+
   func saved(path: String, body: String) {
     syncGeneration = UUID()
     if let folder = automaticSyncFolder(for: path) {
@@ -554,6 +676,7 @@ enum VaultAction: String, Identifiable {
   }
 
   func openDraft(_ path: String) {
+    if path.lowercased().hasSuffix(".canvas") { action = .collections; return }
     guard !VaultIndex.isInk(path), index.text[path] == nil else {
       navigate(path)
       return
@@ -598,14 +721,23 @@ enum VaultAction: String, Identifiable {
     busy = true
     Task {
       do {
+        // Other windows must see the local move before an outgoing sync can report it.
+        let account = plan == nil ? nil : try? SyncIdentity.account(root)
+        let reservation = account.map { VaultReservation($0) }
+        await reservation?.acquire()
+        defer { reservation?.release() }
         let next = try await Task.detached(priority: .userInitiated) {
           try work(VaultDisk(root: root))
         }.value
         busy = false
         action = nil
         if let plan {
-          tabs = tabs.map { $0 == plan.from ? plan.to : $0 }
-          if reference == plan.from { reference = plan.to }
+          if let account {
+            Self.publishMoves([plan.from: plan.to], account: account)
+          } else {
+            tabs = tabs.map { $0 == plan.from ? plan.to : $0 }
+            if reference == plan.from { reference = plan.to }
+          }
           WorkspaceSettings.moved(plan, root: root)
         }
         syncGeneration = UUID()
@@ -762,6 +894,16 @@ struct Workspace: View {
         library.error = error.localizedDescription
       }
     }
+    .task(id: scenePhase == .active ? library.root : nil) {
+      guard scenePhase == .active, let root = library.root else { return }
+      while !Task.isCancelled {
+        do {
+          try await Task.sleep(for: .seconds(library.index.stamps.count > 3000 ? 15 : 5))
+          try await library.refreshExternalChanges(VaultDisk(root: root))
+        } catch is CancellationError { return }
+        catch { continue } // Retry transient provider failures on the next pass.
+      }
+    }
     .task(id: polling ? library.root?.absoluteString.appending("/" + String(syncInterval) + library.inkSyncRequest.uuidString) : nil) {
       if polling, let vault = library.root {
         await library.watchShares(vault, interval: .seconds(max(5, syncInterval)))
@@ -778,7 +920,10 @@ struct Workspace: View {
       .onAppear { library.windowAppeared() }
     #endif
     .sheet(item: $library.action, onDismiss: { prefix = "" }) { action in
-      if action == .manageVaults {
+      if action == .versions, let root = library.root, let path = library.selection,
+        let body = library.index.text[path] {
+        NoteHistory(library: library, disk: VaultDisk(root: root), path: path, original: Data(body.utf8))
+      } else if action == .manageVaults {
         ManageVaults(history: history, current: library.currentPath) { entry in
           library.reopen(entry, history: history)
         }
