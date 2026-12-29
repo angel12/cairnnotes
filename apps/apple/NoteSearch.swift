@@ -14,6 +14,10 @@ indirect enum NoteQuery {
   case any([Self])
   case exclude(Self)
 
+  private static let filters: Set<String> = [
+    "file", "path", "content", "tag", "task", "task-todo", "task-done", "links", "linkedby", "is",
+  ]
+
   static func parse(_ input: String, partial: Bool = false) throws -> Self {
     let invalid = VaultIssue(
       "Unsupported search. Check operators, quotes, brackets and parentheses.")
@@ -90,19 +94,21 @@ indirect enum NoteQuery {
           var key = ""
           if !token.hasPrefix("\""), let colon = token.firstIndex(of: ":") {
             key = token[..<colon].lowercased()
-            guard
-              [
-                "file", "path", "content", "tag", "task", "task-todo", "task-done", "links",
-                "linkedby", "is",
-              ].contains(key)
-            else { throw invalid }
+            guard filters.contains(key) else { throw invalid }
             token = String(token[token.index(after: colon)...])
           }
-          if token.hasPrefix("/")
-            && (token.dropFirst().hasSuffix("/")
-              || tokens[i...].contains(where: { $0.hasSuffix("/") }))
-          {
-            throw invalid
+          if token.hasPrefix("/") {
+            // A bare regex may contain operator text. Within a filter, a new
+            // explicit filter starts its own operand (path:/Archive OR path:Trips/).
+            if token.dropFirst().hasSuffix("/") { throw invalid }
+            for next in tokens[i...] {
+              if !key.isEmpty, let colon = next.firstIndex(of: ":"),
+                filters.contains(next[..<colon].drop(while: { $0 == "-" }).lowercased())
+              {
+                break
+              }
+              if next.hasSuffix("/") { throw invalid }
+            }
           }
           let value = token.replacingOccurrences(of: "\"", with: "")
           guard !value.isEmpty, key != "is" || value.lowercased() == "orphan" else { throw invalid }

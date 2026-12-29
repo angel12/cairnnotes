@@ -24,7 +24,12 @@ final class NavigationTests: XCTestCase {
       [.query(query)])
     XCTAssertTrue(index.search("task:x").isEmpty)
     XCTAssertNil(index.searchPage("/").issue)
-    XCTAssertEqual(index.searchPage(#""/Lake" path:Archive/ OR Forest"#).paths, ["Trail.md"])
+    index.addNote("Field/Archive/Lake.md", body: "/Lake")
+    index.addNote("Trips/Forest.md", body: "")
+    XCTAssertEqual(
+      index.searchPage("path:/Archive OR path:Trips/").paths,
+      ["Field/Archive/Lake.md", "Trips/Forest.md"])
+    XCTAssertEqual(index.searchPage(#""/Lake" path:Archive/"#).paths, ["Field/Archive/Lake.md"])
     for invalid in [
       "Lake OR", "/ Lake/ OR Forest", "[region:/west/]", "(unclosed", "[region", "unknown:term",
       "/regex/", "/Lake OR Forest/", "/Lake path:Archive/ OR Forest", "is:missing",
