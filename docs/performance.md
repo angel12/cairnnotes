@@ -100,6 +100,10 @@ reopen before concurrent reads. With up to four readers, the corresponding
 times were 5.80 s and 5.66 s. Median unique note insertion fell from 27.18 ms
 to 1.08 ms when only the affected sidebar branch was updated. These are
 development measurements before the final foreground refresh changes.
+A separate 10k Mac run at `723c03b` with no concurrent benchmark took
+5.62 s to build, 5.61 s to reopen and 147 MiB peak RSS. These benchmarks
+measure initial builds and in-memory updates only. The periodic
+foreground check still enumerates the entire vault.
 
 The following sweep ran Mac and iPhone 18 Pro Simulator (iOS 27.0)
 jobs on the same M4. In particular, the Mac 10k run overlapped the simulator

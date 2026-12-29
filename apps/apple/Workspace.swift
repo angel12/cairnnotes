@@ -671,6 +671,11 @@ enum VaultAction: String, Identifiable {
     syncIndexRevision = UUID()
   }
 
+  func addRecoveredNote(_ path: String, body: String) {
+    index.addNote(path, body: body)
+    templates = capture.templates(in: index.paths)
+  }
+
   func saved(path: String, body: String) {
     syncGeneration = UUID()
     if let folder = automaticSyncFolder(for: path) {

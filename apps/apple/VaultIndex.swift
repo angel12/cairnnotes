@@ -62,30 +62,47 @@ struct VaultIndex {
     case notes(VaultIndex, contentChanged: Bool)
   }
 
+  /// nil means the inventory requires a structural rebuild.
+  func changedPaths(in current: [String: Stamp]) -> [String]? {
+    // Swift string equality folds Unicode normalization. A byte-different
+    // spelling still needs a new tree, even if the file stamp is identical.
+    guard current.count == stamps.count + additions.count else { return nil }
+    var changed: [String] = []
+    for (path, stamp) in current {
+      if let i = stamps.index(forKey: path) {
+        guard stamps.keys[i].utf8.elementsEqual(path.utf8) else { return nil }
+        if stamps.values[i] == stamp { continue }
+      } else {
+        guard let i = additions.firstIndex(of: path), additions[i].utf8.elementsEqual(path.utf8)
+        else { return nil }
+      }
+      changed.append(path)
+    }
+    return changed
+  }
+
   func changes(in disk: VaultDisk) throws -> Refresh {
     let current = try Self.inventory(disk.root)
-    guard !additions.isEmpty || current != stamps else { return .unchanged }
-    if additions.isEmpty {
-      guard current.keys == stamps.keys else { return .rebuild }
-    } else {
-      guard current.count == stamps.count + additions.count,
-        stamps.keys.allSatisfy({ current[$0] != nil }),
-        additions.allSatisfy({ path in
-          guard stamps[path] == nil, let i = current.index(forKey: path) else { return false }
-          return current.keys[i].utf8.elementsEqual(path.utf8)
-        })
-      else { return .rebuild }
-    }
+    guard let changed = changedPaths(in: current) else { return .rebuild }
+    guard !changed.isEmpty else { return .unchanged }
     // Apply the changed notes to the worker snapshot. The main actor only
     // publishes it if the vault and editor still match the starting revision.
     var updated = self
     updated.stamps = current
     updated.additions.removeAll()
+    if !additions.isEmpty {
+      // The visible inventory excludes Trash. Keep the list as fresh as the
+      // structural rebuild this incremental update replaces.
+      guard let entries = try? disk.trashed() else { return .rebuild }
+      updated.trash = entries
+    }
     var contentChanged = false
-    for (path, stamp) in current where stamp != stamps[path] {
+    for path in changed {
       // New folders and ordinary attachments have no indexed body. Read
       // newly created notes again to catch a racing external save.
       if additions.contains(path), !path.lowercased().hasSuffix(".md"), !Self.isInk(path) {
+        // The first observed attachment could have changed since creation.
+        if !path.hasSuffix("/") { contentChanged = true }
         continue
       }
       guard let before = text[path], let data = try? disk.file(path).read(),

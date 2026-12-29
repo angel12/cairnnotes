@@ -926,7 +926,7 @@ struct NoteView: View {
         dirty = false
         if recorder.active || library.recording {
           // Keep the recorder bound to the original, with a fresh base for its embed.
-          library.index.addNote(copy, body: bodyText)
+          library.addRecoveredNote(copy, body: bodyText)
           read(afterRecovery: true)
         } else {
           library.open(root, select: copy)

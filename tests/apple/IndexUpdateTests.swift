@@ -203,6 +203,40 @@ final class IndexUpdateTests: XCTestCase {
     guard case .rebuild = try index.changes(in: disk) else { return XCTFail("Missed external creation") }
   }
 
+  @MainActor func testRecoveredTemplateAndRemovedTrashEntry() throws {
+    let disk = try temporaryVault()
+    try disk.create("Gone.md")
+    try disk.trash("Gone.md")
+    let library = Library()
+    library.index = try VaultIndex(disk)
+    let entry = try XCTUnwrap(library.index.trash.first)
+    let path = "Templates/Day recovered.md"
+    try disk.create(path)
+    library.addRecoveredNote(path, body: "")
+    XCTAssertEqual(library.templates, [path])
+    try FileManager.default.removeItem(at: disk.root.appending(path: ".trash/Cairn/" + entry.id))
+    guard case .notes(let updated, false) = try library.index.changes(in: disk)
+    else { return XCTFail("Expected a metadata-only refresh") }
+    XCTAssertTrue(updated.trash.isEmpty)
+  }
+
+  func testExistingNoteRespelledDuringLocalCreation() throws {
+    let disk = try temporaryVault()
+    try disk.create("Café.md")
+    var index = try VaultIndex(disk)
+    try disk.create("Local.md")
+    index.addNote("Local.md", body: "")
+    var current = try VaultIndex.inventory(disk.root)
+    XCTAssertEqual(index.changedPaths(in: current), ["Local.md"])
+    // Model a normalization-preserving volume even on hosts that normalize
+    // names. Preserve the original stamp so only the spelling can detect it.
+    let old = try XCTUnwrap(current.keys.first { $0 == "Café.md" })
+    let renamed = old.utf8.elementsEqual("Café.md".utf8) ? "Cafe\u{301}.md" : "Café.md"
+    let stamp = current.removeValue(forKey: old)
+    current[renamed] = stamp
+    XCTAssertNil(index.changedPaths(in: current))
+  }
+
   func testBatchedReadsKeepFailuresOrderedAndResolveAcrossBatches() throws {
     let disk = try temporaryVault()
     let broken = ["000.md", "063.md", "064.md", "127.md"]
@@ -222,9 +256,10 @@ final class IndexUpdateTests: XCTestCase {
     let words = "granite basalt cairn ridge saddle col tarn scree moraine summit "
     let setting = ProcessInfo.processInfo.environment["CAIRN_INDEX_BENCHMARK"]
     let count = ["1000": 1_000, "10000": 10_000, "50000": 50_000][setting ?? ""] ?? 5_000
+    let hubLink = setting == nil ? "" : " [[Hub]]"
     for i in 0..<count {
       let body = "# Note \(i)\n" + String(repeating: words, count: 12)
-        + "[[Note \((i + 1) % count)]] [[Hub]] #tag\(i % 50)\n"
+        + "[[Note \((i + 1) % count)]]\(hubLink) #tag\(i % 50)\n"
       try autoreleasepool {
         try disk.create("Folder \(i % 40)/Note \(i).md", data: Data(body.utf8))
       }
