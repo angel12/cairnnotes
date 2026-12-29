@@ -56,12 +56,17 @@ final class TemplateSyncTests: XCTestCase {
     try disk.move(library.index.plan(from: next, to: finalPath))
     // A full refresh starts after the filesystem move but before sync publishes its map.
     Library.pollingVaults.insert(account)
+    defer { Library.pollingVaults.remove(account) }
+    let install = VaultReservation(account)
+    await install.acquire()
     library.reference = next
     library.open(disk.root, select: library.selection)
     await Task.yield()
     library.didInstallSync(disk.root, folder: "Forms", preview: second, applied: plan)
-    Library.pollingVaults.remove(account)
+    install.release()
+    // The rest of the network poll must not delay a full refresh.
     for _ in 0..<500 where library.loading { try await Task.sleep(for: .milliseconds(10)) }
+    Library.pollingVaults.remove(account)
     XCTAssertFalse(library.loading)
     XCTAssertEqual(library.selection, finalPath)
     XCTAssertEqual(library.reference, finalPath)

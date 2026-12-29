@@ -379,14 +379,9 @@ enum VaultAction: String, Identifiable {
         if root == nil && !isDemo { open(demo) }
       }
       do {
-        // Manual Apply calls open while it still owns the slot. Wait in this
-        // task, then capture the move history and scan under one reservation.
-        if let account {
-          while !Self.pollingVaults.insert(account).inserted {
-            try await Task.sleep(for: .milliseconds(50))
-          }
-        }
-        defer { if let account { Self.pollingVaults.remove(account) } }
+        let reservation = account.map { VaultReservation($0) }
+        await reservation?.acquire()
+        defer { reservation?.release() }
         let install = account.map { Self.currentInstall($0) }
         let result = try await Task.detached(priority: .userInitiated) {
           if isDemo && !FileManager.default.fileExists(atPath: url.path) {
@@ -471,6 +466,7 @@ enum VaultAction: String, Identifiable {
         selection = chosen
         newDrawing = editNewDrawing && selection == preferred ? preferred : nil
         revision = UUID()
+        reservation?.release()
         await onOpened?()
         if report { action = .report }
       } catch {

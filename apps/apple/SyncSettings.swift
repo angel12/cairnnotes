@@ -829,7 +829,9 @@ struct SyncSettings: View {
       let account = try SyncIdentity.account(root)
       guard Library.pollingVaults.insert(account).inserted else { throw SyncFault.busy }
       defer { Library.pollingVaults.remove(account) }
-      try await engine.apply(selected)
+      let reservation = VaultReservation(account)
+      defer { reservation.release() }
+      try await engine.apply(selected, reservation: reservation)
       library.didInstallSync(root, folder: saved.folder, preview: preview, applied: selected)
       library.busy = false
       library.action = nil

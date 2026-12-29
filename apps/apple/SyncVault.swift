@@ -418,6 +418,35 @@ struct SyncPreview: Sendable {
   }
 }
 
+/// Serialize full scans with local installs through publication of their rename
+/// maps. The network poll has its own lifetime and never holds this reservation.
+@MainActor final class VaultReservation {
+  private static var queues: [String: [CheckedContinuation<Void, Never>]] = [:]
+  private let account: String
+  private var held = false
+
+  init(_ account: String) { self.account = account }
+
+  func acquire() async {
+    if Self.queues[account] == nil {
+      Self.queues[account] = []
+    } else {
+      await withCheckedContinuation { Self.queues[account, default: []].append($0) }
+    }
+    held = true
+  }
+
+  func release() {
+    guard held else { return }
+    held = false
+    if Self.queues[account]?.isEmpty == false {
+      Self.queues[account]?.removeFirst().resume()
+    } else {
+      Self.queues[account] = nil
+    }
+  }
+}
+
 actor VaultSync {
   private let privateVault: Bool
   private let roleKey: String
@@ -932,7 +961,8 @@ actor VaultSync {
 
   @discardableResult
   func apply(
-    _ plan: SyncPlan, openPath: String? = nil, canInstallAutomatically: (@MainActor @Sendable () -> Bool)? = nil
+    _ plan: SyncPlan, openPath: String? = nil, reservation: VaultReservation? = nil,
+    canInstallAutomatically: (@MainActor @Sendable () -> Bool)? = nil
   ) async throws -> ApplyResult {
     let lock = try acquire()
     defer { Darwin.close(lock) }
@@ -979,6 +1009,8 @@ actor VaultSync {
     } else {
       try await archive.transport.stagePart(nil)
     }
+    // The caller releases after recording the move map, including on error.
+    if writesFiles { await reservation?.acquire() }
     if writesFiles, let canInstallAutomatically, !(await canInstallAutomatically()) {
       return try deferInstall(plan)
     }

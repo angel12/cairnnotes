@@ -239,7 +239,11 @@ extension Library {
                 if root == vault && selection == rename.from && dirty { autosave() }
               }
             }
-            let result = try await client.apply(preview.plan, openPath: openPath) {
+            let reservation = VaultReservation(account)
+            defer { reservation.release() }
+            let result = try await client.apply(
+              preview.plan, openPath: openPath, reservation: reservation
+            ) {
               guard allowed(), self.canSync(vault), self.selection == selectionAtPreview, self.revision == current,
                 self.syncGeneration == generation, SavedPair.generation == snapshot
               else { return false }
@@ -272,6 +276,7 @@ extension Library {
               }
               didInstallSync(vault, folder: entry.folder, preview: preview, applied: preview.plan)
             }
+            reservation.release()
             guard root == vault else { return }
             guard SavedPair.generation == snapshot else {
               awaitingSync = true
