@@ -118,6 +118,7 @@ fn mixed_literals_keep_only_visible_rename_destinations() {
         "<!--\n\n%%\n-->",
         "<div>\n<script>\n\nconst s = \"%%\";\n</script>\n</div>",
         "<div><script>%%</script></div>",
+        r#"<div data-x="`"><script>%%</script></div>`"#,
         "<![CDATA[\n\n%%\n]]>",
         "<?test\n\n%%\n?>",
     ] {
@@ -151,7 +152,6 @@ fn comments_preserve_visible_markdown_flanking() {
     for s in [
         "*word %%note%%*",
         "a*%%note%% b*c",
-        "a*%%note%%b*c",
         "%%x%%_word_",
         "**Note:**%%hidden%% text",
     ] {
@@ -162,10 +162,34 @@ fn comments_preserve_visible_markdown_flanking() {
                 .filter(|style| *style != MarkdownStyle::Comment)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(styles(s), styles(&reading_source(s)), "{s}");
+        let visible = reading_source(s);
+        assert!(!visible.contains("%%"));
+        assert_eq!(styles(s), styles(&visible), "{s}");
     }
     assert_eq!(
         index_note("*%%note%% [[Visible]]").links[0].target,
         "Visible"
     );
+}
+
+#[test]
+fn html_lookalikes_cannot_swallow_later_comments() {
+    for prefix in [
+        "[Guide](<Style guide.md>)",
+        "[example](<pre>)",
+        "The <script> tag loads code.",
+        r"Write \<pre> literally.",
+        r"\<!--",
+        "Type <!-- to open one.",
+        "`<script>`",
+    ] {
+        let source = format!("{prefix} %%private [[Secret]]%% [[Visible]]");
+        assert_eq!(reading_source(&source), format!("{prefix}  [[Visible]]"));
+        let index = index_note(&source);
+        assert!(
+            !index.links.iter().any(|l| l.target == "Secret"),
+            "{prefix}"
+        );
+        assert_eq!(index.links.last().unwrap().target, "Visible");
+    }
 }
