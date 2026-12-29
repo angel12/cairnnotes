@@ -108,7 +108,9 @@ struct VaultDisk: Sendable {
       })
   }
 
-  private func location(_ path: String, createParents: Bool = false, trash: Bool = false) throws
+  private func location(
+    _ path: String, createParents: Bool = false, trash: Bool = false, checkFolderCase: Bool = false
+  ) throws
     -> URL
   {
     guard Self.acceptsPath(path) else {
@@ -125,6 +127,17 @@ struct VaultDisk: Sendable {
           throw NoteError.unsafePath
         }
       } else if !last && createParents {
+        if checkFolderCase {
+          let parent = file.deletingLastPathComponent()
+          let entries = try fm.contentsOfDirectory(atPath: parent.path)
+          if let other = entries.first(where: {
+            $0 != name && $0.caseInsensitiveCompare(name) == .orderedSame
+              && (try? fm.attributesOfItem(atPath: parent.appending(path: $0).path)[.type] as? FileAttributeType)
+                == .typeDirectory
+          }) {
+            throw VaultIssue("Use “" + other + "” instead of “" + name + "” in the note path.")
+          }
+        }
         try fm.createDirectory(at: file, withIntermediateDirectories: false)
       }
     }
@@ -144,8 +157,10 @@ struct VaultDisk: Sendable {
   static let temporaryPrefix = ".cairn-"
 
   // Expose a fully written file without clobbering an external creation.
-  func installNew(_ path: String, data: Data, beforePublish: () throws -> Void = {}) throws {
-    let target = try location(path, createParents: true)
+  func installNew(
+    _ path: String, data: Data, checkFolderCase: Bool = false, beforePublish: () throws -> Void = {}
+  ) throws {
+    let target = try location(path, createParents: true, checkFolderCase: checkFolderCase)
     let temporary = target.deletingLastPathComponent().appending(
       path: Self.temporaryPrefix + UUID().uuidString)
     try data.write(to: temporary, options: .withoutOverwriting)

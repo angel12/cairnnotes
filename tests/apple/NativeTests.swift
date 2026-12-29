@@ -10,6 +10,46 @@ import XCTest
 #endif
 
 final class NativeTests: XCTestCase {
+  @MainActor func testImagePasteAfterTabRoundTrip() throws {
+    let disk = try temporaryVault()
+    let library = Library()
+    library.root = disk.root
+    let path = "A.md"
+    let revision = library.editorRevision
+    let embed = "![[Image.png]]"
+    func show(_ path: String) -> EditorSession {
+      library.navigate(path)
+      let editor = EditorSession()
+      editor.noteURL = disk.root.appending(path: path)
+      editor.view.isEditable = true
+      library.composer = editor
+      return editor
+    }
+    let body = "---\ntags: []\n---\n# Heading\n"
+    let caret = NSRange(location: body.utf16.count, length: 0)
+    func complete(_ token: UUID) -> Bool {
+      library.insertPastedImage(embed, at: path, revision: token, snapshot: body, selection: caret)
+    }
+    let detached = show(path)
+    XCTAssertTrue(detached.applyLiveText(body))
+    let other = show("B.md")
+    XCTAssertTrue(other.applyLiveText(body))
+    XCTAssertFalse(complete(revision))
+    library.navigate(path)
+    XCTAssertFalse(complete(revision))
+    let reopened = show(path)
+    XCTAssertFalse(complete(revision))
+    XCTAssertTrue(reopened.applyLiveText(body, selection: NSRange(location: 0, length: 3)))
+    XCTAssertFalse(complete(UUID()))
+    reopened.view.isEditable = false
+    XCTAssertFalse(complete(revision))
+    reopened.view.isEditable = true
+    XCTAssertTrue(complete(revision))
+    XCTAssertEqual(reopened.liveText, body + embed)
+    XCTAssertEqual(detached.liveText, body)
+    XCTAssertEqual(other.liveText, body)
+  }
+
   @MainActor func testFirstWordSurvivesStaleRedraw() async throws {
     let session = EditorSession()
     var model = ""

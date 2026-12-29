@@ -354,31 +354,68 @@ struct ReadingLine {
     }
     let raw = value as NSString
     var cursor = 0
-    if includeNotes || value.lowercased().contains(".cairnink") {
+    var source = ""
+    var labels: [(marker: String, title: AttributedString)] = []
+    if includeNotes || value.contains("![") || value.lowercased().contains(".cairnink") {
       for link in noteLinks(source: value) {
         guard let target = index.target(link, from: path),
-          VaultIndex.isInk(target) || (includeNotes && !link.embed && index.text[target] != nil),
-          let url = URL(string: "cairn-reading://drawing/\(link.start)")
+          VaultIndex.isInk(target) || (!link.embed && index.text[target] != nil),
+          let url = URL(string: "cairn-reading://drawing/\(UUID().uuidString)")
         else { continue }
         let range = NSRange(location: Int(link.start), length: Int(link.length))
         guard range.location >= cursor, NSMaxRange(range) <= raw.length else { continue }
-        text += inline(
-          raw.substring(with: NSRange(location: cursor, length: range.location - cursor)))
         let markup = String(raw.substring(with: range).dropFirst(link.embed ? 1 : 0))
+        // The destination and optional title can themselves contain “![”.
+        // Use the parser's UTF-16 boundary, even for nested image labels.
+        let imageLabel = !link.wiki && !link.embed
+          && (markup as NSString).substring(to: Int(link.destination - link.start)).contains("![")
+        guard includeNotes || VaultIndex.isInk(target) || imageLabel else { continue }
+        source += raw.substring(with: NSRange(location: cursor, length: range.location - cursor))
         let label: String
         if link.wiki {
           label = String(
             markup.dropFirst(2).dropLast(2).split(separator: "|", maxSplits: 1).last ?? "")
+        } else if imageLabel, let parsed = try? AttributedString(markdown: markup) {
+          // Keep surrounding text and image alt text, without carrying over
+          // the inner URL. An empty image contributes a placeholder only.
+          label = String(parsed.characters).replacingOccurrences(of: "\u{fffc}", with: "")
         } else {
           label = String(markup.dropFirst().components(separatedBy: "](").first ?? "")
         }
         var title = AttributedString(label.isEmpty ? target : label)
         title.link = url
-        text += title
+        let marker = UUID().uuidString
+        labels.append((marker, title))
+        source += marker
         drawings[url] = (target, link.fragment)
         cursor = NSMaxRange(range)
       }
     }
-    text += inline(raw.substring(from: cursor))
+    // Parse the whole line so emphasis can span a navigable label.
+    source += raw.substring(from: cursor)
+    // The code and math fallbacks consume a whole fragment. Keep them
+    // local to their side of a link, as in the original drawing renderer.
+    if source.contains("$") || source.contains("`") {
+      var rest = source[...]
+      for (marker, title) in labels {
+        guard let range = rest.range(of: marker) else { continue }
+        text += inline(String(rest[..<range.lowerBound]))
+        text += title
+        rest = rest[range.upperBound...]
+      }
+      text += inline(String(rest))
+      return
+    }
+    let parsed = inline(source)
+    var start = parsed.startIndex
+    for (marker, title) in labels {
+      guard let range = parsed[start...].range(of: marker) else { continue }
+      text += parsed[start..<range.lowerBound]
+      var styled = title
+      styled.inlinePresentationIntent = parsed[range].inlinePresentationIntent
+      text += styled
+      start = range.upperBound
+    }
+    text += parsed[start...]
   }
 }

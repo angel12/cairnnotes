@@ -65,10 +65,18 @@ final class IndexUpdateTests: XCTestCase {
     try disk.createNote("Notes/Case.md", template: "", stamp: NoteStamp())
     XCTAssertTrue(VaultIndex.storedExactly("Notes/Case.md", root: disk.root))
     let alias = "notes/Case.md"
-    try XCTSkipUnless(
-      FileManager.default.fileExists(atPath: disk.root.appending(path: alias).path),
-      "A respelled parent requires a case-insensitive volume")
+    if !FileManager.default.fileExists(atPath: disk.root.appending(path: alias).path) {
+      XCTAssertThrowsError(try disk.createNote("notes/x.md", template: "", stamp: NoteStamp())) {
+        XCTAssertTrue($0.localizedDescription.contains("Notes"))
+      }
+      XCTAssertFalse(VaultIndex.storedExactly("notes", root: disk.root))
+      return
+    }
     XCTAssertFalse(VaultIndex.storedExactly(alias, root: disk.root))
+    try disk.createNote("notes/x.md", template: "", stamp: NoteStamp())
+    guard case .rescan(let selected) = try Library.createdNote("notes/x.md", disk: disk)
+    else { return XCTFail("A respelled parent needs a rescan") }
+    XCTAssertEqual(selected, "Notes/x.md")
   }
 
   @MainActor private func settle(_ library: Library) async throws {

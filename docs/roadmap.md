@@ -38,6 +38,7 @@ Track three promises independently for every format. Can we **preserve** it unto
 | 5 · Broader parity | Work with graphs, Canvas, Bases and advanced workflows | Publish per-feature comparison results and unsupported cases before claiming parity |
 | 6 · [Agent access](phase-6.md) | Find and cite [ranked passages](phase-6.md#phase-6e--semantic-retrieval) through the CLI and MCP, authorize and review agent edits, and [mirror a private share](headless.md) on a headless host | Verify Hermes discovery, folder isolation, unchanged fixtures and Apple-to-headless snapshot recovery. Confirm paraphrase retrieval and refresh after edits. Test conflicts, revocation and rollback before enabling writes |
 | 7 · Seamless sync | Schedule vault updates, coedit shared Markdown with cursors, review conflicts, pair by QR and manage retention | Verify paired editing, fresh restores, physical-device background refresh and storage recovery |
+| 8A · [Data integrity](phase-8a.md) | Edit and reopen notes without silent changes to content, links or attachments | Reproduce reports on current builds, verify fixes with regression tests and record remaining device checks |
 
 After the local alpha, run the core tests on Windows and Linux and build a Kotlin binding smoke test. Choose desktop shells after measuring editor portability. Avoid tying the other clients to Apple services.
 
