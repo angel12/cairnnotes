@@ -176,32 +176,232 @@ struct LocalImage: View {
   }
 }
 
+struct TableSheet: Identifiable {
+  let id = UUID()
+  let source: String
+  let result: MarkdownTables
+}
+
+struct TableEdit {
+  let source: String
+  let range: NSRange
+  let value: String
+
+  init(source: String, patch: TableCellSource) {
+    self.source = source
+    range = NSRange(location: Int(patch.start), length: Int(patch.length))
+    value = patch.text
+  }
+
+  init?(source: String, cell: TableCellSource, value: String, table: Int, row: Int, column: Int) {
+    let range = NSRange(location: Int(cell.start), length: Int(cell.length))
+    guard validTableCell(text: value), Range(range, in: source) != nil,
+      !cell.text.utf8.elementsEqual(value.utf8)
+    else { return nil }
+    let updated = (source as NSString).replacingCharacters(in: range, with: value)
+    // Reject changes that make this cell disappear or change the grid.
+    guard
+      let next = markdownTableCell(
+        source: updated, table: UInt32(table),
+        row: UInt32(row), column: UInt32(column)), next.text.utf8.elementsEqual(value.utf8)
+    else { return nil }
+    self.source = source
+    self.range = range
+    self.value = value
+  }
+
+  @MainActor func apply(to editor: EditorSession) -> Bool {
+    guard editor.view.isEditable, !editor.liveComposing,
+      source.utf8.elementsEqual(editor.liveText.utf8)
+    else { return false }
+    #if os(macOS)
+      guard editor.view.window?.makeFirstResponder(editor.view) == true else { return false }
+      editor.view.breakUndoCoalescing()
+    #else
+      guard editor.view.becomeFirstResponder() else { return false }
+    #endif
+    editor.expandFolds(at: range)
+    editor.insert(value, at: range)
+    #if os(macOS)
+      editor.view.breakUndoCoalescing()
+    #endif
+    return true
+  }
+}
+
 struct TableViewer: View {
-  let tables: [[[String]]]
-  @Environment(\.dismiss) var dismiss
+  let sheet: TableSheet
+  let apply: (TableEdit) -> Bool
+  @Environment(\.dismiss) private var dismiss
+  @State private var selected: (table: Int, row: Int, column: Int, cell: TableCellSource)?
+  @State private var value = ""
+  @State private var message: String?
+  @State private var removingColumn: Bool?
+  private var tables: [[[String]]] { sheet.result.tables }
+
   var body: some View {
     NavigationStack {
-      ScrollView([.horizontal, .vertical]) {
-        VStack(alignment: .leading, spacing: 22) {
-          ForEach(tables.indices, id: \.self) { table in
-            let rows = tables[table]
-            Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
-              ForEach(rows.indices, id: \.self) { row in
-                GridRow {
-                  ForEach(rows[row].indices, id: \.self) { column in
-                    Text(verbatim: rows[row][column]).fontWeight(row == 0 ? .semibold : .regular)
-                      .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-                  }
-                }.background(
-                  row == 0
-                    ? Color.teal.opacity(0.15)
-                    : row.isMultiple(of: 2) ? Color.secondary.opacity(0.06) : Color.clear)
+      VStack(alignment: .leading) {
+        if let selected {
+          Form {
+            Section(
+              "Table \(selected.table + 1) · Row \(selected.row + 1) · Column \(selected.column + 1)"
+            ) {
+              TextField("Cell Markdown", text: $value, axis: .vertical)
+                .font(.body.monospaced()).lineLimit(2...8)
+                .autocorrectionDisabled()
+                #if os(iOS)
+                  .textInputAutocapitalization(.never)
+                #endif
+              Text(
+                verbatim:
+                  "Escape pipes as \\|, including in link labels. Clear the field to empty the cell."
+              )
+              .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Structure") {
+              Menu("Row", systemImage: "rectangle.split.1x2") {
+                if selected.row > 0 {
+                  Button("Insert above") { change(false, .insertBefore) }
+                  Button("Move up") { change(false, .moveEarlier) }.disabled(selected.row == 1)
+                  Button("Move down") { change(false, .moveLater) }
+                    .disabled(selected.row + 1 == tables[selected.table].count)
+                  Button("Remove row", role: .destructive) { removingColumn = false }
+                    .disabled(tables[selected.table].count <= 2)
+                }
+                Button("Insert below") { change(false, .insertAfter) }
               }
-            }.overlay(RoundedRectangle(cornerRadius: 6).stroke(.secondary.opacity(0.25)))
-          }
-        }.padding().textSelection(.enabled)
+              Menu("Column", systemImage: "rectangle.split.2x1") {
+                Button("Insert left") { change(true, .insertBefore) }
+                Button("Insert right") { change(true, .insertAfter) }
+                Button("Move left") { change(true, .moveEarlier) }.disabled(selected.column == 0)
+                Button("Move right") { change(true, .moveLater) }
+                  .disabled(selected.column + 1 == tables[selected.table][0].count)
+                Button("Remove column", role: .destructive) { removingColumn = true }
+                  .disabled(tables[selected.table][0].count == 1)
+              }
+            }.disabled(!value.utf8.elementsEqual(selected.cell.text.utf8))
+              .confirmationDialog(
+                "Remove the entire " + (removingColumn == true ? "column?" : "row?"),
+                isPresented: Binding(
+                  get: { removingColumn != nil }, set: { if !$0 { removingColumn = nil } }),
+                titleVisibility: .visible, presenting: removingColumn
+              ) { column in
+                Button("Remove", role: .destructive) { change(column, .remove) }
+              }
+            if let message { Text(message).foregroundStyle(.red) }
+          }.formStyle(.grouped)
+        } else {
+          Text(message ?? sheet.result.notices.first ?? "Select a cell to edit its Markdown.")
+            .font(.callout).foregroundStyle(.secondary).padding(.horizontal)
+          grid
+        }
       }
-      .navigationTitle("Tables").toolbar { Button("Done") { dismiss() } }
+      .navigationTitle(selected == nil ? "Tables" : "Edit cell")
+      .toolbar {
+        if let target = selected {
+          ToolbarItem(placement: .cancellationAction) {
+            Button("Cancel") {
+              selected = nil
+              message = nil
+            }
+          }
+          ToolbarItem(placement: .confirmationAction) {
+            Button("Apply") {
+              guard
+                let edit = TableEdit(
+                  source: sheet.source, cell: target.cell, value: value,
+                  table: target.table, row: target.row, column: target.column)
+              else {
+                message =
+                  "Use one line without outer spaces, unescaped pipes or comment markers. For other changes, edit the note in Source."
+                return
+              }
+              guard apply(edit) else {
+                message = "The note changed. Copy your edit, then reopen Tables to try again."
+                return
+              }
+              dismiss()
+            }.disabled(value.utf8.elementsEqual(target.cell.text.utf8))
+          }
+        } else {
+          ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+        }
+      }
     }.frame(minWidth: 300, minHeight: 300)
+      .interactiveDismissDisabled(selected != nil)
+  }
+
+  private func change(_ column: Bool, _ action: TableAction) {
+    guard let target = selected,
+      let patch = markdownTableChange(
+        source: sheet.source, table: UInt32(target.table),
+        byColumn: column, index: UInt32(column ? target.column : target.row), action: action)
+    else {
+      message = "This change would leave the table unchanged or exceed the editable limits."
+      return
+    }
+    guard apply(TableEdit(source: sheet.source, patch: patch)) else {
+      message = "The note changed. Reopen Tables to try again."
+      return
+    }
+    dismiss()
+  }
+
+  private var grid: some View {
+    ScrollView([.horizontal, .vertical]) {
+      VStack(alignment: .leading, spacing: 22) {
+        ForEach(tables.indices, id: \.self) { table in
+          let rows = tables[table]
+          Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+            ForEach(rows.indices, id: \.self) { row in
+              GridRow {
+                ForEach(rows[row].indices, id: \.self) { column in
+                  Button {
+                    guard sheet.result.notices.isEmpty else {
+                      message = "The preview is incomplete. Edit this table in Source."
+                      return
+                    }
+                    guard
+                      let cell = markdownTableCell(
+                        source: sheet.source, table: UInt32(table),
+                        row: UInt32(row), column: UInt32(column))
+                    else {
+                      message = "This table is read-only. Edit it in Source."
+                      return
+                    }
+                    message = nil
+                    value = cell.text
+                    selected = (table, row, column, cell)
+                  } label: {
+                    Text(verbatim: rows[row][column]).fontWeight(row == 0 ? .semibold : .regular)
+                      .padding(10).frame(
+                        minWidth: 44, maxWidth: .infinity, minHeight: 44, alignment: .leading
+                      )
+                      .contentShape(Rectangle())
+                  }.buttonStyle(.plain)
+                    .accessibilityLabel(
+                      "Row \(row + 1), column \(column + 1), \(rows[row][column])"
+                    )
+                    .contextMenu {
+                      Button("Copy cell") {
+                        #if os(macOS)
+                          NSPasteboard.general.clearContents()
+                          NSPasteboard.general.setString(rows[row][column], forType: .string)
+                        #else
+                          UIPasteboard.general.string = rows[row][column]
+                        #endif
+                      }
+                    }
+                }
+              }.background(
+                row == 0
+                  ? Color.teal.opacity(0.15)
+                  : row.isMultiple(of: 2) ? Color.secondary.opacity(0.06) : Color.clear)
+            }
+          }.overlay(RoundedRectangle(cornerRadius: 6).stroke(.secondary.opacity(0.25)))
+        }
+      }.padding()
+    }
   }
 }

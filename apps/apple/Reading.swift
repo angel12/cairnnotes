@@ -3,6 +3,7 @@ import SwiftUI
 enum ReadingBlock: Equatable {
   case heading(Int, String)
   case prose(String)
+  case item(Int, String, String)
   case literal(String)
   case callout(String, String, Bool?)
   case diagram([FlowStep])
@@ -25,8 +26,14 @@ enum ReadingBlock: Equatable {
 
   static func parse(_ source: String, path: String, index: VaultIndex) -> [Self] {
     let source = source.contains("%%") ? readingSource(source: source) : source
-    let lines = source.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(
-      String.init)
+    let slices = source.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+    let lines = slices.map(String.init)
+    // Let the Markdown parser distinguish nested items from indented code.
+    let markers = Set(
+      markdownSpans(source: source).compactMap { span -> Int? in
+        if case .listMarker = span.style { return Int(span.start) }
+        return nil
+      })
     var blocks = [Self]()
     var i = 0
     if lines.first == "---", let end = lines.dropFirst().firstIndex(of: "---") { i = end + 1 }
@@ -35,6 +42,17 @@ enum ReadingBlock: Equatable {
       i += 1
       if line.isEmpty { continue }
       let trimmed = line.trimmingCharacters(in: .whitespaces)
+      if !markers.isEmpty,
+        let match = line.wholeMatch(
+          of: #/([ \t]*)([-+*]|[0-9]{1,9}[.)])[ \t]+(?:\[([ xX])\][ \t]+)?(.*)/#),
+        markers.contains(slices[i - 1].startIndex.utf16Offset(in: source) + match.1.count)
+      {
+        let indent = match.1.reduce(0) { $0 + ($1 == "\t" ? 4 : 1) }
+        let marker =
+          match.3.map { $0 == " " ? "☐" : "☑" } ?? (match.2.count == 1 ? "•" : String(match.2))
+        blocks.append(.item(indent, marker, String(match.4)))
+        continue
+      }
       if line.hasPrefix("    ") || line.hasPrefix("\t") {
         blocks.append(.literal(line))
         continue
@@ -57,7 +75,10 @@ enum ReadingBlock: Equatable {
         if i < lines.count, info == "mermaid", let steps = FlowStep.parse(code) {
           blocks.append(.diagram(steps))
         } else {
-          blocks.append(.literal(code))
+          blocks.append(
+            .literal(
+              info == "mermaid"
+                ? lines[(start - 1)..<min(i + 1, lines.count)].joined(separator: "\n") : code))
         }
         i += 1
       } else if let match = line.wholeMatch(of: #/([#]{1,6}) (.+)/#) {
@@ -69,13 +90,21 @@ enum ReadingBlock: Equatable {
           text.append(String(lines[i].dropFirst()).trimmingCharacters(in: .whitespaces))
           i += 1
         }
+        if text.contains(where: { $0.hasPrefix(">") }) {
+          blocks.append(.literal(lines[(i - text.count - 1)..<i].joined(separator: "\n")))
+          continue
+        }
         blocks.append(
           .callout(title, text.joined(separator: "\n"), match.2.isEmpty ? nil : match.2 == "+"))
       } else if trimmed == "$$", let end = lines[i...].firstIndex(of: "$$") {
-        blocks.append(.formula(lines[i..<end].joined(separator: "\n")))
+        let formula = lines[i..<end].joined(separator: "\n")
+        blocks.append(
+          ReadingMath.supports(formula)
+            ? .formula(formula) : .literal(lines[(i - 1)...end].joined(separator: "\n")))
         i = end + 1
       } else if trimmed.hasPrefix("$$"), trimmed.hasSuffix("$$"), trimmed.count > 4 {
-        blocks.append(.formula(String(trimmed.dropFirst(2).dropLast(2))))
+        let formula = String(trimmed.dropFirst(2).dropLast(2))
+        blocks.append(ReadingMath.supports(formula) ? .formula(formula) : .literal(line))
       } else if trimmed.hasPrefix("!"), let link = noteLinks(source: trimmed).first,
         link.embed, link.start == 0, link.length == trimmed.utf16.count
       {
@@ -105,10 +134,12 @@ enum ReadingBlock: Equatable {
           } ?? blocks.endIndex
         return Array(blocks[i..<end])
       }
-      if key.hasPrefix("^"), case .prose(let value) = block,
-        linkKey(path: value).hasSuffix(" " + key)
-      {
-        return [block]
+      if key.hasPrefix("^") {
+        switch block {
+        case .prose(let value), .item(_, _, let value):
+          if linkKey(path: value).hasSuffix(" " + key) { return [block] }
+        default: break
+        }
       }
     }
     return [.notice("Section unavailable · " + anchor)]
@@ -119,6 +150,7 @@ struct FlowStep: Equatable {
   let from: String
   let to: String
   let vertical: Bool
+  var edge: String? = nil
   static func parse(_ source: String) -> [Self]? {
     let lines = source.split(whereSeparator: { $0.isNewline || $0 == ";" }).map {
       $0.trimmingCharacters(in: .whitespaces)
@@ -133,18 +165,29 @@ struct FlowStep: Equatable {
       guard nodes.count > 1, nodes.count <= 101 else { return nil }
       var previous: String?
       for node in nodes {
+        var node = node.trimmingCharacters(in: .whitespaces)
+        var edge: String?
+        if previous != nil, node.hasPrefix("|"), let end = node.dropFirst().firstIndex(of: "|") {
+          edge = String(node[node.index(after: node.startIndex)..<end])
+          node = String(node[node.index(after: end)...])
+        }
         guard
           let match = node.trimmingCharacters(in: .whitespaces).wholeMatch(
             of: #/([\w-]+)(?:\[([^\]]+)\])?/#)
         else { return nil }
         let id = String(match.1)
         if let label = match.2 { labels[id] = String(label) }
-        if let previous { result.append(Self(from: previous, to: id, vertical: header.1 != "LR")) }
+        if let previous {
+          guard result.count < 100 else { return nil }
+          result.append(Self(from: previous, to: id, vertical: header.1 != "LR", edge: edge))
+        }
         previous = id
       }
     }
     return result.map {
-      Self(from: labels[$0.from] ?? $0.from, to: labels[$0.to] ?? $0.to, vertical: $0.vertical)
+      Self(
+        from: labels[$0.from] ?? $0.from, to: labels[$0.to] ?? $0.to, vertical: $0.vertical,
+        edge: $0.edge)
     }
   }
 }
@@ -179,7 +222,8 @@ enum ReadingMath {
         !source[source.index(before: i)].isWhitespace, next?.isNumber != true
       {
         result += source[cursor..<opening]
-        result += display(String(source[source.index(after: opening)..<i]))
+        let formula = String(source[source.index(after: opening)..<i])
+        result += supports(formula) ? display(formula) : String(source[opening...i])
         cursor = after
         start = nil
       } else {
@@ -189,12 +233,16 @@ enum ReadingMath {
     return result + source[cursor...]
   }
 
+  static func supports(_ source: String) -> Bool {
+    !display(source).contains { "\\{}^_$".contains($0) }
+  }
+
   static func display(_ source: String) -> String {
     var text = source
     let symbols = [
       "pi": "π", "theta": "θ", "alpha": "α", "beta": "β", "gamma": "γ", "Delta": "Δ", "infty": "∞",
       "sum": "∑", "int": "∫", "times": "×", "cdot": "·", "pm": "±", "leq": "≤", "geq": "≥",
-      "neq": "≠", "rightarrow": "→",
+      "approx": "≈", "leftarrow": "←", "neq": "≠", "rightarrow": "→",
     ]
     for match in source.matches(of: #/\\([A-Za-z]+)/#).reversed() {
       if let symbol = symbols[String(match.1)] {
@@ -217,7 +265,9 @@ struct ReadingView: View {
   var body: some View {
     NavigationStack {
       ScrollView {
-        ReadingContent(index: library.index, path: path, anchor: nil, parents: [], draft: library.draftText) {
+        ReadingContent(
+          index: library.index, path: path, anchor: nil, parents: [], draft: library.draftText
+        ) {
           target, fragment in
           library.action = nil
           library.navigate(target, fragment: fragment)
@@ -287,6 +337,11 @@ private struct ReadingContent: View {
       Text(verbatim: value).font(.system(.body, design: .monospaced)).padding(10).background(
         .secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8)
       ).textSelection(.enabled)
+    case .item(let indent, let marker, let value):
+      HStack(alignment: .firstTextBaseline) {
+        Text(verbatim: marker)
+        prose(value).textSelection(.enabled)
+      }.padding(.leading, CGFloat(min(indent, 16)) * 8)
     case .prose(let value): prose(value).textSelection(.enabled)
     case .notice(let value): Label(value, systemImage: "info.circle").foregroundStyle(.secondary)
     case .callout(let title, let text, let expanded):
@@ -299,10 +354,14 @@ private struct ReadingContent: View {
           ) {
             prose(text)
           } label: {
-            Text(title).bold()
+            prose(title).bold()
           }
         } else {
-          Label(title, systemImage: "info.circle.fill").bold().foregroundStyle(.teal)
+          Label {
+            prose(title)
+          } icon: {
+            Image(systemName: "info.circle.fill")
+          }.bold().foregroundStyle(.teal)
           prose(text)
         }
       }.padding().frame(maxWidth: .infinity, alignment: .leading).background(
@@ -318,6 +377,7 @@ private struct ReadingContent: View {
         layout {
           Text(step.from).padding(10).background(
             .teal.opacity(0.15), in: RoundedRectangle(cornerRadius: 7))
+          if let edge = step.edge { Text(verbatim: edge).font(.caption) }
           Image(systemName: step.vertical ? "arrow.down" : "arrow.right")
           Text(step.to).padding(10).background(
             .teal.opacity(0.15), in: RoundedRectangle(cornerRadius: 7))
@@ -348,10 +408,27 @@ struct ReadingLine {
     func inline(_ source: String) -> AttributedString {
       if source.contains("`") { return AttributedString(source) }
       if source.contains("$") { return AttributedString(ReadingMath.inline(source)) }
-      return
+      var parsed =
         (try? AttributedString(
           markdown: source, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
         ?? AttributedString(source)
+      guard source.contains("=="), !source.contains("\\="), !source.contains("===") else {
+        return parsed
+      }
+      let visible = String(parsed.characters)
+      for match in visible.matches(of: #/==([^=\r\n]+)==(?!=)/#).reversed() {
+        guard !match.1.allSatisfy(\.isWhitespace),
+          let range = Range(NSRange(match.range, in: visible), in: parsed)
+        else { continue }
+        var marked = AttributedString(
+          parsed[
+            parsed.characters.index(
+              range.lowerBound, offsetBy: 2)..<parsed.characters.index(
+                range.upperBound, offsetBy: -2)])
+        marked.backgroundColor = .yellow.opacity(0.35)
+        parsed.replaceSubrange(range, with: marked)
+      }
+      return parsed
     }
     let raw = value as NSString
     var cursor = 0
@@ -368,7 +445,8 @@ struct ReadingLine {
         let markup = String(raw.substring(with: range).dropFirst(link.embed ? 1 : 0))
         // The destination and optional title can themselves contain “![”.
         // Use the parser's UTF-16 boundary, even for nested image labels.
-        let imageLabel = !link.wiki && !link.embed
+        let imageLabel =
+          !link.wiki && !link.embed
           && (markup as NSString).substring(to: Int(link.destination - link.start)).contains("![")
         guard includeNotes || VaultIndex.isInk(target) || imageLabel else { continue }
         source += raw.substring(with: NSRange(location: cursor, length: range.location - cursor))
@@ -413,6 +491,7 @@ struct ReadingLine {
       guard let range = parsed[start...].range(of: marker) else { continue }
       text += parsed[start..<range.lowerBound]
       var styled = title
+      styled.backgroundColor = parsed[range].backgroundColor
       styled.inlinePresentationIntent = parsed[range].inlinePresentationIntent
       text += styled
       start = range.upperBound

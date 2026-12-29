@@ -2,7 +2,7 @@
 
 ## Current status
 
-The [Obsidian compatibility audit](obsidian-parity.md) compares all 29 core plugin workflows and separates preservation, display and editing. Phase 8E automated checks passed. [Physical devices, authenticated production sync, off-host recovery and the week of daily use](phase-8e.md#remaining-device-checks) remain open. [Phase 9A](phase-9a.md) adds find and replace, outline navigation, folding, comments and footnotes. Phase 9B focuses on structured editing.
+The [Obsidian compatibility audit](obsidian-parity.md) compares all 29 core plugin workflows and separates preservation, display and editing. Phase 8E automated checks passed. [Physical devices, authenticated production sync, off-host recovery and the week of daily use](phase-8e.md#remaining-device-checks) remain open. [Phase 9A](phase-9a.md) adds find and replace, outline navigation, folding, comments and footnotes. [Phase 9B](phase-9b.md) adds Markdown table editing, block lists, template property merging and richer Reading view output.
 
 Phase 1 is complete for the local alpha on macOS and the iPhone and iPad simulators. The [user guide](../README.md) lists supported operations and limits. The local recovery probe kills a writer after checkpointing, recovers its draft, moves and restores a linked note, and verifies the pasted image hash. Obsidian 1.13.7 indexed the updated links and preserved all nine content files. The paired tests separately verify the sample sync experiment.
 
