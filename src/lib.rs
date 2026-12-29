@@ -12,11 +12,13 @@ mod links;
 mod live;
 pub use live::{live_anchor, live_delta, live_offset, live_seed};
 mod markdown;
+mod tasks;
 mod yaml;
 pub use links::{NoteIndex, NoteLink, index_note, link_key, note_links, resolve, resolve_asset};
 pub use markdown::{MarkdownSpan, MarkdownStyle, MarkdownTables, markdown_spans, markdown_tables};
 use similar::DiffableStr;
 use std::path::Path;
+pub use tasks::{NoteTask, note_tasks};
 use walkdir::WalkDir;
 use yrs::{
     Doc, GetString, Map, OffsetKind, Options, ReadTxn, StateVector, Text, Transact, Update,

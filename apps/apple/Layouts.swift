@@ -21,25 +21,31 @@ struct WorkspaceSettings: Codable {
   var bookmarks = [String]()
   var layouts = [SavedLayout]()
   var searches = [String]()
+  // Optional, so settings saved before to-dos existed still decode.
+  var todos: TodoScope?
   static func key(_ root: URL) -> String {
     "workspace."
       + ((try? SyncIdentity.account(root)) ?? VaultDisk(root: root).state.lastPathComponent)
   }
   static func moved(_ plan: MovePlan, root: URL) {
     CaptureSettings.moved([plan.from: plan.to], root: root)
+    moved([plan.from: plan.to], root: root)
+  }
+  static func moved(_ moves: [String: String], root: URL) {
     let storageKey = key(root)
     guard let data = UserDefaults.standard.data(forKey: storageKey),
       var settings = try? JSONDecoder().decode(Self.self, from: data)
     else { return }
     func remap(_ paths: [String]) -> [String] {
       var seen = Set<String>()
-      return paths.map { $0 == plan.from ? plan.to : $0 }.filter { seen.insert($0).inserted }
+      return paths.map { moves[$0] ?? $0 }.filter { seen.insert($0).inserted }
     }
     settings.bookmarks = remap(settings.bookmarks)
+    if let notes = settings.todos?.notes { settings.todos?.notes = remap(notes) }
     for i in settings.layouts.indices {
       settings.layouts[i].tabs = remap(settings.layouts[i].tabs)
-      if settings.layouts[i].selection == plan.from { settings.layouts[i].selection = plan.to }
-      if settings.layouts[i].reference == plan.from { settings.layouts[i].reference = plan.to }
+      settings.layouts[i].selection = settings.layouts[i].selection.map { moves[$0] ?? $0 }
+      settings.layouts[i].reference = settings.layouts[i].reference.map { moves[$0] ?? $0 }
     }
     if let encoded = try? JSONEncoder().encode(settings) {
       UserDefaults.standard.set(encoded, forKey: storageKey)

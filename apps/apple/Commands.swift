@@ -2,6 +2,7 @@ import SwiftUI
 
 enum NoteCommand: String, CaseIterable {
   case graph = "Open graph"
+  case todos = "Open to-dos"
   case collections = "Open Canvas and Bases"
   case layouts = "Bookmarks and workspaces"
   case reader = "Open reading view"
@@ -27,6 +28,7 @@ enum NoteCommand: String, CaseIterable {
     switch self {
     case .quick: "⌘O"
     case .newNote: "⌘N"
+    case .todos: "⌃⌘T"
     case .today: "⇧⌘D"
     case .save: "⌘S"
     case .bold: "⌘B"
@@ -124,6 +126,7 @@ struct ExploreButtons: View {
       if let path = library.selection, !VaultIndex.isInk(path) {
         Button("Reading view…", systemImage: "book") { library.action = .reader }
       }
+      Button("To-dos…", systemImage: "checklist") { library.action = .todos }
       Button("Graph…", systemImage: "point.3.connected.trianglepath.dotted") {
         library.action = .graph
       }

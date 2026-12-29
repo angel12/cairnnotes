@@ -427,12 +427,20 @@ extension EditorSession {
   /// Longest stretch of text laid out eagerly to pin the viewport after a remote edit.
   private static let liveLayoutSpan = 50_000
 
-  private static func clamp(_ range: NSRange, to length: Int) -> NSRange {
+  static func clamp(_ range: NSRange, to length: Int) -> NSRange {
     let start = min(max(range.location, 0), length)
     return NSRange(location: start, length: min(max(range.length, 0), length - start))
   }
 
-  private var liveLength: Int {
+  var liveText: String {
+    #if os(macOS)
+      view.string
+    #else
+      view.text ?? ""
+    #endif
+  }
+
+  var liveLength: Int {
     #if os(macOS)
       view.textStorage?.length ?? 0
     #else

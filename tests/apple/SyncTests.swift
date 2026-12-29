@@ -561,6 +561,15 @@ final class SyncTests: XCTestCase {
     XCTAssertEqual(try Data(contentsOf: target), Data("one".utf8))
     let pendingInstall = await reader.hasPendingWork
     XCTAssertFalse(pendingInstall)
+    // A failed install must not leave the open note waiting for an update.
+    let share = dest.appending(path: "Share").path
+    try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: share)
+    library.dirty = false
+    await library.watchShares(dest, once: true)
+    library.dirty = true
+    try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: share)
+    XCTAssertTrue(library.syncNeedsAttention)
+    XCTAssertNil(library.incomingNote)
     let task = Task { await library.watchShares(dest, interval: .milliseconds(100)) }
     defer { task.cancel() }
     try await Task.sleep(for: .milliseconds(300))

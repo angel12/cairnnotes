@@ -6,6 +6,7 @@ enum VaultAction: String, Identifiable {
   case manageVaults = "Manage vaults"
   case agents = "AI Agents"
   case graph = "Graph"
+  case todos = "To-dos"
   case collections = "Canvas and Bases"
   case layouts = "Workspaces"
   case reader = "Reading view"
@@ -40,6 +41,15 @@ enum VaultAction: String, Identifiable {
       }
     }
 
+    /// Another window shows this note and would keep the older text after a write here.
+    func openElsewhere(_ path: String) -> Bool {
+      guard let file = root?.appending(path: path).resolvingSymlinksInPath() else { return false }
+      return Self.windows.allObjects.contains { window in
+        guard window !== self, let base = window.root, let open = window.selection else { return false }
+        return base.appending(path: open).resolvingSymlinksInPath() == file
+      }
+    }
+
     func reloadAgentChange(_ root: URL, path: String) {
       let changed = root.appending(path: path).resolvingSymlinksInPath().standardizedFileURL.pathComponents
       for window in Self.windows.allObjects {
@@ -67,7 +77,7 @@ enum VaultAction: String, Identifiable {
       if !search.isEmpty { scheduleSearch() }
     }
   }
-  private var indexRevision = 0
+  private(set) var indexRevision = 0
   private(set) var currentPath: String?
   @Published var root: URL? {
     didSet { if root != oldValue { currentPath = root.map(RecentVault.path) } }
@@ -79,6 +89,7 @@ enum VaultAction: String, Identifiable {
       if oldValue != selection {
         newDrawing = nil
         inkJump = nil
+        markerJump = nil
         incomingNote = nil
         renamedNote = nil
       }
@@ -289,6 +300,8 @@ enum VaultAction: String, Identifiable {
   private(set) var editorRevision = UUID()
   @Published var anchor: String?
   @Published var inkJump: InkJump?
+  /// A to-do whose marker the editor should reveal once.
+  @Published var markerJump: Todo?
   var newDrawing: String?
   var syncGeneration = UUID()
   weak var liveSession: LiveSync?
@@ -352,6 +365,12 @@ enum VaultAction: String, Identifiable {
       }
     }
     if !moves.isEmpty { CaptureSettings.moved(moves, root: url) }
+    if applied.target == preview.plan.target {
+      let renamed = preview.plan.deviceMoves.map { (prefix + $0.key, prefix + $0.value) }
+      if !renamed.isEmpty {
+        WorkspaceSettings.moved(Dictionary(uniqueKeysWithValues: renamed), root: url)
+      }
+    }
     if let id = try? SyncIdentity.account(url) { Self.publishMoves(moves, account: id) }
   }
 
@@ -472,7 +491,11 @@ enum VaultAction: String, Identifiable {
           } == true
         let keepDrawing = preserveDrawingContext && root == url && chosen == selection
           && chosen == preferred && chosen.map(VaultIndex.isInk) == true
-        if !keepEditor { editorRevision = UUID() }
+        if !keepEditor {
+          editorRevision = UUID()
+          // The new editor loads from disk, so there is nothing left to rebase.
+          incomingNote = nil
+        }
         dirty = false
         root = url
         indexedInstall = install
@@ -842,6 +865,8 @@ struct Workspace: View {
       HStack {
         Button("Graph") { library.navigationShortcut { library.action = .graph } }
           .keyboardShortcut(KeyEquivalent(graphKey.first ?? "g"), modifiers: [.control, .command])
+        Button("To-dos") { library.navigationShortcut { library.action = .todos } }
+          .keyboardShortcut("t", modifiers: [.control, .command])
         Button("Workspaces") { library.navigationShortcut { library.action = .layouts } }
           .keyboardShortcut(KeyEquivalent(layoutKey.first ?? "l"), modifiers: [.control, .command])
         Button("Canvas and Bases") { library.navigationShortcut { library.action = .collections } }
@@ -908,6 +933,8 @@ struct Workspace: View {
         #endif
       } else if action == .graph {
         GraphView(library: library)
+      } else if action == .todos, let root = library.root {
+        TodosView(library: library, root: root)
       } else if action == .collections, let root = library.root {
         CollectionsView(library: library, root: root)
       } else if action == .layouts, let root = library.root {

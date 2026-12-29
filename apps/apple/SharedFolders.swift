@@ -239,6 +239,17 @@ extension Library {
                 if root == vault && selection == rename.from && dirty { autosave() }
               }
             }
+            var installed = false
+            defer {
+              // A failed install may still have written the open note. Only forget
+              // the update if its old bytes are on disk.
+              if !installed, let stagedIncoming, root == vault, let incoming = incomingNote,
+                incoming.after == stagedIncoming, let name = openPath,
+                let bytes = try? VaultDisk(root: vault).file(incoming.path).read(),
+                bytes == preview.plan.local[name] {
+                incomingNote = previousIncoming
+              }
+            }
             let reservation = VaultReservation(account)
             defer { reservation.release() }
             let result = try await client.apply(
@@ -264,6 +275,7 @@ extension Library {
               }
               return true
             }
+            installed = true
             if result == .deferred, let stagedIncoming, incomingNote?.after == stagedIncoming,
               root == vault, selection == selectionAtPreview {
               incomingNote = previousIncoming

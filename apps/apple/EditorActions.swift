@@ -134,7 +134,10 @@ extension EditorSession {
         stop.pointee = true
       }
     }
-    guard let result else { return }
+    if let result { reveal(result) }
+  }
+  func reveal(_ target: NSRange) {
+    let result = Self.clamp(target, to: liveLength)
     #if os(macOS)
       view.setSelectedRange(result)
     #else
