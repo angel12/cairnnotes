@@ -236,6 +236,8 @@ impl<'a> Markdown<'a> {
         static ITEM_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"^(?:[ >\t]*(?:[-+*]|[0-9]{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?)+$").unwrap()
         });
+        static CHECKBOX: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^\[[ xX]\][ \t]+$").unwrap());
         let comments = comments(source);
         let mut gaps = Vec::new();
         let text = if comments.is_empty() {
@@ -244,16 +246,27 @@ impl<'a> Markdown<'a> {
             let mut out = String::with_capacity(source.len());
             let mut cursor = 0;
             let mut leading = false;
+            let mut at_indent = true;
             for comment in &comments {
                 let range = &comment.range;
                 let before = &source[cursor..range.start];
                 out.push_str(before);
                 cursor = range.start;
-                // Consecutive comments can share one list prefix.
+                // Track only the newly appended text. A list prefix can
+                // span several comments, including one before a checkbox.
+                let prefix = if let Some((_, line)) = before.rsplit_once(['\r', '\n']) {
+                    at_indent = true;
+                    leading = false;
+                    line
+                } else {
+                    before
+                };
                 leading = comment.in_item
-                    && ((leading && before.is_empty())
-                        || ITEM_PREFIX.is_match(before.rsplit(['\r', '\n']).next().unwrap()));
+                    && ((leading && (prefix.is_empty() || CHECKBOX.is_match(prefix)))
+                        || ((at_indent || leading) && ITEM_PREFIX.is_match(prefix)));
                 let multiline = source[range.clone()].contains(['\r', '\n']);
+                at_indent =
+                    multiline || (at_indent && prefix.trim_matches([' ', '\t', '>']).is_empty());
                 let tail = source[range.end..].trim_start_matches([' ', '\t']);
                 // CommonMark closes empty items at a blank line. Keep a
                 // parser-only placeholder when no visible title follows.
@@ -286,9 +299,9 @@ impl<'a> Markdown<'a> {
                         cursor = end;
                     }
                 }
-                // The marker already has its list indentation. Joining it
-                // to spaces after the comment would shift the content column.
-                cursor = if leading || (comment.in_item && multiline) {
+                // Keep the existing indentation. Joining the spaces on
+                // either side of a comment could create an indented code block.
+                cursor = if leading || at_indent {
                     source.len() - tail.len()
                 } else {
                     range.end

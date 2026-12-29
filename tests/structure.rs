@@ -176,7 +176,7 @@ fn quoted_list_keeps_rename_offsets_across_multiline_comments() {
 fn comments_keep_list_continuations() {
     for item in [
         "- %%note%%",
-        "10. %%note%% Parent",
+        "> - %%a%% [ ] %%b%%",
         "10. %%a%% %%b%%",
         "10. %%a%% %%b%% Parent",
         "- [ ] %%note%%",
@@ -209,6 +209,7 @@ fn list_comments_preserve_content_columns() {
             2,
         ),
         ("- x %%draft\n\n  %%     [[Visible]]\n\n  - [ ] Go", 1),
+        ("- x\n\n  %%a%%     [[Visible]]\n\n  - [ ] Go", 1),
     ] {
         let links = index_note(source).links;
         assert_eq!(links.len(), 1, "{source}");
