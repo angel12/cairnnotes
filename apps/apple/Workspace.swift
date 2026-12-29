@@ -301,6 +301,20 @@ enum VaultAction: String, Identifiable {
     let moves: [String: String]
     var next: InstalledSnapshot?
     init(moves: [String: String] = [:]) { self.moves = moves }
+
+    // Stop at the snapshot captured before the scan, even if another install
+    // has since been appended. A different vault identity has no shared chain.
+    func follow(_ path: String, from previous: InstalledSnapshot?) -> String {
+      guard previous !== self else { return path }
+      var result = path
+      var step = previous == nil ? self : previous?.next
+      while let current = step {
+        result = current.moves[result] ?? result
+        if current === self { return result }
+        step = current.next
+      }
+      return path
+    }
   }
   private static var installs: [String: InstalledSnapshot] = [:]
   @Published private(set) var syncIndexRevision = UUID()
@@ -392,6 +406,9 @@ enum VaultAction: String, Identifiable {
         }.value
         scope?.stopAccessingSecurityScopedResource()
         scope = scoped ? url : nil
+        let previous = indexedInstall
+        let preferred = root == url && preferred == selection
+          ? preferred.map { install?.follow($0, from: previous) ?? $0 } : preferred
         if root != url {
           incomingNote = nil
           renamedNote = nil
@@ -401,8 +418,10 @@ enum VaultAction: String, Identifiable {
           tabs = []
           reference = nil
         } else {
-          tabs.removeAll { !result.documents.contains($0) }
-          if let reference, !result.documents.contains(reference) { self.reference = nil }
+          let documents = Set(result.documents)
+          func follow(_ path: String) -> String { install?.follow(path, from: previous) ?? path }
+          tabs = tabs.map(follow).filter(documents.contains)
+          reference = reference.map(follow).flatMap { documents.contains($0) ? $0 : nil }
         }
         // A live update to another file should leave the native editor and undo stack intact.
         if liveSync, root == url, let path = selection, path == preferred,
@@ -463,7 +482,7 @@ enum VaultAction: String, Identifiable {
     guard alreadyPolling || Self.pollingVaults.insert(account).inserted else { return }
     defer { if !alreadyPolling { Self.pollingVaults.remove(account) } }
     guard canSync(vault) else { return }
-    guard let install = Self.installs[account] else { return }
+    let install = Self.currentInstall(account)
     let priorRevision = revision
     let generation = syncGeneration
     let before = selection
@@ -472,15 +491,8 @@ enum VaultAction: String, Identifiable {
     }.value
     guard canSync(vault), selection == before, generation == syncGeneration, revision == priorRevision,
       install === Self.installs[account] else { return }
-    func follow(_ path: String) -> String {
-      var result = path
-      var step = indexedInstall == nil ? install : indexedInstall?.next
-      while let current = step {
-        result = current.moves[result] ?? result
-        step = current.next
-      }
-      return result
-    }
+    let previous = indexedInstall
+    func follow(_ path: String) -> String { install.follow(path, from: previous) }
     let documents = Set(result.documents)
     tabs = tabs.map(follow).filter(documents.contains)
     reference = reference.map(follow).flatMap { documents.contains($0) ? $0 : nil }

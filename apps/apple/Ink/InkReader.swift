@@ -292,13 +292,23 @@ struct InkReader: View {
             }
             Button("Export PDF…", systemImage: "square.and.arrow.up") {
               guard let document else { return }
+              let source = draft
+              let revision = draftRevision
               preparing = true
               Task {
                 defer { preparing = false }
                 do {
-                  pdf = try await InkPDF(
-                    document: document, index: library.index, path: path,
-                    disk: VaultDisk(root: root))
+                  let disk = VaultDisk(root: root)
+                  let rendered = try await InkPDF(
+                    document: document, index: library.index, path: path, disk: disk)
+                  if let source {
+                    let stored = try await Task.detached { try disk.stored(source) }.value
+                    guard stored != nil, revision == draftRevision, draft == source else {
+                      library.error = "The drawing draft changed. Review the drawing before exporting again."
+                      return
+                    }
+                  }
+                  pdf = rendered
                   exporting = true
                 } catch { library.error = error.localizedDescription }
               }

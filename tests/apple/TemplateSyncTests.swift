@@ -18,6 +18,7 @@ final class TemplateSyncTests: XCTestCase {
     let path = "Forms/Day.md"
     library.capture = CaptureSettings(templateFolder: "Forms", dailyTemplate: path)
     try library.capture.save(disk.root)
+    try disk.create("A.md") // A fallback to the first document must fail the rename assertions.
     try disk.create("Templates/Other.md")
     try disk.create(path)
     let plan = SyncPlan(parent: nil, target: UUID(), local: [:], result: [], changes: [], warnings: [])
@@ -58,6 +59,14 @@ final class TemplateSyncTests: XCTestCase {
     XCTAssertEqual(delayed.selection, finalPath)
     XCTAssertEqual(delayed.reference, finalPath)
     XCTAssertTrue(delayed.tabs.contains(finalPath))
+
+    library.reference = next
+    library.open(disk.root, select: library.selection)
+    for _ in 0..<500 where library.loading { try await Task.sleep(for: .milliseconds(10)) }
+    XCTAssertFalse(library.loading)
+    XCTAssertEqual(library.selection, finalPath)
+    XCTAssertEqual(library.reference, finalPath)
+    XCTAssertTrue(library.tabs.contains(finalPath))
 
     try FileManager.default.removeItem(at: disk.file(finalPath).url)
     library.didInstallSync(disk.root, folder: "Forms", preview: preview, applied: restore)
