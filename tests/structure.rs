@@ -208,6 +208,10 @@ fn list_comments_preserve_content_columns() {
             "> - - %%note%%\n>\n>       [[Visible]]\n>\n>       - [ ] Go",
             2,
         ),
+        (
+            "> - x\n>\n>   %%a\n>       %%    [[Visible]]\n>\n>   - [ ] Go",
+            1,
+        ),
         ("- x %%draft\n\n  %%     [[Visible]]\n\n  - [ ] Go", 1),
         ("- x\n\n  %%a%%     [[Visible]]\n\n  - [ ] Go", 1),
     ] {

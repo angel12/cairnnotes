@@ -3,6 +3,12 @@ use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use regex::Regex;
 use std::{borrow::Cow, ops::Range, sync::LazyLock};
 
+fn column(source: &str, at: usize) -> usize {
+    let line = source[..at].rsplit(['\r', '\n']).next().unwrap();
+    line.bytes()
+        .fold(0, |col, b| col + if b == b'\t' { 4 - col % 4 } else { 1 })
+}
+
 // Treat HTML syntax and raw bodies as literals during marker discovery only.
 // Unlike Markdown HTML blocks, these lexemes end at the closing delimiter,
 // even across blank lines. The original newlines still delimit Markdown fences.
@@ -98,9 +104,7 @@ fn prose(source: &str) -> Cow<'_, str> {
             continue;
         }
         let indent = if block && containers.len() > 1 {
-            let line = source[..range.start].rsplit(['\r', '\n']).next().unwrap();
-            line.bytes()
-                .fold(0, |col, b| col + if b == b'\t' { 4 - col % 4 } else { 1 })
+            column(source, range.start)
         } else {
             0
         };
@@ -159,7 +163,7 @@ fn prose(source: &str) -> Cow<'_, str> {
 pub(crate) struct Comment {
     pub range: Range<usize>,
     quotes: usize,
-    in_item: bool,
+    item_column: Option<usize>,
 }
 
 fn comments(source: &str) -> Vec<Comment> {
@@ -175,7 +179,24 @@ fn comments(source: &str) -> Vec<Comment> {
     let mut literal_end = 0;
     for (event, range) in Parser::new_ext(&input, super::structure::options()).into_offset_iter() {
         match event {
-            Event::Start(Tag::Item) => items.push(range.start),
+            Event::Start(Tag::Item) => {
+                // The item range starts at the marker or its leading spaces.
+                // A task checkbox belongs to the content, not the marker.
+                let marker = source[range.clone()].trim_start_matches([' ', '\t']);
+                let after = marker.trim_start_matches(|c: char| {
+                    c.is_ascii_digit() || matches!(c, '.' | ')' | '-' | '+' | '*')
+                });
+                let marker_end = column(source, range.end - after.len());
+                let content = after.trim_start_matches([' ', '\t']);
+                let col = column(source, range.end - content.len());
+                // A blank item or code on the first line uses one column
+                // after the marker for subsequent paragraphs.
+                let padding = match col - marker_end {
+                    n @ 1..=4 if !content.starts_with(['\r', '\n']) => n,
+                    _ => 1,
+                };
+                items.push((range.start, marker_end + padding));
+            }
             Event::End(TagEnd::Item) => {
                 items.pop();
             }
@@ -202,7 +223,11 @@ fn comments(source: &str) -> Vec<Comment> {
                         out.push(Comment {
                             range: start..at + 2,
                             quotes: shared_quotes,
-                            in_item: items.first().is_some_and(|&item| item <= start),
+                            item_column: items
+                                .iter()
+                                .rev()
+                                .find(|(item, _)| *item <= start)
+                                .map(|&(_, col)| col),
                         });
                     } else {
                         opening = Some(at);
@@ -261,7 +286,7 @@ impl<'a> Markdown<'a> {
                 } else {
                     before
                 };
-                leading = comment.in_item
+                leading = comment.item_column.is_some()
                     && ((leading && (prefix.is_empty() || CHECKBOX.is_match(prefix)))
                         || ((at_indent || leading) && ITEM_PREFIX.is_match(prefix)));
                 let multiline = source[range.clone()].contains(['\r', '\n']);
@@ -292,11 +317,20 @@ impl<'a> Markdown<'a> {
                         out.push_str(&source[cursor..end]);
                         cursor = end;
                     }
-                    if comment.in_item {
-                        let rest = source[cursor..range.end].trim_start_matches([' ', '\t']);
-                        let end = range.end - rest.len();
-                        out.push_str(&source[cursor..end]);
-                        cursor = end;
+                    // Extra padding inside a comment must not turn its
+                    // visible tail into an indented code block.
+                    if let Some(limit) = comment.item_column {
+                        let start = cursor;
+                        let mut col = column(source, cursor);
+                        while col < limit {
+                            match source.as_bytes()[cursor] {
+                                b' ' => col += 1,
+                                b'\t' => col += 4 - col % 4,
+                                _ => break,
+                            }
+                            cursor += 1;
+                        }
+                        out.push_str(&source[start..cursor]);
                     }
                 }
                 // Keep the existing indentation. Joining the spaces on
