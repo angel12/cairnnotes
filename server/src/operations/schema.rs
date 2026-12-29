@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 pub const QUOTA_MESSAGE: &str = "cairn: storage quota exceeded";
 /// The quota row that applies to every share without its own row.
 pub const DEFAULT_SHARE: &str = "*";
+/// Reserved quota key, distinct from every 32-character share ID.
+pub const TOTAL_SHARE: &str = "total";
 /// Audit rows kept; older rows are pruned in batches as new ones arrive.
 pub const AUDIT_KEEP: i64 = 10_000;
 /// Refusal rows kept in `audit_denials_v1`, pruned the same way. They have their own
@@ -60,6 +62,17 @@ pub fn initialize(db: &Connection) -> rusqlite::Result<()> {
         WHEN length(NEW.data) + coalesce((SELECT bytes FROM share_usage_v1 WHERE share=NEW.share),0)
           > coalesce((SELECT max_bytes FROM quotas_v1 WHERE share=NEW.share),
                      (SELECT max_bytes FROM quotas_v1 WHERE share='{DEFAULT_SHARE}'), 9223372036854775807)
+        BEGIN SELECT RAISE(ABORT,'{QUOTA_MESSAGE}'); END;
+
+        -- Separate triggers also cover stores with existing per-share triggers.
+        -- Only sum the per-share counters when the total limit is configured.
+        CREATE TRIGGER IF NOT EXISTS quota_total_ops_v1 BEFORE INSERT ON ops
+        WHEN length(NEW.envelope) > (SELECT max_bytes - (SELECT coalesce(sum(bytes),0) FROM share_usage_v1)
+          FROM quotas_v1 WHERE share='{TOTAL_SHARE}')
+        BEGIN SELECT RAISE(ABORT,'{QUOTA_MESSAGE}'); END;
+        CREATE TRIGGER IF NOT EXISTS quota_total_live_v1 BEFORE INSERT ON live_ops_v1
+        WHEN length(NEW.data) > (SELECT max_bytes - (SELECT coalesce(sum(bytes),0) FROM share_usage_v1)
+          FROM quotas_v1 WHERE share='{TOTAL_SHARE}')
         BEGIN SELECT RAISE(ABORT,'{QUOTA_MESSAGE}'); END;
 
         CREATE TRIGGER IF NOT EXISTS usage_ops_insert_v1 AFTER INSERT ON ops BEGIN
@@ -149,6 +162,9 @@ pub struct QuotaConfig {
     /// Bytes allowed for every share without its own entry; `null` means unlimited.
     #[serde(default)]
     pub default: Option<u64>,
+    /// Combined payload budget across all shares, including overrides.
+    #[serde(default)]
+    pub total: Option<u64>,
     /// Per-share overrides, keyed by the 32-character share ID.
     #[serde(default)]
     pub shares: BTreeMap<String, u64>,
@@ -174,6 +190,9 @@ impl QuotaConfig {
         if let Some(limit) = config.default {
             anyhow::ensure!(i64::try_from(limit).is_ok(), "default quota is too large");
         }
+        if let Some(limit) = config.total {
+            anyhow::ensure!(i64::try_from(limit).is_ok(), "total quota is too large");
+        }
         Ok(config)
     }
 }
@@ -189,6 +208,9 @@ pub fn apply_quotas(db: &Connection, config: &QuotaConfig) -> rusqlite::Result<(
         .collect();
     if let Some(limit) = config.default {
         wanted.insert(DEFAULT_SHARE, limit as i64);
+    }
+    if let Some(limit) = config.total {
+        wanted.insert(TOTAL_SHARE, limit as i64);
     }
     let existing: Vec<String> = tx
         .prepare("SELECT share FROM quotas_v1")?
@@ -219,9 +241,13 @@ pub fn quota_for(db: &Connection, share: &str) -> rusqlite::Result<Option<i64>> 
 
 /// The default quota, if one is configured.
 pub fn default_quota(db: &Connection) -> rusqlite::Result<Option<i64>> {
+    exact_quota(db, DEFAULT_SHARE)
+}
+
+pub(super) fn exact_quota(db: &Connection, key: &str) -> rusqlite::Result<Option<i64>> {
     db.query_row(
         "SELECT max_bytes FROM quotas_v1 WHERE share=?1",
-        [DEFAULT_SHARE],
+        [key],
         |r| r.get(0),
     )
     .optional()

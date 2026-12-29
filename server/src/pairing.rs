@@ -39,16 +39,22 @@ pub fn initialize(db: &Connection) -> rusqlite::Result<()> {
         ))?;
     }
     db.execute_batch(
-        "CREATE TRIGGER IF NOT EXISTS audit_pairing_create_v1 AFTER INSERT ON private_pairings BEGIN
-          INSERT INTO audit_v1 VALUES(unixepoch(),'pairing.create',NULL,NEW.share,200);
+        "SAVEPOINT pairing_audit;
+        DROP TRIGGER IF EXISTS audit_pairing_create_v2;
+        DROP TRIGGER IF EXISTS audit_pairing_claim_v2;
+        DROP TRIGGER IF EXISTS audit_pairing_create_v1;
+        DROP TRIGGER IF EXISTS audit_pairing_claim_v1;
+        CREATE TRIGGER audit_pairing_create_v1 AFTER INSERT ON private_pairings BEGIN
+          INSERT INTO audit_v1 VALUES(unixepoch(),'pairing.create',substr(NEW.parent,1,16),NEW.share,200);
         END;
-        CREATE TRIGGER IF NOT EXISTS audit_pairing_claim_v1 AFTER UPDATE OF expires ON private_pairings
+        CREATE TRIGGER audit_pairing_claim_v1 AFTER UPDATE OF expires ON private_pairings
         WHEN NEW.expires IS NULL AND OLD.expires IS NOT NULL BEGIN
-          INSERT INTO audit_v1 VALUES(unixepoch(),'pairing.claim',NULL,NEW.share,200);
+          INSERT INTO audit_v1 VALUES(unixepoch(),'pairing.claim',substr(NEW.device,1,16),NEW.share,200);
         END;
         CREATE TRIGGER IF NOT EXISTS audit_pairing_remove_v1 AFTER DELETE ON private_pairings BEGIN
           INSERT INTO audit_v1 VALUES(unixepoch(),'pairing.remove',NULL,OLD.share,200);
-        END;",
+        END;
+        RELEASE pairing_audit;",
     )
 }
 

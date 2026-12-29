@@ -362,9 +362,11 @@ def main():
                             method="PUT")[0] == 204
                 assert call(url, f"/v1/shares/{private}/next/start", device)[0] == 200
             assert sql(db, "SELECT COUNT(*) FROM private_pairings WHERE expires IS NULL") == [(2,)]
-            assert [a for (a,) in sql(db, "SELECT action FROM audit_v1 WHERE action LIKE 'pairing.%'"
-                                          " ORDER BY rowid")][-4:] == \
-                ["pairing.create", "pairing.claim", "pairing.create", "pairing.claim"]
+            events = sql(db, "SELECT action,actor FROM audit_v1 WHERE action LIKE 'pairing.%'"
+                             " ORDER BY rowid")
+            assert events[-4:] == [
+                ("pairing.create", digest(writer)[:16]), ("pairing.claim", digest(phone)[:16]),
+                ("pairing.create", digest(writer)[:16]), ("pairing.claim", digest(tablet)[:16])]
             admin("access", "revoke", "--grants", grants, "--share", private,
                   "--token-hash", digest(phone)[:12], "--apply", ok=False)  # needs --db
             out = admin("access", "revoke", "--grants", grants, "--db", db, "--share", private,

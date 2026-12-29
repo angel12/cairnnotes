@@ -22,9 +22,9 @@ disaster recovery for `cairn-server`. Code: `server/src/operations.rs` (+ `opera
 | `GET /healthz` | internal, unauthenticated (Caddy blocks external access) | `200 ok` when the database answers and `grants.json` parses, else `503 unavailable`. Reveals nothing else. |
 | `GET /metrics` | monitor token | Prometheus text format (`version=0.0.4`). |
 | `GET /ops/v1/status` | monitor token | JSON: request/error/denial/quota counters, latency quantile buckets, storage totals, largest 20 shares with quota use, audit size. |
-| `GET /ops/v1/audit?limit=N&share=ID` | monitor token | Newest audit rows first. `limit` 1–1000 (default 100); `share` is a share ID or `*` (quota defaults). |
+| `GET /ops/v1/audit?limit=N&share=ID` | monitor token | Newest audit rows first. `limit` 1–1000 (default 100); `share` is a share ID, `*` (quota defaults) or `total` (combined quota). |
 
-Administrators can open **Monitoring** in the web console to view HTTP request totals, errors, per-share usage and the 50 latest audit events. HTTP counters include socket upgrades and exclude individual WebSocket messages. Compose passes both environment variables through. For a quota file at `deploy/config/quotas.json`, use `CAIRN_QUOTAS=/run/cairn/quotas.json`.
+Administrators can open **Monitoring** in the web console to view HTTP request totals, errors, combined payload usage and limit, per-share usage and the 50 latest audit events. HTTP counters include socket upgrades and exclude individual WebSocket messages. Compose passes both environment variables through. For a quota file at `deploy/config/quotas.json`, use `CAIRN_QUOTAS=/run/cairn/quotas.json`.
 
 The three token-protected endpoints are **off** unless `CAIRN_METRICS_TOKEN` is set (at least 32 characters; use
 `openssl rand -hex 32`). Then send `Authorization: Bearer <token>`; anything else gets 401,
@@ -54,6 +54,7 @@ scrape_configs:
   `cairn_audit_dropped_total` (denials not audited because the audit queue was full).
 * `cairn_storage_payload_bytes`, `cairn_database_file_bytes` (the database file plus its
   `-wal` file, which the server folds in when it stops; a rollback journal is not counted),
+  `cairn_database_wal_bytes`, `cairn_quota_total_bytes` (if configured),
   `cairn_shares_with_data`, `cairn_shares_near_quota` (≥90%), `cairn_shares_over_quota`,
   `cairn_quota_default_bytes`, `cairn_audit_rows`, `cairn_up`, `cairn_uptime_seconds`.
 
@@ -67,6 +68,19 @@ Each of `p50_le`, `p95_le` and `p99_le` is a number for a finite bucket,
 Suggested alerts: `cairn_up == 0` or `/healthz` failing; `rate(cairn_http_requests_total{class="5xx"}[5m]) > 0`;
 `cairn_shares_near_quota > 0`; `histogram_quantile(0.95, …) > 0.5`; a sudden rise in
 `cairn_http_denied_total` (revoked or stolen device).
+
+For a combined limit, alert on
+`cairn_storage_payload_bytes >= 0.9 * cairn_quota_total_bytes`.
+This also fires for a zero-byte limit. With no combined limit the quota gauge
+is absent. The per-share pressure counters only evaluate individual limits.
+
+Track the WAL separately with `storage.wal_bytes` in the status API or
+`cairn_database_wal_bytes`. The combined database size already includes it.
+A long reader such as an online backup can keep WAL pages in use. SQLite can
+reuse the file after a checkpoint, so its length alone does not measure
+uncommitted work. Check disk space and long-running readers if it keeps growing.
+On a filesystem without WAL support, the server logs a warning and backups
+can delay writes.
 
 ## Storage quotas
 
@@ -82,18 +96,32 @@ budget immediately.
 Configure with a JSON file named by `CAIRN_QUOTAS`, applied atomically at startup:
 
 ```json
-{ "default": 1073741824, "shares": { "0123456789abcdef0123456789abcdef": 10737418240 } }
+{ "total": 21474836480, "default": 1073741824, "shares": { "0123456789abcdef0123456789abcdef": 10737418240 } }
 ```
 
+* `total` (optional) limits the combined payload bytes of **all** shares, including
+  those with overrides. Both limits apply. In the example the server can hold
+  20 GiB of payloads, with 1 GiB per ordinary share and 10 GiB for the named share.
+  Omit `total` for no combined limit. A rejected batch commits no frames.
+  Leave disk space for SQLite pages, WAL, metadata and backups. Allow enough
+  payload headroom for checkpoints before pruning earlier revisions.
+* Monitor `cairn_storage_payload_bytes` against `cairn_quota_total_bytes` (present
+  when configured). The status API reports `total_quota_bytes` or null.
 * `default` (optional) applies to every share without its own entry; omit for unlimited.
-  There is **no default quota**: without `CAIRN_QUOTAS` (or with no `default`) every share
-  is unlimited, and any editor — including an invited folder editor — can grow the database
+  With no stored limits and no quota file, every share is unlimited. Any editor,
+  including an invited folder editor, can grow the database
   by up to 1 MiB per request until the disk fills. Set a `default` on any server whose
   editors you do not fully trust.
 * The file **replaces** all stored quotas. Without `CAIRN_QUOTAS` the stored quotas are
   kept, so restarts and restores do not silently lift them.
 * Lowering a quota below current use keeps existing data; only further growth is refused
-  (`cairn_shares_over_quota`).
+  (`cairn_shares_over_quota` counts individual shares). Live checkpoints that
+  replace a room with an equal or smaller payload can still commit. A new
+  snapshot upload needs room for the new parts before it can prune old data.
+* Before downgrading to a release that predates `total`, save the quota file
+  and remove that field from the older server’s configuration. Older servers
+  reject the field and applying their quota file clears the combined limit.
+  Reapply the saved file on upgrade.
 * A refused write returns **507 Insufficient Storage** and is audited as
   `http.<route>.put` with status 507. Clients keep the operation queued and retry later.
   Disk-full errors also map to 507; busy/locked databases to 503.
@@ -107,8 +135,13 @@ send never evict the record of what members and administrators did. `GET /ops/v1
 `cairn_audit_rows` and the console show both tables merged, newest first. Rows come from:
 
 * Triggers: `checkpoint.create`, `live.room.prune`, `live.room.retire`, `member.add`,
-  `member.role`, `member.remove`, `pairing.create`, `pairing.claim`, `pairing.remove`,
+  `member.role`, `member.remove`, `pairing.remove`,
   `quota.set`, `quota.clear` (actor empty).
+* New `pairing.create` events identify the issuing grant and `pairing.claim`
+  identifies the device on first use. Match the 16-character hash prefix in
+  `actor` with the start of `hash` from `admin access list --json`. The default
+  table shows only the first 12 characters. Older events keep their empty actor.
+  A removal may be automatic, so it has no attributed actor.
 * The request middleware: every 401, 403 and 507, as `http.<route>.<method>`, except a 401
   from `/v1/account`, which the console records within [its limits](identity.md#tokens). `actor` is
   the first 16 hex digits of the bearer token's SHA-256 — match it against the

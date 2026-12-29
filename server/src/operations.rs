@@ -195,6 +195,8 @@ pub fn dashboard(db: &Connection) -> anyhow::Result<Value> {
         "requests": metrics::requests(),
         "errors": metrics::errors(),
         "quota_bytes": default_quota(db)?,
+        "total_quota_bytes": schema::exact_quota(db, schema::TOTAL_SHARE)?,
+        "payload_bytes": db.query_row("SELECT coalesce(sum(bytes),0) FROM share_usage_v1", [], |r| r.get::<_, i64>(0))?,
         "audit": recent_audit(db, DASHBOARD_AUDIT, None)?,
     }))
 }
@@ -267,13 +269,13 @@ impl Ops {
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     }
 
-    fn file_bytes(&self) -> u64 {
-        let wal = PathBuf::from(format!("{}-wal", self.path.display()));
-        [&self.path, &wal]
-            .iter()
-            .filter_map(|p| std::fs::metadata(p).ok())
-            .map(|m| m.len())
-            .sum()
+    /// Report the WAL separately as well as in the existing combined gauge.
+    fn file_bytes(&self) -> (u64, u64) {
+        let mut wal = self.path.as_os_str().to_owned();
+        wal.push("-wal");
+        let wal_bytes = std::fs::metadata(wal).map_or(0, |m| m.len());
+        let main_bytes = std::fs::metadata(&self.path).map_or(0, |m| m.len());
+        (main_bytes + wal_bytes, wal_bytes)
     }
 }
 
@@ -285,6 +287,7 @@ struct Storage {
     over_quota: i64,
     audit_rows: i64,
     default_quota: Option<i64>,
+    total_quota: Option<i64>,
 }
 
 fn storage(db: &Connection) -> rusqlite::Result<Storage> {
@@ -309,6 +312,7 @@ fn storage(db: &Connection) -> rusqlite::Result<Storage> {
             |r| r.get(0),
         )?,
         default_quota: default_quota(db)?,
+        total_quota: schema::exact_quota(db, schema::TOTAL_SHARE)?,
     })
 }
 
@@ -319,7 +323,7 @@ async fn prometheus(State(ops): State<Arc<Ops>>, headers: HeaderMap) -> Response
     let result = ops
         .with_db(|ops, db| Ok((storage(db)?, ops.file_bytes(), ops.started.elapsed())))
         .await;
-    let Ok((s, file_bytes, uptime)) = result else {
+    let Ok((s, (file_bytes, wal_bytes), uptime)) = result else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let mut out = String::new();
@@ -340,6 +344,11 @@ async fn prometheus(State(ops): State<Arc<Ops>>, headers: HeaderMap) -> Response
             "cairn_database_file_bytes",
             "Database and WAL file size.",
             file_bytes as f64,
+        ),
+        (
+            "cairn_database_wal_bytes",
+            "Length of the SQLite write-ahead log in bytes.",
+            wal_bytes as f64,
         ),
         (
             "cairn_shares_with_data",
@@ -369,6 +378,13 @@ async fn prometheus(State(ops): State<Arc<Ops>>, headers: HeaderMap) -> Response
             limit as f64,
         ));
     }
+    if let Some(limit) = s.total_quota {
+        gauges.push((
+            "cairn_quota_total_bytes",
+            "Combined payload quota across all shares.",
+            limit as f64,
+        ));
+    }
     for (name, help, value) in gauges {
         out.push_str(&format!(
             "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}\n"
@@ -388,6 +404,7 @@ async fn status(State(ops): State<Arc<Ops>>, headers: HeaderMap) -> Response {
     let result = ops
         .with_db(|ops, db| {
             let s = storage(db)?;
+            let (file_bytes, wal_bytes) = ops.file_bytes();
             let shares: Vec<Value> = db
                 .prepare("SELECT share, bytes FROM share_usage_v1 ORDER BY bytes DESC LIMIT ?1")?
                 .query_map([STATUS_SHARES], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
@@ -414,13 +431,15 @@ async fn status(State(ops): State<Arc<Ops>>, headers: HeaderMap) -> Response {
                 "latency_seconds": metrics::latency(),
                 "storage": {
                     "payload_bytes": s.bytes,
-                    "database_file_bytes": ops.file_bytes(),
+                    "database_file_bytes": file_bytes,
+                    "wal_bytes": wal_bytes,
                     "shares_with_data": s.shares,
                     "shares_near_quota": s.near_quota,
                     "shares_over_quota": s.over_quota,
                     "largest_shares": shares,
                 },
                 "quota_bytes": s.default_quota,
+                "total_quota_bytes": s.total_quota,
                 "audit_rows": s.audit_rows,
             }))
         })
@@ -447,7 +466,7 @@ async fn audit_tail(
     let share = query.get("share").cloned();
     if share
         .as_deref()
-        .is_some_and(|s| s != DEFAULT_SHARE && !crate::valid_id(s))
+        .is_some_and(|s| s != DEFAULT_SHARE && s != schema::TOTAL_SHARE && !crate::valid_id(s))
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
