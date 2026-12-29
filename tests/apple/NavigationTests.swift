@@ -25,7 +25,7 @@ final class NavigationTests: XCTestCase {
     XCTAssertTrue(index.search("task:x").isEmpty)
     for invalid in [
       "Lake OR", "/Lake shore/", "[region:/west/]", "(unclosed", "[region", "unknown:term",
-      "/regex/", "is:missing",
+      "/regex/", "/Lake OR Forest/", "is:missing",
     ] {
       XCTAssertNotNil(index.searchPage(invalid).issue, invalid)
     }
@@ -81,7 +81,9 @@ final class NavigationTests: XCTestCase {
       index.wikiMarkup(trip, from: "Ref.md", fragment: nil), "[[/Trip (2024).md|Trip (2024)]]")
     index.addNote("Trip%20Plan.md", body: "")
     let percent = try XCTUnwrap(index.quickResults("Trip%20Plan").first)
-    XCTAssertNotNil(index.wikiMarkup(percent, from: "Ref.md", fragment: "Map"))
+    XCTAssertEqual(
+      index.wikiMarkup(percent, from: "Ref.md", fragment: "Map"),
+      "[Trip%20Plan](</Trip%2520Plan.md#Map>)")
   }
 
   func testMovePreviewSeparatesManualReferencesWithoutWriting() throws {

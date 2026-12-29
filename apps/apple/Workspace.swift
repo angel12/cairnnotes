@@ -589,6 +589,7 @@ enum VaultAction: String, Identifiable {
       selection = result.documents.first
     }
     trail.reconcile(selection)
+    if before != selection { anchor = trail.current?.fragment }
     revision = UUID()
     syncIndexRevision = UUID()
   }
@@ -708,6 +709,7 @@ enum VaultAction: String, Identifiable {
         }
       }
       trail.reconcile(selection)
+      if selected != selection { anchor = trail.current?.fragment }
     case .notes(let updated, let contentChanged):
       index = updated
       if !contentChanged { return }
@@ -1340,6 +1342,12 @@ struct VaultSheet: View {
           if reviewing { ProgressView("Checking links…") }
           if let plan {
             Section {
+              if !plan.changes.isEmpty && plan.to.contains(where: { "%#[]|".contains($0) }) {
+                Label(
+                  "Obsidian may not follow rewritten wikilinks to this name. Review the files below or choose a name without %, #, brackets or pipes.",
+                  systemImage: "exclamationmark.triangle"
+                ).foregroundStyle(.orange)
+              }
               if !manual.isEmpty {
                 Label(
                   "Review manually · these references will not be updated",

@@ -100,7 +100,7 @@ indirect enum NoteQuery {
           }
           if token.hasPrefix("/") && token.count > 1
             && (token.hasSuffix("/")
-              || tokens[i...].prefix(while: { !$0.contains(":") && $0 != "OR" }).contains(where: {
+              || tokens[i...].prefix(while: { !$0.contains(":") }).contains(where: {
                 $0.hasSuffix("/")
               }))
           {

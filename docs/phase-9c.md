@@ -38,6 +38,6 @@ Back and Forward are per window. Workspaces can bookmark a visited heading or bl
 
 ## Review a move
 
-Check the move sheet before applying. The automatic preview includes resolved block links and relative attachment links when moving a note. A separate list flags potential property links, reference definitions and Canvas file cards for manual review. These hints are conservative and can include namesakes and examples. They do not rewrite YAML, reference definitions or Canvas JSON. Standalone binary attachment moves remain external. Cancel leaves the files unchanged.
+Check the move sheet before applying. The automatic preview includes resolved block links and relative attachment links when moving a note. A separate list flags potential property links, reference definitions and Canvas file cards for manual review. These hints are conservative and can include namesakes and examples. They can miss HTML entity spellings. Obsidian may treat encoded wikilink characters literally after a rename, so review the warning before moving to a name containing percent signs, brackets, pipes or #. They do not rewrite YAML, reference definitions or Canvas JSON. Standalone binary attachment moves remain external. Cancel leaves the files unchanged.
 
 Automated checks cover the Rust index, Apple editor models and file operations. Touch interaction, physical keyboards and VoiceOver still need device checks.
