@@ -46,6 +46,33 @@ final class IndexUpdateTests: XCTestCase {
     XCTAssertEqual(index.sharedNoteNames.count, 2)
   }
 
+  func testSavedLinksFollowNewNamesAndAssetPrecedence() throws {
+    let disk = try temporaryVault()
+    let original = Data("[[Old]] [[Old]] [[Keep]]".utf8)
+    try disk.create("Ref.md", data: original)
+    var index = try VaultIndex(disk)
+    let edited = "[[Keep]] [[Keep#Here]] [next](New%20Name.MD#Here) ![[map.png]]"
+    try disk.file("Ref.md").replace(Data(edited.utf8), expecting: original)
+    index.saved(path: "Ref.md", body: edited)
+    try assertMatchesRebuild(index, disk)
+
+    for path in ["Old.md", "Keep.md", "New Name.md", "map.png.md"] {
+      try disk.create(path)
+      index.addNote(path, body: "")
+    }
+    XCTAssertEqual(index.backlinks("Old.md"), [])
+    for path in ["Keep.md", "New Name.md", "map.png.md"] {
+      XCTAssertEqual(index.backlinks(path), ["Ref.md"])
+    }
+    try assertMatchesRebuild(index, disk)
+
+    try disk.create("map.png")
+    index.addAsset("map.png")
+    XCTAssertEqual(index.backlinks("map.png.md"), [])
+    XCTAssertEqual(index.backlinks("map.png"), ["Ref.md"])
+    try assertMatchesRebuild(index, disk)
+  }
+
   func testCreatedFoldersMatchRebuild() throws {
     let disk = try temporaryVault()
     try seed(disk)
@@ -157,15 +184,142 @@ final class IndexUpdateTests: XCTestCase {
     XCTAssertEqual(library.searchedQuery, "")
   }
 
+  func testInventoryRecognizesLocalCreationsAndRacingEdits() throws {
+    let disk = try temporaryVault()
+    var index = try VaultIndex(disk)
+    try disk.folder("Assets")
+    index.addFolder("Assets")
+    try disk.create("Assets/image.png")
+    index.addAsset("Assets/image.png")
+    try disk.create("Deep/New.md")
+    index.addNote("Deep/New.md", body: "")
+    try disk.file("Deep/New.md").replace(Data("![[image.png]]".utf8), expecting: Data())
+    guard case .notes(let updated, true) = try index.changes(in: disk) else {
+      return XCTFail("Known creations should only require reading the new note")
+    }
+    try assertMatchesRebuild(updated, disk)
+    guard case .unchanged = try updated.changes(in: disk) else { return XCTFail("Stale inventory") }
+    try disk.create("External.md")
+    guard case .rebuild = try index.changes(in: disk) else { return XCTFail("Missed external creation") }
+  }
+
+  @MainActor func testRecoveredTemplateAndRemovedTrashEntry() throws {
+    let disk = try temporaryVault()
+    try disk.create("Gone.md")
+    try disk.trash("Gone.md")
+    let library = Library()
+    library.index = try VaultIndex(disk)
+    let entry = try XCTUnwrap(library.index.trash.first)
+    let path = "Templates/Day recovered.md"
+    try disk.create(path)
+    library.addRecoveredNote(path, body: "")
+    XCTAssertEqual(library.templates, [path])
+    try FileManager.default.removeItem(at: disk.root.appending(path: ".trash/Cairn/" + entry.id))
+    guard case .notes(let updated, false) = try library.index.changes(in: disk)
+    else { return XCTFail("Expected a metadata-only refresh") }
+    XCTAssertTrue(updated.trash.isEmpty)
+  }
+
+  func testExistingNoteRespelledDuringLocalCreation() throws {
+    let disk = try temporaryVault()
+    try disk.create("Café.md")
+    var index = try VaultIndex(disk)
+    try disk.create("Local.md")
+    index.addNote("Local.md", body: "")
+    var current = try VaultIndex.inventory(disk.root)
+    XCTAssertEqual(index.changedPaths(in: current), ["Local.md"])
+    // Model a normalization-preserving volume even on hosts that normalize
+    // names. Preserve the original stamp so only the spelling can detect it.
+    let old = try XCTUnwrap(current.keys.first { $0 == "Café.md" })
+    let renamed = old.utf8.elementsEqual("Café.md".utf8) ? "Cafe\u{301}.md" : "Café.md"
+    let stamp = current.removeValue(forKey: old)
+    current[renamed] = stamp
+    XCTAssertNil(index.changedPaths(in: current))
+  }
+
+  @MainActor func testRebuildAdoptsStoredFilenameSpelling() async throws {
+    let disk = try temporaryVault()
+    try disk.create("Café.md")
+    let library = Library()
+    library.root = disk.root
+    library.index = try VaultIndex(disk)
+    let actual = try XCTUnwrap(library.index.paths.first)
+    let prior = actual.utf8.elementsEqual("Café.md".utf8) ? "Cafe\u{301}.md" : "Café.md"
+    library.navigate(prior)
+    library.reference = prior
+    let editor = library.editorRevision
+    try disk.create("External.md")
+    try await library.refreshExternalChanges(disk)
+    for path in [library.selection, library.tabs.first, library.reference] {
+      XCTAssertTrue(try XCTUnwrap(path).utf8.elementsEqual(actual.utf8))
+    }
+    XCTAssertNotEqual(library.editorRevision, editor)
+  }
+
+  func testBatchedReadsKeepFailuresOrderedAndResolveAcrossBatches() throws {
+    let disk = try temporaryVault()
+    let broken = ["000.md", "063.md", "064.md", "127.md"]
+    for n in 0..<129 {
+      let path = String(format: "%03d.md", n)
+      let bytes = broken.contains(path) ? Data([0xff]) : Data("[[128]]".utf8)
+      try disk.create(path, data: bytes)
+    }
+    let index = try VaultIndex(disk)
+    XCTAssertEqual(index.warnings, broken.map { "Unavailable or non-UTF-8 note · " + $0 })
+    XCTAssertEqual(index.backlinks("128.md").count, 124)
+    XCTAssertEqual(index.text["128.md"], "[[128]]")
+  }
+
   func testLargeVaultSearchAndUpdates() throws {
     let disk = try temporaryVault()
     let words = "granite basalt cairn ridge saddle col tarn scree moraine summit "
-    for i in 0..<5_000 {
-      let body = "# Note \(i)\n" + String(repeating: words, count: 12) + "[[Note \((i + 1) % 5_000)]] #tag\(i % 50)\n"
-      try disk.create("Folder \(i % 40)/Note \(i).md", data: Data(body.utf8))
+    let setting = ProcessInfo.processInfo.environment["CAIRN_INDEX_BENCHMARK"]
+    let count = ["1000": 1_000, "10000": 10_000, "50000": 50_000][setting ?? ""] ?? 5_000
+    let hubLink = setting == nil ? "" : " [[Hub]]"
+    for i in 0..<count {
+      let body = "# Note \(i)\n" + String(repeating: words, count: 12)
+        + "[[Note \((i + 1) % count)]]\(hubLink) #tag\(i % 50)\n"
+      try autoreleasepool {
+        try disk.create("Folder \(i % 40)/Note \(i).md", data: Data(body.utf8))
+      }
     }
+    if setting != nil {
+      try autoreleasepool {
+        let start = ContinuousClock.now
+        let first = try VaultIndex(disk)
+        print("8B count", count, "first", start.duration(to: .now))
+        XCTAssertEqual(first.paths.count, count)
+      }
+    }
+    let start = ContinuousClock.now
     var index = try VaultIndex(disk)
-    XCTAssertEqual(index.search("moraine").count, 5_000)
+    if setting != nil {
+      print("8B reopen", start.duration(to: .now))
+      for i in 0..<5 {
+        var copy = index
+        let search = ContinuousClock.now
+        let results = copy.search("moraine")
+        let asset = ContinuousClock.now
+        copy.addAsset("Folder 1/Image-\(i).png")
+        let note = ContinuousClock.now
+        copy.addNote("Folder 1/Added-\(i).md", body: "[[Note 1]]")
+        let save = ContinuousClock.now
+        for n in 0..<100 { copy.saved(path: "Folder 1/Note 1.md", body: "[[Hub]] edit \(n)") }
+        let end = ContinuousClock.now
+        print("8B search", search.duration(to: asset), "asset", asset.duration(to: note),
+          "note", note.duration(to: save), "100 edits", save.duration(to: end))
+        XCTAssertEqual(results.count, count)
+        XCTAssertEqual(copy.paths.count, count + 1)
+      }
+      let hub = ContinuousClock.now
+      index.addNote("Hub.md", body: "")
+      print("8B hub", hub.duration(to: .now))
+      XCTAssertEqual(index.backlinks("Hub.md").count, count)
+      var usage = rusage()
+      XCTAssertEqual(getrusage(RUSAGE_SELF, &usage), 0)
+      print("8B peak MiB", Double(usage.ru_maxrss) / 1_048_576)
+    }
+    XCTAssertEqual(index.search("moraine").count, count)
     let path = "Folder 1/Created.md"
     try disk.createNote(path, template: "", stamp: NoteStamp())
     index.addNote(path, body: try XCTUnwrap(String(data: disk.file(path).read(), encoding: .utf8)))

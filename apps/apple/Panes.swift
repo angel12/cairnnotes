@@ -155,7 +155,8 @@ struct NotePanes: View {
           .frame(maxWidth: .infinity, maxHeight: .infinity)
           if let reference = library.reference {
             Divider()
-            ReferencePane(library: library, path: reference).id(reference)
+            // A Unicode-only rename can change the file URL while String equality stays true.
+            ReferencePane(library: library, path: reference).id(Data(reference.utf8))
               .frame(maxWidth: .infinity, maxHeight: .infinity)
           }
         }

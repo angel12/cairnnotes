@@ -120,7 +120,12 @@ enum VaultAction: String, Identifiable {
       let query = self.search
       let revision = self.indexRevision
       let snapshot = self.index
-      let results = await Task.detached(priority: .userInitiated) { snapshot.search(query) }.value
+      let worker = Task.detached(priority: .userInitiated) { snapshot.search(query) }
+      let results = await withTaskCancellationHandler {
+        await worker.value
+      } onCancel: {
+        worker.cancel()
+      }
       guard !Task.isCancelled, self.search == query, self.indexRevision == revision else { return }
       self.searchResults = results
       self.searchedQuery = query
@@ -662,16 +667,35 @@ enum VaultAction: String, Identifiable {
       let documents = Set(result.documents)
       index = result
       templates = capture.templates(in: index.paths)
-      tabs.removeAll { !documents.contains($0) }
-      if let reference, !documents.contains(reference) { self.reference = nil }
-      if let selected, !documents.contains(selected) { selection = result.documents.first }
-    case .notes(let current, let updates):
-      index.refresh(current, notes: updates)
-      if updates.isEmpty { return }
+      // Swift considers canonically equivalent names equal, even when the
+      // filesystem requires the exact spelling returned by the new scan.
+      func storedPath(_ path: String) -> String? {
+        documents.firstIndex(of: path).map { documents[$0] }
+      }
+      tabs = tabs.compactMap(storedPath)
+      reference = reference.flatMap(storedPath)
+      if let selected {
+        if let stored = storedPath(selected) {
+          if !stored.utf8.elementsEqual(selected.utf8) {
+            editorRevision = UUID()
+            selection = stored
+          }
+        } else {
+          selection = result.documents.first
+        }
+      }
+    case .notes(let updated, let contentChanged):
+      index = updated
+      if !contentChanged { return }
     }
     revision = UUID()
     syncGeneration = UUID()
     syncIndexRevision = UUID()
+  }
+
+  func addRecoveredNote(_ path: String, body: String) {
+    index.addNote(path, body: body)
+    templates = capture.templates(in: index.paths)
   }
 
   func saved(path: String, body: String) {
