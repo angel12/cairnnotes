@@ -16,6 +16,8 @@ enum EditorMode: String {
 /// Presentation changes attributes only. Native selection, undo, copy and save
 /// continue to address the exact same UTF-16 source buffer in either mode.
 @MainActor final class MarkdownPresentation {
+  var match: NSRange?
+  private var paintedMatch: NSRange?
   var folds = Set<NSRange>()
   private var paintedFolds = Set<NSRange>()
   private var markers: [NSRange] = []
@@ -47,11 +49,14 @@ enum EditorMode: String {
     let source = storage.string
     let edited = previous?.utf8.elementsEqual(source.utf8) != true
     if edited { folds.removeAll() }
+    if let match, NSMaxRange(match) > storage.length { self.match = nil }
+    let oldMatch = paintedMatch
+    let matchChanged = oldMatch != match
     if let selection { folds = folds.filter { !$0.covers(selection) } }
     let foldingChanged = folds != paintedFolds
-    let changed = mode != newMode || edited || foldingChanged
-    let lines = activeLines(source, selection: selection)
-    guard changed || active != lines else { return }
+    let changed = mode != newMode || edited || foldingChanged || (matchChanged && oldMatch != nil)
+    let lines = activeLines(source, selection: match ?? selection)
+    guard changed || matchChanged || active != lines else { return }
     rendering = true
     defer { rendering = false }
     let old = active
@@ -59,6 +64,10 @@ enum EditorMode: String {
     storage.beginEditing()
     defer { storage.endEditing() }
     defer {
+      paintedMatch = match
+      if let match {
+        storage.addAttribute(.backgroundColor, value: EditorColor.systemOrange.withAlphaComponent(0.5), range: match)
+      }
       paintedFolds = folds
       if !folds.isEmpty {
         let collapsed = NSMutableParagraphStyle()
@@ -83,7 +92,11 @@ enum EditorMode: String {
       let next = !edited && mode == newMode ? spans : (newMode == .formatted ? markdownSpans(source: source) : [])
       repaint = NSRange(location: 0, length: storage.length)
       if !foldingChanged, mode == newMode, let previous {
-        repaint = changedLines(from: previous, to: source, next: next)
+        if !edited, let oldMatch {
+          repaint = oldMatch
+        } else if oldMatch == nil {
+          repaint = changedLines(from: previous, to: source, next: next)
+        }
       }
       spans = next
       previous = source

@@ -47,6 +47,7 @@ import SwiftUI
       let selection = view.isFirstResponder ? view.selectedRange : nil
       view.accessibilityLabel = mode.label
     #endif
+    if presentation.match != liveSelection { presentation.match = nil }
     // Coalesce rapid input on large notes. Only styling waits, never the text binding.
     if presentation.folds.isEmpty && storage.length > 32_000 && mode == .formatted
       && presentation.hasPendingEdit(storage.string)
@@ -108,7 +109,8 @@ import SwiftUI
       func textView(
         _ textView: NSTextView, shouldChangeTextIn range: NSRange, replacementString: String?
       ) -> Bool {
-        !session.expandFolds(at: range)
+        !session.expandFolds(at: range) || textView.undoManager?.isUndoing == true
+          || textView.undoManager?.isRedoing == true
       }
       func textDidChange(_ notification: Notification) {
         guard let view = notification.object as? NSTextView else { return }
@@ -186,7 +188,8 @@ import SwiftUI
       func textView(
         _ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String
       ) -> Bool {
-        !session.expandFolds(at: range)
+        !session.expandFolds(at: range) || textView.undoManager?.isUndoing == true
+          || textView.undoManager?.isRedoing == true
       }
       func textViewDidChange(_ view: UITextView) {
         // Uncommitted input-method text is not the user's text yet; it is staged on commit.

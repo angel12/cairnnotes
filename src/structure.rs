@@ -20,8 +20,13 @@ pub(crate) fn comments(source: &str) -> Vec<Range<usize>> {
     for (event, range) in Parser::new_ext(source, options()).into_offset_iter() {
         match event {
             Event::Start(Tag::MetadataBlock(_) | Tag::CodeBlock(_)) => literal_end = range.end,
-            Event::Text(_) if range.start >= literal_end => {
+            Event::Text(_) | Event::Html(_) if range.start >= literal_end => {
+                let html = matches!(event, Event::Html(_));
                 for (i, _) in source[range.clone()].match_indices("%%") {
+                    // A block of HTML can swallow a closing marker on its own line.
+                    if html && opening.is_none() {
+                        break;
+                    }
                     let at = range.start + i;
                     if source.as_bytes()[..at]
                         .iter()
@@ -59,7 +64,7 @@ pub(crate) fn mask<'a>(source: &'a str, ranges: &[Range<usize>]) -> Cow<'a, str>
                 *b = b' ';
             }
         }
-        // An inline comment at column zero must not turn the rest of its
+        // An inline comment after a list or quote prefix must not turn the rest of its
         // line into an indented code block. Keep a literal sentinel there.
         if !source[r.end..]
             .trim_start_matches([' ', '\t'])
@@ -69,9 +74,7 @@ pub(crate) fn mask<'a>(source: &'a str, ranges: &[Range<usize>]) -> Cow<'a, str>
             let line = source[r.clone()]
                 .rfind('\n')
                 .map_or(r.start, |i| r.start + i + 1);
-            if line == 0 || source.as_bytes()[line - 1] == b'\n' {
-                bytes[line] = b'%';
-            }
+            bytes[line] = b'%';
         }
     }
     Cow::Owned(String::from_utf8(bytes).expect("only complete characters replaced"))

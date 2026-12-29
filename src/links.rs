@@ -108,9 +108,13 @@ fn parse_note(source: &str, collect_search: bool) -> NoteIndex {
                 if let Some(parent) = open.last_mut() {
                     parent.text_end = parent.text_end.max(link.range.end);
                 }
-                let i = comments.partition_point(|r| r.end <= link.range.start);
-                if comments.get(i).is_none_or(|r| r.start >= link.range.end) {
-                    found.extend(locate(source, link));
+                // A comment in the label leaves the visible destination editable.
+                if let Some(found_link) = locate(&masked, link) {
+                    let dest = &found_link.destination;
+                    let i = comments.partition_point(|r| r.end <= dest.start);
+                    if comments.get(i).is_none_or(|r| r.start >= dest.end) {
+                        found.push(found_link);
+                    }
                 }
             }
             _ => {}

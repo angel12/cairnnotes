@@ -224,6 +224,7 @@ struct NoteView: View {
       else { return }
       self.original = Data(text.utf8)
       if library.incomingNote?.path == path { library.incomingNote = nil }
+      footnoteReturn = nil
       bodyText = text
       links = library.index.links[path] ?? []
       recount()
@@ -846,6 +847,7 @@ struct NoteView: View {
 
   func update(_ value: String) {
     guard let original else { return }
+    footnoteReturn = nil
     bodyText = value
     syncFailed = false
     recount(after: .milliseconds(400))
@@ -865,6 +867,7 @@ struct NoteView: View {
             pendingIndexRevision = UUID()
             return
           }
+          footnoteReturn = nil
           bodyText = merged
           recount()
         }
@@ -927,6 +930,7 @@ struct NoteView: View {
         try drafts.adopt(draft, disk: disk)
       }
       original = data
+      footnoteReturn = nil
       bodyText = body
       if draft != nil, body.utf8.elementsEqual(data) { library.saved(path: path, body: text) }
       loadRevision += 1
@@ -1013,6 +1017,7 @@ struct NoteView: View {
       syncPending = false
       syncFailed = false
       self.original = data
+      footnoteReturn = nil
       bodyText = String(decoding: data, as: UTF8.self)
       loadRevision += 1
       library.saved(path: path, body: bodyText)

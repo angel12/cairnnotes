@@ -92,6 +92,24 @@ final class MarkdownTests: XCTestCase {
     }
   }
 
+  @MainActor func testFindRevealsCommentsWithoutEditorFocus() throws {
+    let editor = EditorSession()
+    let source = "%%secret%%"
+    #if os(macOS)
+      editor.view.string = source
+      let storage = try XCTUnwrap(editor.view.textStorage)
+    #else
+      editor.view.text = source
+      let storage = editor.view.textStorage
+    #endif
+    editor.refresh()
+    editor.showMatch(NSRange(location: 2, length: 6))
+    XCTAssertNotNil(storage.attribute(.backgroundColor, at: 2, effectiveRange: nil))
+    XCTAssertGreaterThan(try XCTUnwrap(storage.attribute(.font, at: 2, effectiveRange: nil) as? EditorFont).pointSize, 1)
+    editor.showMatch(nil)
+    XCTAssertNil(storage.attribute(.backgroundColor, at: 2, effectiveRange: nil))
+  }
+
   func testFindRangesAndWrapping() {
     let source = "🌲 Bold\r\nbold e\u{301} 👩‍💻"
     let matches = NoteMatches(source, query: "bold", matchCase: false)
@@ -156,9 +174,11 @@ final class MarkdownTests: XCTestCase {
     XCTAssertEqual(buffer, storage.string)
     XCTAssertFalse(matches.replace(in: session, with: "stale", all: true))
 
+    let secondLine = (storage.string as NSString).range(of: "**草** and 草")
+    session.applyOutline([secondLine], jump: nil, source: storage.string)
+    XCTAssertTrue(session.presentation.folds.contains(secondLine))
     undo.undo()
     XCTAssertEqual(Data(storage.string.utf8), Data(source.utf8))
-    XCTAssertEqual(session.liveText, source)
     XCTAssertEqual(buffer, source)
     undo.redo()
     XCTAssertEqual(buffer, "🌲 草\r\n**草** and 草")

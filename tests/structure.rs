@@ -52,3 +52,22 @@ fn comments_skip_code_and_preserve_offsets() {
         assert_eq!(reading_source(literal), literal);
     }
 }
+
+#[test]
+fn visible_links_around_comments() {
+    for prefix in ["  ", "- ", "1. ", "> "] {
+        let index = index_note(&format!("{prefix}%%note%% [[Yes]] #ok"));
+        assert_eq!(index.links[0].target, "Yes");
+        assert_eq!(index.inline_tags, ["ok"]);
+    }
+    let s = "[Read %%🌲%% this](Target.md) [[No%%hidden%%]]";
+    let links = index_note(s).links;
+    assert_eq!(links.len(), 1);
+    assert_eq!(
+        links[0].destination,
+        s[..s.find("Target").unwrap()].encode_utf16().count() as u64
+    );
+    let html = "%%\n<div>draft</div>\n%%\n\nVisible [[Link]]\n\n%% later %%";
+    assert_eq!(reading_source(html).trim(), "Visible [[Link]]");
+    assert_eq!(index_note(html).links[0].target, "Link");
+}

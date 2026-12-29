@@ -4,8 +4,8 @@ See [Editing and navigation](../README.md#editing-and-navigation) for controls a
 
 ## Source and navigation
 
-- Literal find works on the unsaved Markdown buffer. Replacements require the same source bytes and a committed selection. Replace All makes one native edit from the first through the last match. This includes text inside folds and comments.
-- The outline uses the parser’s UTF-16 offsets for top-level ATX and setext headings and multiline list items. Duplicate labels have independent positions. Folds are local text attributes. A selection reveals the enclosing folds. Source changes, including incoming edits, invalidate folds. Neither folds nor the return position are saved in the vault.
+- Literal find works on the unsaved Markdown buffer. Replacements require the same source bytes and a committed selection. Find waits for input method composition to finish. Replace All makes one native edit from the first through the last match. This includes text inside folds and comments.
+- The outline uses the parser’s UTF-16 offsets for top-level ATX and setext headings and multiline list items. Duplicate labels have independent outline positions. Links to a duplicated heading use its first occurrence. Folds are local text attributes. A selection reveals the enclosing folds. Source changes, including incoming edits, invalidate folds. Neither folds nor the return position are saved in the vault.
 - Footnote navigation supports named and numbered Markdown definitions. Repeated references share a definition. The note menu returns to the last reference followed in Formatted mode. Inline footnotes and footnote renumbering remain outside this release.
 - Paired unescaped percent markers in ordinary Markdown text delimit comments. Code and YAML markers stay literal. Unpaired markers stay visible. Reading preserves line breaks. Formatted mode can leave vertical space for hidden lines.
 
@@ -17,7 +17,7 @@ Cairn deliberately omits commented links, tags and task markers from derived lis
 
 ## Performance sample
 
-One Mac Debug test used native text storage and repeated a 248-byte section with one heading and one match. Times are milliseconds. Peak memory is the running test process high-water mark in MiB. The edit includes synchronous formatting. The sample excludes keyboard delivery and screen drawing.
+A temporary Mac Debug test run on 29 December 2026 used native text storage and repeated a 248-byte section with one heading and one match. Times are milliseconds. Peak memory is the running test process high-water mark in MiB. The edit includes synchronous formatting. The sample excludes keyboard delivery and screen drawing.
 
 | Bytes | Insert and format | Find | Build outline | Fold first section | Peak MiB |
 | ---: | ---: | ---: | ---: | ---: | ---: |

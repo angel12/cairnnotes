@@ -73,6 +73,22 @@ struct NoteMatches: Sendable {
   }
 }
 
+// Swift String equality treats canonically equivalent spellings as equal,
+// even when a replacement changed the native UTF-16 ranges.
+private struct FindSource: Equatable {
+  let text: String
+  static func == (lhs: Self, rhs: Self) -> Bool { lhs.text.utf8.elementsEqual(rhs.text.utf8) }
+}
+
+extension EditorSession {
+  func showMatch(_ range: NSRange?) {
+    if let range { reveal(range) }
+    presentation.match = range
+    refresh()
+    if let range { view.scrollRangeToVisible(range) }
+  }
+}
+
 struct NoteFindBar: View {
   let editor: EditorSession
   let text: String
@@ -96,7 +112,7 @@ struct NoteFindBar: View {
       let i = matches.index(from: editor.liveSelection, backwards: backwards)
     else { return }
     current = i
-    editor.reveal(matches.ranges[i])
+    editor.showMatch(matches.ranges[i])
   }
 
   private func replace(all: Bool) {
@@ -115,6 +131,7 @@ struct NoteFindBar: View {
 
   private func refresh(select: Bool) {
     scan?.cancel()
+    editor.showMatch(nil)
     matches = nil
     current = nil
     guard !query.isEmpty, !editor.liveComposing else { return }
@@ -130,7 +147,7 @@ struct NoteFindBar: View {
           from: NSRange(location: selection.location, length: 0), backwards: false)
       else { return }
       current = i
-      editor.reveal(found.ranges[i])
+      editor.showMatch(found.ranges[i])
     }
   }
 
@@ -189,12 +206,12 @@ struct NoteFindBar: View {
     ) {
       Button("OK") {}
     }
-    .onDisappear { scan?.cancel() }
+    .onDisappear { scan?.cancel(); editor.showMatch(nil) }
     .onChange(of: request, initial: true) { focused = true }
     .onChange(of: query) { refresh(select: true) }
     .onChange(of: matchCase) { refresh(select: true) }
-    .onChange(of: text) { _, value in
-      if !scannedText.utf8.elementsEqual(value.utf8) { refresh(select: false) }
+    .onChange(of: FindSource(text: text)) { _, value in
+      if !scannedText.utf8.elementsEqual(value.text.utf8) { refresh(select: false) }
     }
   }
 }
