@@ -781,6 +781,8 @@ struct NoteView: View {
     guard !busy, !syncPending, original != nil else { return }
     status = "Adding image…"
     let revision = library.editorRevision
+    let snapshot = editor.liveText
+    let selection = editor.liveSelection
     Task { [disk, path, root] in
       do {
         // Converting and writing a large image must not block typing (#121).
@@ -794,7 +796,9 @@ struct NoteView: View {
         guard library.root == root else { return }
         library.index.addAsset(
           ((path as NSString).deletingLastPathComponent as NSString).appendingPathComponent(name))
-        guard library.insertPastedImage(embed, at: path, revision: revision) else {
+        guard library.insertPastedImage(
+          embed, at: path, revision: revision, snapshot: snapshot, selection: selection)
+        else {
           status = "Image saved as " + name
           return
         }
@@ -1011,12 +1015,16 @@ extension View {
 extension Library {
   // An image can finish writing after a tab round trip. The original editor
   // may be detached, or selection may have changed ahead of SwiftUI's views.
-  func insertPastedImage(_ embed: String, at path: String, revision: UUID) -> Bool {
+  func insertPastedImage(
+    _ embed: String, at path: String, revision: UUID, snapshot: String, selection range: NSRange
+  ) -> Bool {
     guard let root, selection == path, editorRevision == revision, !locked,
       let composer, composer.noteURL == root.appending(path: path),
-      composer.view.isEditable, !composer.liveComposing
+      composer.view.isEditable, !composer.liveComposing,
+      composer.liveText.utf8.elementsEqual(snapshot.utf8),
+      Range(range, in: snapshot) != nil
     else { return false }
-    composer.insert(embed)
+    composer.insert(embed, at: range)
     return true
   }
 }

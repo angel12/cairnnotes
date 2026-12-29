@@ -25,20 +25,29 @@ final class NativeTests: XCTestCase {
       library.composer = editor
       return editor
     }
+    let body = "---\ntags: []\n---\n# Heading\n"
+    let caret = NSRange(location: body.utf16.count, length: 0)
+    func complete(_ token: UUID) -> Bool {
+      library.insertPastedImage(embed, at: path, revision: token, snapshot: body, selection: caret)
+    }
     let detached = show(path)
+    XCTAssertTrue(detached.applyLiveText(body))
     let other = show("B.md")
-    XCTAssertFalse(library.insertPastedImage(embed, at: path, revision: revision))
+    XCTAssertTrue(other.applyLiveText(body))
+    XCTAssertFalse(complete(revision))
     library.navigate(path)
-    XCTAssertFalse(library.insertPastedImage(embed, at: path, revision: revision))
+    XCTAssertFalse(complete(revision))
     let reopened = show(path)
-    XCTAssertFalse(library.insertPastedImage(embed, at: path, revision: UUID()))
+    XCTAssertFalse(complete(revision))
+    XCTAssertTrue(reopened.applyLiveText(body, selection: NSRange(location: 0, length: 3)))
+    XCTAssertFalse(complete(UUID()))
     reopened.view.isEditable = false
-    XCTAssertFalse(library.insertPastedImage(embed, at: path, revision: revision))
+    XCTAssertFalse(complete(revision))
     reopened.view.isEditable = true
-    XCTAssertTrue(library.insertPastedImage(embed, at: path, revision: revision))
-    XCTAssertEqual(reopened.liveText, embed)
-    XCTAssertEqual(detached.liveText, "")
-    XCTAssertEqual(other.liveText, "")
+    XCTAssertTrue(complete(revision))
+    XCTAssertEqual(reopened.liveText, body + embed)
+    XCTAssertEqual(detached.liveText, body)
+    XCTAssertEqual(other.liveText, body)
   }
 
   @MainActor func testFirstWordSurvivesStaleRedraw() async throws {

@@ -264,7 +264,7 @@ private struct ReadingContent: View {
     }
   }
   private func prose(_ value: String) -> some View {
-    let line = ReadingLine(value, index: index, path: path, includeNotes: true)
+    let line = ReadingLine(value, index: index, path: path)
     return Text(line.text).environment(
       \.openURL,
       OpenURLAction { url in
@@ -354,19 +354,19 @@ struct ReadingLine {
     }
     let raw = value as NSString
     var cursor = 0
-    if includeNotes || value.lowercased().contains(".cairnink") {
-      // Images finish parsing before their enclosing link. Give a resolved
-      // outer link first choice of the range, including an embedded drawing.
-      for link in noteLinks(source: value).sorted(by: { $0.start < $1.start }) {
+    var source = ""
+    var labels: [(marker: String, title: AttributedString)] = []
+    if includeNotes || value.contains("[![") || value.lowercased().contains(".cairnink") {
+      for link in noteLinks(source: value) {
         guard let target = index.target(link, from: path),
-          VaultIndex.isInk(target) || (includeNotes && !link.embed && index.text[target] != nil),
-          let url = URL(string: "cairn-reading://drawing/\(link.start)")
+          VaultIndex.isInk(target) || (!link.embed && index.text[target] != nil),
+          let url = URL(string: "cairn-reading://drawing/\(UUID().uuidString)")
         else { continue }
         let range = NSRange(location: Int(link.start), length: Int(link.length))
         guard range.location >= cursor, NSMaxRange(range) <= raw.length else { continue }
-        text += inline(
-          raw.substring(with: NSRange(location: cursor, length: range.location - cursor)))
         let markup = String(raw.substring(with: range).dropFirst(link.embed ? 1 : 0))
+        guard includeNotes || VaultIndex.isInk(target) || markup.hasPrefix("[![") else { continue }
+        source += raw.substring(with: NSRange(location: cursor, length: range.location - cursor))
         let label: String
         if link.wiki {
           label = String(
@@ -380,11 +380,25 @@ struct ReadingLine {
         }
         var title = AttributedString(label.isEmpty ? target : label)
         title.link = url
-        text += title
+        let marker = UUID().uuidString
+        labels.append((marker, title))
+        source += marker
         drawings[url] = (target, link.fragment)
         cursor = NSMaxRange(range)
       }
     }
-    text += inline(raw.substring(from: cursor))
+    // Parse the whole line so emphasis can span a navigable label.
+    source += raw.substring(from: cursor)
+    let parsed = inline(source)
+    var start = parsed.startIndex
+    for (marker, title) in labels {
+      guard let range = parsed[start...].range(of: marker) else { continue }
+      text += parsed[start..<range.lowerBound]
+      var styled = title
+      styled.inlinePresentationIntent = parsed[range].inlinePresentationIntent
+      text += styled
+      start = range.upperBound
+    }
+    text += parsed[start...]
   }
 }

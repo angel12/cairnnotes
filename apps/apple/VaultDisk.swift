@@ -128,8 +128,13 @@ struct VaultDisk: Sendable {
         }
       } else if !last && createParents {
         if checkFolderCase {
-          let entries = try fm.contentsOfDirectory(atPath: file.deletingLastPathComponent().path)
-          if let other = entries.first(where: { $0 != name && $0.caseInsensitiveCompare(name) == .orderedSame }) {
+          let parent = file.deletingLastPathComponent()
+          let entries = try fm.contentsOfDirectory(atPath: parent.path)
+          if let other = entries.first(where: {
+            $0 != name && $0.caseInsensitiveCompare(name) == .orderedSame
+              && (try? fm.attributesOfItem(atPath: parent.appending(path: $0).path)[.type] as? FileAttributeType)
+                == .typeDirectory
+          }) {
             throw VaultIssue("Use “" + other + "” instead of “" + name + "” in the note path.")
           }
         }
