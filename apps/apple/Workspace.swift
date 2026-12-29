@@ -330,9 +330,20 @@ enum VaultAction: String, Identifiable {
   func didInstallSync(_ url: URL, folder: String, preview: SyncPreview, applied: SyncPlan) {
     // Conflict choices keep the preview target. Restoring a revision creates a new one.
     let prefix = folder.isEmpty ? "" : folder + "/"
-    let moves = applied.target == preview.plan.target
-      ? Dictionary(uniqueKeysWithValues: preview.moves.map { (prefix + $0.key, prefix + $0.value) })
-      : [:]
+    var moves: [String: String] = [:]
+    if applied.target == preview.plan.target {
+      for (source, destination) in preview.moves {
+        let from = prefix + source
+        let to = prefix + destination
+        // An outgoing rename was already on disk at preview. A later local move
+        // can restore or reuse its old name before the upload finishes.
+        if applied.local[source] == nil {
+          guard !FileManager.default.fileExists(atPath: url.appending(path: from).path),
+            FileManager.default.fileExists(atPath: url.appending(path: to).path) else { continue }
+        }
+        moves[from] = to
+      }
+    }
     if !moves.isEmpty { CaptureSettings.moved(moves, root: url) }
     if let id = try? SyncIdentity.account(url) { Self.publishMoves(moves, account: id) }
   }

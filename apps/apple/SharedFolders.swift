@@ -271,6 +271,7 @@ extension Library {
             // Finder renames may already be on disk when we publish them.
             let refresh = result == .installed || (result == .noLocalWrites && !preview.moves.isEmpty)
             if refresh {
+              if result == .noLocalWrites { await reservation.acquire() }
               if let rename, root == vault, selection == rename.from {
                 renamedNote = rename
               }

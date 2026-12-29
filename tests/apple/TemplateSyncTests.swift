@@ -113,6 +113,38 @@ final class TemplateSyncTests: XCTestCase {
     }
   }
 
+  @MainActor func testLateUploadCannotMoveAReusedName() async throws {
+    let disk = try vault()
+    let original = "Forms/Day.md"
+    let destination = "Forms/Week.md"
+    let bytes = Data("week".utf8)
+    try disk.create("A.md")
+    try disk.create(destination, data: bytes)
+    let version = UUID()
+    let upload = SyncPlan(
+      parent: nil, target: version, local: ["Week.md": bytes],
+      result: [SyncRevision(fileID: UUID(), path: "Week.md", bytes: bytes)], changes: [], warnings: [])
+    let preview = SyncPreview(
+      plan: upload, history: [], queued: 0, notices: [], access: .editor, needsBaseline: false,
+      liveSafe: true, moves: ["Day.md": "Week.md"])
+    // Another note takes the old name, then the destination is removed (rename back).
+    try disk.create(original, data: Data("day".utf8))
+    try CaptureSettings(templateFolder: "Forms", dailyTemplate: original).save(disk.root)
+    let reader = Library()
+    reader.open(disk.root, select: original)
+    for _ in 0..<500 where reader.loading { try await Task.sleep(for: .milliseconds(10)) }
+    reader.reference = original
+    for removeDestination in [false, true] {
+      if removeDestination { try FileManager.default.removeItem(at: disk.file(destination).url) }
+      reader.didInstallSync(disk.root, folder: "Forms", preview: preview, applied: upload)
+      try await reader.refreshExternalChanges(disk)
+      XCTAssertEqual(reader.selection, original)
+      XCTAssertEqual(reader.reference, original)
+      XCTAssertEqual(reader.tabs, [original])
+      XCTAssertEqual(CaptureSettings.load(disk.root).dailyTemplate, original)
+    }
+  }
+
   func testDailyTemplateFollowsMoveWithoutSavedLayouts() throws {
     let disk = try vault()
     var settings = CaptureSettings(dailyFolder: "Log", dailyTemplate: "Templates/Day.md")
