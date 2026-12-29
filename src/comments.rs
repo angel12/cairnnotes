@@ -12,8 +12,8 @@ fn prose(source: &str) -> Cow<'_, str> {
     }
     static HTML: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r#"(?is)<!--.*?(?:-->|\z)|<!\[CDATA\[.*?(?:\]\]>|\z)|<\?.*?(?:\?>|\z)"#,
-            r#"|</?([a-z][a-z0-9:-]*)(?:\s+(?:[^"'<>]|"[^"]*"|'[^']*')*)?/?>"#
+            r#"(?s)<!--.*?(?:-->|\z)|<!\[CDATA\[.*?(?:\]\]>|\z)|<\?.*?(?:\?>|\z)"#,
+            r#"|</?([a-zA-Z][a-zA-Z0-9:-]*)(?:[ \t\n\r\x0c]+(?:[^"'<>]|"[^"]*"|'[^']*')*)?/?>"#
         ))
         .unwrap()
     });
@@ -21,17 +21,26 @@ fn prose(source: &str) -> Cow<'_, str> {
     // and angle-bracket link destinations do not count.
     let mut bytes = source.as_bytes().to_vec();
     let mut hide = |range: Range<usize>| {
+        // Preserve indentation and quote prefixes across blank lines so
+        // the next Markdown pass keeps the surrounding list or quote.
+        let mut prefix = false;
         for byte in &mut bytes[range] {
-            if !matches!(*byte, b'\r' | b'\n') {
-                *byte = b'x';
+            match *byte {
+                b'\r' | b'\n' => prefix = true,
+                b' ' | b'\t' | b'>' if prefix => {}
+                _ => {
+                    prefix = false;
+                    *byte = b'x';
+                }
             }
         }
     };
     const RAW: [&str; 4] = ["script", "style", "pre", "textarea"];
     // Raw text has only one meaningful token: its own end tag. In
     // particular, a string containing "<style>" is still script text.
-    static CLOSE: LazyLock<[Regex; 4]> =
-        LazyLock::new(|| RAW.map(|name| Regex::new(&format!(r"(?i)</{name}\s*>")).unwrap()));
+    static CLOSE: LazyLock<[Regex; 4]> = LazyLock::new(|| {
+        RAW.map(|name| Regex::new(&format!(r"(?i-u:</{name}[ \t\n\r\x0c]*>)")).unwrap())
+    });
     let mut inline: Option<(usize, usize)> = None;
     // Inside a raw block Markdown may classify the closing tag as code.
     // Scan the source directly, advancing each iterator only forwards.
