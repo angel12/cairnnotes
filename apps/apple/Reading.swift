@@ -356,7 +356,7 @@ struct ReadingLine {
     var cursor = 0
     var source = ""
     var labels: [(marker: String, title: AttributedString)] = []
-    if includeNotes || value.contains("[![") || value.lowercased().contains(".cairnink") {
+    if includeNotes || value.contains("![") || value.lowercased().contains(".cairnink") {
       for link in noteLinks(source: value) {
         guard let target = index.target(link, from: path),
           VaultIndex.isInk(target) || (!link.embed && index.text[target] != nil),
@@ -365,7 +365,7 @@ struct ReadingLine {
         let range = NSRange(location: Int(link.start), length: Int(link.length))
         guard range.location >= cursor, NSMaxRange(range) <= raw.length else { continue }
         let markup = String(raw.substring(with: range).dropFirst(link.embed ? 1 : 0))
-        guard includeNotes || VaultIndex.isInk(target) || markup.hasPrefix("[![") else { continue }
+        guard includeNotes || VaultIndex.isInk(target) || (!link.wiki && !link.embed && markup.contains("![")) else { continue }
         source += raw.substring(with: NSRange(location: cursor, length: range.location - cursor))
         let label: String
         if link.wiki {
@@ -389,6 +389,19 @@ struct ReadingLine {
     }
     // Parse the whole line so emphasis can span a navigable label.
     source += raw.substring(from: cursor)
+    // The code and math fallbacks consume a whole fragment. Keep them
+    // local to their side of a link, as in the original drawing renderer.
+    if source.contains("$") || source.contains("`") {
+      var rest = source[...]
+      for (marker, title) in labels {
+        guard let range = rest.range(of: marker) else { continue }
+        text += inline(String(rest[..<range.lowerBound]))
+        text += title
+        rest = rest[range.upperBound...]
+      }
+      text += inline(String(rest))
+      return
+    }
     let parsed = inline(source)
     var start = parsed.startIndex
     for (marker, title) in labels {
