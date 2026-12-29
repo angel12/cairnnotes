@@ -83,6 +83,36 @@ final class TemplateSyncTests: XCTestCase {
     XCTAssertEqual(library.templates, [])
   }
 
+  @MainActor func testLocalRenameReachesOtherWindowBeforeUpload() async throws {
+    let disk = try vault()
+    try disk.create("A.md")
+    try disk.create("Day.md")
+    let writer = Library()
+    let reader = Library()
+    for window in [writer, reader] {
+      window.open(disk.root, select: "Day.md")
+      for _ in 0..<500 where window.loading { try await Task.sleep(for: .milliseconds(10)) }
+      XCTAssertEqual(window.selection, "Day.md")
+      window.reference = "Day.md"
+    }
+    let account = try SyncIdentity.account(disk.root)
+    Library.pollingVaults.insert(account)
+    defer { Library.pollingVaults.remove(account) }
+    let plan = try writer.index.plan(from: "Day.md", to: "Week.md")
+    writer.perform(moving: plan) { vault in
+      try vault.move(plan)
+      return plan.to
+    }
+    for _ in 0..<500 where writer.busy || writer.loading { try await Task.sleep(for: .milliseconds(10)) }
+    reader.open(disk.root, select: reader.selection)
+    for _ in 0..<500 where reader.loading { try await Task.sleep(for: .milliseconds(10)) }
+    for window in [writer, reader] {
+      XCTAssertEqual(window.selection, plan.to)
+      XCTAssertEqual(window.reference, plan.to)
+      XCTAssertEqual(window.tabs, [plan.to])
+    }
+  }
+
   func testDailyTemplateFollowsMoveWithoutSavedLayouts() throws {
     let disk = try vault()
     var settings = CaptureSettings(dailyFolder: "Log", dailyTemplate: "Templates/Day.md")

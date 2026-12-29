@@ -334,11 +334,13 @@ enum VaultAction: String, Identifiable {
       ? Dictionary(uniqueKeysWithValues: preview.moves.map { (prefix + $0.key, prefix + $0.value) })
       : [:]
     if !moves.isEmpty { CaptureSettings.moved(moves, root: url) }
-    if let id = try? SyncIdentity.account(url) {
-      let installed = InstalledSnapshot(moves: moves)
-      Self.currentInstall(id).next = installed
-      Self.installs[id] = installed
-    }
+    if let id = try? SyncIdentity.account(url) { Self.publishMoves(moves, account: id) }
+  }
+
+  private static func publishMoves(_ moves: [String: String], account: String) {
+    let installed = InstalledSnapshot(moves: moves)
+    currentInstall(account).next = installed
+    installs[account] = installed
   }
 
   func needsSyncReload(_ id: String) -> Bool { indexedInstall !== Self.installs[id] }
@@ -495,7 +497,7 @@ enum VaultAction: String, Identifiable {
       try VaultIndex(VaultDisk(root: vault), recoverDrafts: false)
     }.value
     guard canSync(vault), selection == before, generation == syncGeneration, revision == priorRevision,
-      install === Self.installs[account] else { return }
+      !VaultReservation.isHeld(account), install === Self.installs[account] else { return }
     let previous = indexedInstall
     func follow(_ path: String) -> String { install.follow(path, from: previous) }
     let documents = Set(result.documents)
@@ -595,7 +597,7 @@ enum VaultAction: String, Identifiable {
       try snapshot.changes(in: disk)
     }.value
     func stillCurrent() -> Bool {
-      !Self.pollingVaults.contains(account) && !needsSyncReload(account)
+      !Self.pollingVaults.contains(account) && !VaultReservation.isHeld(account) && !needsSyncReload(account)
         && canSync(disk.root) && generation == syncGeneration && before == indexRevision
         && selected == selection && composer?.liveComposing != true
     }
@@ -678,14 +680,23 @@ enum VaultAction: String, Identifiable {
     busy = true
     Task {
       do {
+        // Other windows must see the local move before an outgoing sync can report it.
+        let account = plan == nil ? nil : try? SyncIdentity.account(root)
+        let reservation = account.map { VaultReservation($0) }
+        await reservation?.acquire()
+        defer { reservation?.release() }
         let next = try await Task.detached(priority: .userInitiated) {
           try work(VaultDisk(root: root))
         }.value
         busy = false
         action = nil
         if let plan {
-          tabs = tabs.map { $0 == plan.from ? plan.to : $0 }
-          if reference == plan.from { reference = plan.to }
+          if let account {
+            Self.publishMoves([plan.from: plan.to], account: account)
+          } else {
+            tabs = tabs.map { $0 == plan.from ? plan.to : $0 }
+            if reference == plan.from { reference = plan.to }
+          }
           WorkspaceSettings.moved(plan, root: root)
         }
         syncGeneration = UUID()

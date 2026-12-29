@@ -427,6 +427,8 @@ struct SyncPreview: Sendable {
 
   init(_ account: String) { self.account = account }
 
+  static func isHeld(_ account: String) -> Bool { queues[account] != nil }
+
   func acquire() async {
     if Self.queues[account] == nil {
       Self.queues[account] = []
