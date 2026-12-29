@@ -3,7 +3,9 @@
 ## Server upgrade · 2026-12-29
 
 Upgraded the internal server from `0da3d68` to `ffc3e3a`. No new quota was enabled.
-Both versions started on an isolated database copy with matching grants.
+On an isolated copy with matching grants, the new server migrated the
+database. The previous binary then opened that same migrated copy and
+passed its health check. This rehearsal did not include post-upgrade writes.
 Pre-upgrade and post-upgrade backups passed SQLite integrity checks.
 All snapshot operations, live edits and claimed private pairings matched.
 One expired, unclaimed code was removed. An earlier rehearsal with empty
@@ -12,7 +14,7 @@ grants pruned every pairing on a disposable copy. Follow the
 
 Trusted internal HTTPS served the dashboard with setup closed. Unauthenticated
 sync and WebSocket requests returned 401 and a dummy bearer returned 403.
-Monitoring reported no restarts, application errors or proxy 5xx responses.
+Two spot checks within four minutes of startup reported no restarts, application errors or proxy 5xx responses.
 These checks do not establish authenticated sync or recovery after host loss.
 
 ## Repeatable release checks
@@ -32,7 +34,8 @@ claimed before backup replayed the same bytes after restore. Two offline
 clients changed the same word. In both reconnect orders they converged on
 the first writer's note and a recovered copy of the other version.
 
-Both Mac-to-simulator runs passed, including the fresh viewer restore in
+Clients built from `ffc3e3a` ran on macOS 27.2.1 and the iPhone 18 Pro
+and iPad simulators (both 27.0). Both Mac-to-simulator runs passed, including the fresh viewer restore in
 each direction. Each main run had 249 tests per platform and zero failures.
 The iPhone and iPad simulators each skipped one unsupported dictation test.
 

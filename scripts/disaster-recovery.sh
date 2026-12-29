@@ -75,7 +75,7 @@ drill() {
   local backup=${out#Verified backup: }
   restore "$backup" "$work/restored"
   local log="$work/server.log"
-  # Exercise the restored quotas and keep the copy local even in a service shell.
+  # Keep the quotas stored in the restored database and keep the copy local even in a service shell.
   CAIRN_BIND=127.0.0.1 CAIRN_PORT=0 CAIRN_WEB_ORIGIN="" CAIRN_QUOTAS="" CAIRN_METRICS_TOKEN="" \
     "$SERVER" "$work/restored/cairn.sqlite" "$work/restored/grants.json" >"$log" 2>&1 &
   server_pid=$!

@@ -216,15 +216,20 @@ For a rehearsal, use a disposable database copy and its matching backup grants
 on a host isolated from clients. Empty grants can prune all private pairings.
 For production, keep the **current authorized grants** at
 `deploy/config/grants.json` (mode 0600, owner UID 10001). Preserve the backup
-grants separately for verification.
+grants separately for verification. Check the current file **before starting
+Cairn**. The first health probe can prune pairings whose issuing grants are
+missing, even while ingress is blocked.
 
-First stop the server, so no backup is still running. Then pin every newer backup by
+With ingress blocked, stop Cairn and wait for running backups to finish. Pin newer backups by
 creating an empty file beside it with `.pin` added to its name. They can hold the only
 copy of live-room edits that the restore rolls back, and pruning cannot tell once those
-rooms are compacted again. In Compose:
+rooms are compacted again. With the bundled Compose configuration, stop the
+HTTPS proxy first. For an external proxy, disable the Cairn route instead
+and omit the `https` service commands.
 
 ```sh
 backup=cairn-20261215T070000Z.sqlite
+$compose stop https &&
 $compose stop cairn && $compose run --rm --no-deps --entrypoint sh cairn -ec "
   for f in /backups/cairn-*.sqlite; do
     if ! [ \"\${f%Z*}\" \\< /backups/${backup%Z*} ]; then touch \"\$f.pin\"; fi
@@ -236,6 +241,7 @@ This also pins the restored backup and any other from the same second. Continue 
 printed `pinned`. Then restore, for a backup in the `backups` volume:
 
 ```sh
+# Confirm deploy/config/grants.json has the current authorized grants first.
 $compose run --rm --no-deps --entrypoint sh cairn -ec "
   cairn-server admin backup verify /backups/$backup
   aside=/data/replaced-\$(date -u +%Y%m%dT%H%M%SZ)
@@ -260,9 +266,12 @@ into a host directory owned by UID 10001 (`sudo install -d -m 700 -o 10001 resto
 `docker compose stop` sends SIGTERM; the server finishes open requests and exits (see
 `init: true` in the Compose file). Moving a leftover journal together with its database
 keeps the pair usable, and keeps it from being applied to the restored file. Quotas and
-the audit log travel with the database. Check claimed pairings, `/healthz`,
-`/ops/v1/status` (when enabled) and a controlled client sync before removing
-the preserved original.
+the audit log travel with the database. Confirm server health with
+`$compose exec -T cairn cairn-server --healthcheck` and check claimed devices
+and permissions. After reconciling access, restrict ingress to a test device
+at the firewall or proxy, then run `$compose start https` or re-enable the
+external route. Verify a controlled sync before lifting the restriction.
+Keep the preserved original until the recovery is confirmed.
 
 On a native install, `scripts/disaster-recovery.sh restore` does the copying with a
 built server (`CAIRN_SERVER`, else `target/debug/cairn-server`, else `cairn-server` on

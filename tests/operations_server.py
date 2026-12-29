@@ -234,13 +234,17 @@ def run(root):
     assert oct(restored.stat().st_mode & 0o777) == "0o700"
     assert oct((restored / "cairn.sqlite").stat().st_mode & 0o777) == "0o600"
     shutil.copy(restored / "cairn.sqlite", root / "db")
-    shutil.copy(restored / "grants.json", root / "grants")
+    # The large share rotated its grant after backup. Keep current grants
+    # while restoring the older database, including the small share's pairing.
+    current = secrets.token_hex(32)
+    (root / "grants").write_text(json.dumps([grant(small, token, True), grant(large, current, True)]))
     with serve(root, CAIRN_METRICS_TOKEN=monitor) as url:
         assert call(url, "/healthz")[0] == 200
-        assert {small: replay(url, small, token), large: replay(url, large, token2)} == before
+        assert call(url, f"/v1/shares/{large}/next/start", token2)[0] == 403
+        assert {small: replay(url, small, token), large: replay(url, large, current)} == before
         assert replay(url, small, device) == before[small]
         assert op(url, small, token, 600) == 507, "quotas survive a restore"
-        assert op(url, large, token2, 101) == 507, "total quota survives a restore"
+        assert op(url, large, current, 101) == 507, "total quota survives a restore"
 
     # A short, repeatable load run with integrity checks.
     load = subprocess.run([sys.executable, ROOT / "scripts" / "load-test.py", "--shares", "2",
