@@ -17,8 +17,8 @@ fn prose(source: &str) -> Cow<'_, str> {
         ))
         .unwrap()
     });
-    // Only inspect HTML events. A Markdown code example, escaped tag or
-    // angle-bracket link destination must never supply either half of a pair.
+    // Only HTML events can open a raw body. Code examples, escaped tags
+    // and angle-bracket link destinations do not count.
     let mut bytes = source.as_bytes().to_vec();
     let mut hide = |range: Range<usize>| {
         for byte in &mut bytes[range] {
@@ -33,7 +33,11 @@ fn prose(source: &str) -> Cow<'_, str> {
     static CLOSE: LazyLock<[Regex; 4]> =
         LazyLock::new(|| RAW.map(|name| Regex::new(&format!(r"(?i)</{name}\s*>")).unwrap()));
     let mut inline: Option<(usize, usize)> = None;
-    let mut nested: Option<(usize, usize)> = None;
+    // Inside a raw block Markdown may classify the closing tag as code.
+    // Scan the source directly, advancing each iterator only forwards.
+    let mut ends = CLOSE.each_ref().map(|re| re.find_iter(source).peekable());
+    let mut containers = vec![source.len()];
+    let mut masked_until = 0;
     for (event, range) in Parser::new_ext(source, super::structure::options()).into_offset_iter() {
         let block = match event {
             Event::InlineHtml(_) => false,
@@ -41,13 +45,14 @@ fn prose(source: &str) -> Cow<'_, str> {
                 inline = None;
                 true
             }
+            Event::Start(Tag::BlockQuote(_) | Tag::Item) => {
+                inline = None;
+                containers.push(range.end);
+                continue;
+            }
             Event::End(TagEnd::BlockQuote(_) | TagEnd::Item) => {
                 inline = None;
-                // Only the container surrounding the opener bounds it.
-                // Raw text can itself look like a Markdown list or quote.
-                if nested.is_some_and(|(_, from)| range.contains(&from)) {
-                    nested = None;
-                }
+                containers.pop();
                 continue;
             }
             Event::Start(Tag::Emphasis | Tag::Strong | Tag::Link { .. } | Tag::Image { .. }) => {
@@ -60,7 +65,10 @@ fn prose(source: &str) -> Cow<'_, str> {
             _ => continue,
         };
         let raw = &source[range.clone()];
-        let mut cursor = 0;
+        if range.end <= masked_until {
+            continue;
+        }
+        let mut cursor = masked_until.saturating_sub(range.start);
         while let Some(hit) = HTML.captures_at(raw, cursor) {
             let tag = hit.get(0).unwrap();
             let start = range.start + tag.start();
@@ -75,32 +83,38 @@ fn prose(source: &str) -> Cow<'_, str> {
             // Match a pending opener only against an actual closing tag,
             // never a snippet of text in an attribute or a code example.
             if tag.as_str().starts_with("</") {
-                if let Some((open, from)) = nested.or(inline)
+                if let Some((open, from)) = inline
                     && open == kind
                 {
                     hide(from..range.start + cursor);
-                    nested = None;
                     inline = None;
                 }
                 continue;
             }
-            if nested.is_some() || inline.is_some() {
+            if inline.is_some() {
                 continue;
             }
             if !block {
                 inline = Some((kind, start));
-            } else if let Some(close) = CLOSE[kind].find_at(raw, cursor) {
-                hide(range.start + cursor..range.start + close.end());
-                cursor = close.end();
+                continue;
+            }
+            // Nested elements can span blank lines, but cannot extend past
+            // their enclosing Markdown list item or block quote.
+            let limit = if raw[..tag.start()].trim().is_empty() {
+                range.end
             } else {
-                // An unclosed block ends where CommonMark ends it. Only a
-                // nested element needs to look for a later HTML event.
-                hide(range.start + cursor..range.end);
-                if !raw[..tag.start()].trim().is_empty() {
-                    nested = Some((kind, start));
-                }
+                *containers.last().unwrap()
+            };
+            let end = &mut ends[kind];
+            while end.next_if(|m| m.start() < range.start + cursor).is_some() {}
+            masked_until = end
+                .next_if(|m| m.end() <= limit)
+                .map_or(range.end, |m| m.end());
+            hide(range.start + cursor..masked_until);
+            if masked_until >= range.end {
                 break;
             }
+            cursor = masked_until - range.start;
         }
     }
     Cow::Owned(String::from_utf8(bytes).expect("HTML ranges cover complete characters"))

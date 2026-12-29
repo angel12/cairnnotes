@@ -200,6 +200,7 @@ fn html_lookalikes_cannot_swallow_later_comments() {
 #[test]
 fn raw_html_respects_markdown_containers() {
     for source in [
+        "<div>\n<script>\n\nif (a\n> b) { const s = \"%%\"; }\n\n    </script>\n</div>\n\n%%[[Secret]]%% [[Visible]]",
         "<div>\n<script>\n\n/**\n * Doc\n */\nconst s = \"%%\";\n</script>\n</div>\n\n%%[[Secret]]%% [[Visible]]",
         "<div>\n<script>\n\nconst marker = \"%%\";\nconst tag = \"<script>\";\n</script>\n</div>\n\n%%[[Secret]]%% [[Visible]]",
         "<div>\n<script>\nconst css = \"<style>\";\n\nconst s = \"%%\";\n</script>\n</div>\n\n%%[[Secret]]%% [[Visible]]",
