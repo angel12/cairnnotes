@@ -31,7 +31,7 @@ final class EditorControlTests: XCTestCase {
 
   func testComposeCopiesAndRollback() throws {
     let disk = try temporaryVault()
-    let source = "🌲 trail\r\n[[B]]"
+    let source = "🌲\u{2028}trail\r\n[[B]]"
     let second = "Other\n"
     try disk.create("Dir/A.md", data: Data(source.utf8))
     try disk.create("Dir/B.md", data: Data(second.utf8))
@@ -50,6 +50,10 @@ final class EditorControlTests: XCTestCase {
     XCTAssertThrowsError(try disk.file("Dir/Both.md").read())
     XCTAssertEqual(try disk.file("Dir/A.md").read(), Data(source.utf8))
     XCTAssertEqual(try disk.file("Dir/B.md").read(), Data(second.utf8))
+    try FileManager.default.moveItem(
+      at: disk.root.appending(path: "Dir"), to: disk.root.appending(path: "Archive"))
+    XCTAssertThrowsError(try plan.publish(disk, name: "Copy", appending: nil))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: disk.root.appending(path: "Dir").path))
   }
 
   func testCompositionRejectsStaleSourcesAndInterruptedPublication() throws {

@@ -40,14 +40,15 @@ struct NoteComposition: Identifiable, Sendable {
     guard second.first != "\u{feff}",
       second.prefix(while: { !$0.isNewline }).trimmingCharacters(in: .whitespaces) != "---"
     else { throw VaultIssue("Choose a second note without frontmatter.") }
-    let newline = source.first(where: \.isNewline).map(String.init) ?? "\n"
+    let newline =
+      source.first(where: { $0 == "\n" || $0 == "\r\n" || $0 == "\r" }).map(String.init) ?? "\n"
     return source + newline + newline + second
   }
 
   func publish(_ disk: VaultDisk, name: String, appending other: String?) throws -> String {
     let target = try destination(name)
     let output = try output(appending: other)
-    try disk.installNew(target, data: Data(output.utf8), checkFolderCase: true) {
+    try disk.installNew(target, data: Data(output.utf8), createParents: false) {
       let url = try disk.file(target).url
       let entries = try FileManager.default.contentsOfDirectory(
         atPath: url.deletingLastPathComponent().path)
@@ -86,7 +87,7 @@ struct CompositionSheet: View {
           }
           TextField("New note name", text: $name)
           Text(
-            "Creates a copy in the same folder. Original notes stay in place. Links are copied literally. Check headings and relative links before sharing."
+            "Creates a copy in the same folder. Original notes stay in place. Links are copied literally. Reusing a name from another folder can redirect existing links or make them ambiguous."
           )
           .font(.footnote)
         }
