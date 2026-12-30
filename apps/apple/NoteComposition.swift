@@ -21,7 +21,9 @@ struct NoteComposition: Identifiable, Sendable {
 
   func destination(_ name: String) throws -> String {
     let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !title.isEmpty, !title.contains(where: { "/#%[]".contains($0) }),
+    // A combining mark can join a slash into one Swift Character.
+    guard !title.isEmpty, title.unicodeScalars.first != ".",
+      !title.unicodeScalars.contains(where: { "/#%[]\\:<>|?*".unicodeScalars.contains($0) }),
       VaultDisk.acceptsPath(title)
     else { throw VaultIssue("Choose a plain note name.") }
     let leaf = title.lowercased().hasSuffix(".md") ? title : title + ".md"
@@ -52,8 +54,13 @@ struct NoteComposition: Identifiable, Sendable {
       let url = try disk.file(target).url
       let entries = try FileManager.default.contentsOfDirectory(
         atPath: url.deletingLastPathComponent().path)
+      var warnings: [String] = []
+      let targetKey = linkKey(path: target)
+      let leafKey = linkKey(path: url.lastPathComponent)
+      let drafts = disk.drafts(warnings: &warnings)
       guard !disk.hasDraft(target),
-        !entries.contains(where: { linkKey(path: $0) == linkKey(path: url.lastPathComponent) })
+        !drafts.contains(where: { linkKey(path: $0.path) == targetKey }),
+        !entries.contains(where: { linkKey(path: $0) == leafKey })
       else { throw VaultIssue("Choose a name without an existing file or draft.") }
       guard try disk.file(path).read() == Data(source.utf8) else { throw NoteError.changed }
       if let other, let second = siblings[other] {
