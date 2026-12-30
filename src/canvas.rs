@@ -99,6 +99,7 @@ pub struct CanvasWire {
     pub start_side: String,
     pub end_side: String,
     pub arrow: bool,
+    pub color: String,
 }
 #[derive(uniffi::Record, Debug)]
 pub struct CanvasScene {
@@ -315,6 +316,7 @@ fn wire(edge: &Fields) -> Option<CanvasWire> {
         id: edge.get("id")?,
         source: edge.get("fromNode")?,
         target: edge.get("toNode")?,
+        color: edge.lenient("color"),
         label: edge.lenient("label"),
         start_side: edge.lenient("fromSide"),
         end_side: edge.lenient("toSide"),
@@ -348,6 +350,11 @@ pub enum CanvasChange {
         source: String,
         target: String,
         label: String,
+    },
+    StyleEdge {
+        id: String,
+        color: String,
+        arrow: bool,
     },
     Remove {
         id: String,
@@ -601,6 +608,29 @@ pub fn edit_canvas(source: &str, change: CanvasChange) -> Result<String, Failure
             append(&mut splices, &doc, "edges", doc.edges.as_ref(), item);
             Some(id)
         }
+        CanvasChange::StyleEdge { id, color, arrow } => {
+            if !matches!(color.as_str(), "1" | "2" | "3" | "4" | "5" | "6") {
+                return Err(invalid("Choose a Canvas palette color"));
+            }
+            let (i, _) = scene
+                .wires
+                .iter()
+                .find(|(_, wire)| wire.id == id)
+                .ok_or_else(|| invalid("Connection unavailable"))?;
+            let edge = doc.edge_items[*i]
+                .object
+                .as_ref()
+                .ok_or_else(|| invalid("Missing edge"))?;
+            splices.set(
+                doc.source,
+                edge,
+                &[
+                    ("color", json(&color)?),
+                    ("toEnd", json(if arrow { "arrow" } else { "none" })?),
+                ],
+            );
+            Some(id)
+        }
         CanvasChange::Remove { id } => {
             let doomed: Vec<usize> = if let Ok((i, _)) = card(&id) {
                 if let Some(nodes) = &doc.nodes {
@@ -729,7 +759,21 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(inspect_canvas(&linked).unwrap().wires.len(), 1);
+        let linked = linked.replace(r#""joins""#, r#""joins","custom":1.000"#);
+        let linked = edit_canvas(
+            &linked,
+            CanvasChange::StyleEdge {
+                id: "join".into(),
+                color: "4".into(),
+                arrow: false,
+            },
+        )
+        .unwrap();
+        let wires = inspect_canvas(&linked).unwrap().wires;
+        assert_eq!(wires.len(), 1);
+        assert_eq!(wires[0].color, "4");
+        assert!(!wires[0].arrow);
+        assert!(linked.contains(r#""custom":1.000"#));
         let deleted = edit_canvas(&linked, CanvasChange::Remove { id: "a".into() }).unwrap();
         let result = inspect_canvas(&deleted).unwrap();
         assert!(result.wires.is_empty());

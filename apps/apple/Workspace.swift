@@ -70,7 +70,10 @@ enum VaultAction: String, Identifiable {
     func windowAppeared() { Self.windows.add(self) }
   #endif
   @Published var capture = CaptureSettings() {
-    didSet { templates = capture.templates(in: index.paths) }
+    didSet {
+      templates = capture.templates(in: index.paths)
+      if !search.isEmpty { scheduleSearch() }
+    }
   }
   private(set) var templates: [String] = []
   @Published var index = VaultIndex() {
@@ -125,7 +128,10 @@ enum VaultAction: String, Identifiable {
       let query = self.search
       let revision = self.indexRevision
       let snapshot = self.index
-      let worker = Task.detached(priority: .userInitiated) { snapshot.searchPage(query) }
+      let exclusions = self.capture.excludedPaths
+      let worker = Task.detached(priority: .userInitiated) {
+        snapshot.searchPage(query, excluding: exclusions)
+      }
       let results = await withTaskCancellationHandler {
         await worker.value
       } onCancel: {
@@ -951,6 +957,7 @@ struct Workspace: View {
       )
       .frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
     }
+    .modifier(OpenNoteHandler(library: library))
     .preferredColorScheme(theme == "Light" ? .light : theme == "Dark" ? .dark : nil)
     .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
       do { library.openFolder(try result.get(), history: history) } catch {
@@ -1084,7 +1091,7 @@ struct Workspace: View {
       Button("Browse tags…", systemImage: "tag") { library.action = .tags }
       Button("Quick switcher…", systemImage: "magnifyingglass") { library.action = .quick }
       Button("Open today’s note", systemImage: "calendar") { library.openToday() }
-      Button("Daily notes and templates…", systemImage: "calendar.badge.clock") {
+      Button("Capture and attachments…", systemImage: "calendar.badge.clock") {
         library.action = .capture
       }
       Divider()
@@ -1260,6 +1267,7 @@ struct VaultSheet: View {
               "Cairn supports Markdown, handwritten notes and Canvas documents. Hidden settings and plugin files stay untouched."
             )
           }
+          MigrationSection(index: library.index).id(library.indexRevision)
           Section(library.index.warnings.isEmpty ? "No warnings" : "Warnings") {
             ForEach(library.index.warnings, id: \.self) { warning in
               Label(warning, systemImage: "exclamationmark.triangle")

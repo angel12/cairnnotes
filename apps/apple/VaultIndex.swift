@@ -125,6 +125,10 @@ struct VaultIndex {
   private var drawingDisk: VaultDisk?
   private var drawingText: [String: String] = [:]
   var documents: [String] { paths + drawings }
+
+  func unavailableForIndexing(_ path: String) -> Bool {
+    Self.isInk(path) ? drawingText[path] == nil : text[path] == nil
+  }
   static func isInk(_ path: String) -> Bool { path.lowercased().hasSuffix(".cairnink") }
   /// ASCII punctuation, which a backslash escapes in a Markdown link destination.
   static let markdownPunctuation = CharacterSet(charactersIn: "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
@@ -368,14 +372,24 @@ struct VaultIndex {
   // Keep the legacy path-only filter tolerant while interactive queries explain incomplete syntax.
   func search(_ query: String) -> [String] { searchPage(query, partial: true).paths }
 
-  func searchPage(_ input: String, limit: Int = .max, partial: Bool = false) -> SearchPage {
+  func searchPage(
+    _ input: String, limit: Int = .max, partial: Bool = false, excluding: [String] = []
+  ) -> SearchPage {
     let query: NoteQuery
     do { query = try NoteQuery.parse(input, partial: partial) } catch {
       return SearchPage(issue: error.localizedDescription)
     }
     var page = SearchPage()
+    let ignored = Set(excluding)
     for path in documents {
       if Task.isCancelled || page.paths.count >= limit { break }
+      if !ignored.isEmpty {
+        var item = path
+        while !item.isEmpty && !ignored.contains(item) {
+          item = (item as NSString).deletingLastPathComponent
+        }
+        if !item.isEmpty { continue }
+      }
       let body = text[path] ?? drawingText[path] ?? ""
       var parsedTasks: [NoteTask]?
       let context = query.match(

@@ -5,6 +5,27 @@ struct CaptureSettings: Equatable, Sendable {
   var dailyFolder = "Daily"
   var templateFolder = "Templates"
   var dailyTemplate = ""
+  var attachment = "./"
+  var exclusions = ""
+  var excludedPaths: [String] { exclusions.split(whereSeparator: \.isNewline).map(String.init) }
+
+  func attachmentPath(_ name: String, beside path: String) throws -> String {
+    let parent = (path as NSString).deletingLastPathComponent
+    let folder: String
+    switch attachment {
+    case "/": folder = ""
+    case "./": folder = parent
+    default:
+      let sub = attachment.hasPrefix("./") ? String(attachment.dropFirst(2)) : attachment
+      guard VaultDisk.acceptsPath(sub) else { throw NoteError.unsafePath }
+      folder = attachment.hasPrefix("./") && !parent.isEmpty ? parent + "/" + sub : sub
+    }
+    let target = folder.isEmpty ? name : folder + "/" + name
+    guard VaultDisk.acceptsPath(target), !name.contains("/"),
+      !(attachment == "./" ? name : target).contains(where: { "%#[]|".contains($0) })
+    else { throw NoteError.unsafePath }
+    return target
+  }
 
   private static func key(_ root: URL) -> String {
     "capture." + VaultDisk(root: root).state.lastPathComponent
@@ -16,7 +37,8 @@ struct CaptureSettings: Equatable, Sendable {
     }
     return Self(
       dailyFolder: values["daily"] ?? "Daily", templateFolder: values["templates"] ?? "Templates",
-      dailyTemplate: values["template"] ?? "")
+      dailyTemplate: values["template"] ?? "", attachment: values["attachment"] ?? "./",
+      exclusions: values["exclusions"] ?? "")
   }
 
   func save(_ root: URL, defaults: UserDefaults = .standard) throws {
@@ -25,8 +47,13 @@ struct CaptureSettings: Equatable, Sendable {
       _ = try disk.file(folder + "/placeholder.md")
     }
     guard !templateFolder.isEmpty else { throw VaultIssue("Enter a templates folder.") }
+    _ = try disk.file(attachmentPath("file.png", beside: "Note.md"))
+    guard excludedPaths.allSatisfy(VaultDisk.acceptsPath) else { throw NoteError.unsafePath }
     defaults.set(
-      ["daily": dailyFolder, "templates": templateFolder, "template": dailyTemplate],
+      [
+        "daily": dailyFolder, "templates": templateFolder, "template": dailyTemplate,
+        "attachment": attachment, "exclusions": exclusions,
+      ],
       forKey: Self.key(root))
   }
 
@@ -133,6 +160,20 @@ struct CaptureSheet: View {
   var body: some View {
     NavigationStack {
       Form {
+        if let root = library.root { ImportPreview(root: root, settings: $settings) }
+        Section("Markdown attachments") {
+          TextField("Attachment location", text: $settings.attachment)
+          Text(
+            "Use ./ beside the note, / at the vault root, ./Media for a subfolder or Media for a vault folder. Attachments must stay within the same sync share."
+          ).font(.caption)
+        }
+        Section("Sidebar search exclusions") {
+          TextField("One path per line", text: $settings.exclusions, axis: .vertical).lineLimit(
+            2...8)
+          Text(
+            "Literal file or folder paths only. Exclusions do not affect syncing or embedded queries."
+          ).font(.caption)
+        }
         Section("Daily notes") {
           TextField("Daily folder", text: $settings.dailyFolder, prompt: Text("Vault root"))
           Text("Today · " + NoteStamp().path(in: settings.dailyFolder)).foregroundStyle(.secondary)
@@ -155,7 +196,7 @@ struct CaptureSheet: View {
         if let error { Text(error).foregroundStyle(.red) }
       }
       .formStyle(.grouped)
-      .navigationTitle("Daily notes and templates")
+      .navigationTitle("Capture and attachments")
       .toolbar {
         ToolbarItem(placement: .cancellationAction) { Button("Cancel") { library.action = nil } }
         ToolbarItem(placement: .confirmationAction) {

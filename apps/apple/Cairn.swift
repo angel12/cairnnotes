@@ -79,6 +79,8 @@ struct NoteView: View {
   @State private var confirmTrash = false
   @State private var links: [NoteLink] = []
   @State private var previewImage: String?
+  @State private var pdf: PDFLocation?
+  @State private var pickingAttachment = false
   @State private var showingOutline = false
   @State private var outlineSource = ""
   @State private var footnoteReturn: (source: String, range: NSRange)?
@@ -318,6 +320,14 @@ struct NoteView: View {
       }
     } message: {
       Text("Automatic sync also moves this note to Trash on connected devices.")
+    }
+    .sheet(item: $pdf) { PDFReader(disk: disk, location: $0) }
+    .fileImporter(isPresented: $pickingAttachment, allowedContentTypes: [.data]) { result in
+      do { captureFile(try result.get()) } catch {
+        if !((error as? CocoaError)?.code == .userCancelled) {
+          library.error = error.localizedDescription
+        }
+      }
     }
     .sheet(isPresented: Binding(get: { previewImage != nil }, set: { _ in previewImage = nil })) {
       if let previewImage {
@@ -650,6 +660,8 @@ struct NoteView: View {
         .disabled(library.locked)
       Button("New note", systemImage: "square.and.pencil") { library.action = .note }
         .disabled(library.locked)
+      Button("Attach file…", systemImage: "paperclip") { pickingAttachment = true }
+        .disabled(!available(.properties))
       Menu("Insert template", systemImage: "doc.on.doc") {
         ForEach(library.templates, id: \.self) { name in
           Button(name) {
@@ -668,7 +680,7 @@ struct NoteView: View {
           }
         }
         Divider()
-        Button("Daily notes and templates…") { library.action = .capture }
+        Button("Capture and attachments…") { library.action = .capture }
           .disabled(library.locked)
       }.disabled(busy || syncPending || original == nil)
       Button("Rename or move…", systemImage: "folder") { library.action = .move }
@@ -883,6 +895,12 @@ struct NoteView: View {
       }
       return
     }
+    if target.lowercased().hasSuffix(".pdf") {
+      do { pdf = try PDFLocation(path: target, fragment: link.fragment) } catch {
+        library.error = error.localizedDescription
+      }
+      return
+    }
     if VaultIndex.isImage(target) {
       previewImage = target
       return
@@ -902,21 +920,24 @@ struct NoteView: View {
     let previous = bodyText as NSString
     var added: String?
     do {
-      let asset = try clip.install(in: disk, beside: path) { embed in
-        if !VaultIndex.audioLinks(in: bodyText).contains(where: { $0.target == clip.name }) {
+      let settings = try library.attachmentSettings(for: path)
+      let destination = try settings.attachmentPath(clip.name, beside: path)
+      let target = settings.attachment == "./" ? clip.name : "/" + destination
+      let asset = try clip.install(in: disk, beside: path, settings: settings) { embed in
+        if !VaultIndex.audioLinks(in: bodyText).contains(where: { $0.target == target }) {
           guard selection.location != NSNotFound, NSMaxRange(selection) <= previous.length else {
             throw VaultIssue("Select an insertion point and retry.")
           }
           let proposed = previous.replacingCharacters(in: selection, with: embed)
           guard VaultIndex.audioLinks(in: proposed).contains(where: {
-            $0.target == clip.name && $0.start == selection.location
+              $0.target == target && $0.start == selection.location
           }) else {
             throw VaultIssue("Move the cursor to regular Markdown text and retry the recording.")
           }
           editor.insert(embed)
           added = embed
         }
-        guard VaultIndex.audioLinks(in: bodyText).contains(where: { $0.target == clip.name }),
+        guard VaultIndex.audioLinks(in: bodyText).contains(where: { $0.target == target }),
           library.autosave()
         else {
           throw VaultIssue("Couldn’t save the recording link. Retry insertion or keep it for later.")
@@ -938,30 +959,45 @@ struct NoteView: View {
   }
 
   func paste(_ bytes: Data) {
+    captureFile(nil, image: bytes)
+  }
+
+  private func captureFile(_ url: URL?, image: Data? = nil) {
     guard !busy, !syncPending, original != nil else { return }
-    status = "Adding image…"
     let revision = library.editorRevision
     let snapshot = editor.liveText
     let selection = editor.liveSelection
+    status = "Adding attachment…"
     Task { [disk, path, root] in
       do {
-        // Converting and writing a large image must not block typing (#121).
-        let embed = try await Task.detached(priority: .userInitiated) {
-          guard let png = CairnTextView.pngData(bytes) else {
+        let file = try await Task.detached(priority: .userInitiated) {
+          if let url { return try CapturedFile.read(url) }
+          guard let image, let png = CairnTextView.pngData(image) else {
             throw VaultIssue("This image format cannot be pasted.")
           }
-          return try disk.paste(png, beside: path)
+          return CapturedFile(name: "Image-" + UUID().uuidString + ".png", bytes: png)
         }.value
-        let name = String(embed.dropFirst(3).dropLast(2))
+        guard library.root == root, library.selection == path, revision == library.editorRevision,
+          !library.locked, !syncPending
+        else { throw NoteError.changed }
+        let account = try SyncIdentity.account(root)
+        let reservation = VaultReservation(account)
+        await reservation.acquire()
+        defer { reservation.release() }
+        guard library.root == root, library.selection == path, revision == library.editorRevision,
+          !library.needsSyncReload(account), !library.locked, !syncPending
+        else { throw NoteError.changed }
+        let settings = try library.attachmentSettings(for: path)
+        let (asset, embed) = try await Task.detached {
+          try file.install(disk, note: path, settings: settings)
+        }.value
         guard library.root == root else { return }
-        library.index.addAsset(
-          ((path as NSString).deletingLastPathComponent as NSString).appendingPathComponent(name))
-        guard library.insertPastedImage(
-          embed, at: path, revision: revision, snapshot: snapshot, selection: selection)
-        else {
-          status = "Image saved as " + name
-          return
-        }
+        library.index.addAsset(asset)
+        library.syncGeneration = UUID()
+        guard
+          library.insertPastedImage(
+            embed, at: path, revision: revision, snapshot: snapshot, selection: selection)
+        else { status = "Attachment saved as " + asset; return }
       } catch { status = error.localizedDescription }
     }
   }

@@ -98,7 +98,8 @@ extension CanvasCard {
   fileprivate var frame: CGRect {
     CGRect(x: Int(x), y: Int(y), width: Int(width), height: Int(height))
   }
-  fileprivate var shade: Color {
+  fileprivate var shade: Color { Self.palette(color) }
+  fileprivate static func palette(_ color: String) -> Color {
     switch color {
     case "1": return .red
     case "2": return .orange
@@ -215,7 +216,10 @@ struct BoardView: View {
               height: geo.size.height / zoom)
             ForEach(CanvasCard.visible(scene.cards, in: viewport), id: \.id) { card in
               CardTile(
-                card: card, origin: origin, zoom: zoom, edit: { edit = CardForm(card) },
+                card: card,
+                preview: card.kind == "file"
+                  ? library.index.text[card.caption].map { String($0.prefix(320)) } : nil,
+                origin: origin, zoom: zoom, edit: { edit = CardForm(card) },
                 move: { x, y in apply(.move(id: card.id, x: x, y: y)) },
                 nudge: { dx, dy in nudge(card.id, dx, dy) })
             }
@@ -336,7 +340,9 @@ struct BoardView: View {
             to: CGPoint(x: end.x - 14 * cos(angle + delta), y: end.y - 14 * sin(angle + delta)))
         }
       }
-      context.stroke(line, with: .color(.secondary), lineWidth: max(2, 1 / zoom))
+      context.stroke(
+        line, with: .color(wire.color.isEmpty ? .secondary : CanvasCard.palette(wire.color)),
+        lineWidth: max(2, 1 / zoom))
       context.draw(
         Text(wire.label).font(.caption),
         at: CGPoint(x: (start.x + end.x) / 2, y: (start.y + end.y) / 2 - 10))
@@ -440,6 +446,21 @@ private struct CardEditor: View {
         if form.existing, let scene {
           Section("Outgoing connections") {
             ForEach(scene.wires.filter { $0.source == form.id }, id: \.id) { wire in
+              Menu(
+                "Style → " + (scene.cards.first { $0.id == wire.target }?.caption ?? wire.target)
+              ) {
+                let colors = ["Red", "Orange", "Yellow", "Green", "Cyan", "Purple"]
+                ForEach(colors.indices, id: \.self) { i in
+                  Menu(colors[i]) {
+                    Button("Arrow") {
+                      submit([.styleEdge(id: wire.id, color: String(i + 1), arrow: true)])
+                    }
+                    Button("Line") {
+                      submit([.styleEdge(id: wire.id, color: String(i + 1), arrow: false)])
+                    }
+                  }
+                }
+              }
               Button(
                 "Remove → " + (scene.cards.first { $0.id == wire.target }?.caption ?? wire.target),
                 role: .destructive
@@ -504,6 +525,7 @@ private struct CardEditor: View {
 /// this card instead of every card on the canvas (#129).
 private struct CardTile: View {
   let card: CanvasCard
+  let preview: String?
   let origin: CGPoint
   let zoom: CGFloat
   let edit: () -> Void
@@ -521,7 +543,7 @@ private struct CardTile: View {
 
   private var face: some View {
     let caption = card.caption.isEmpty ? card.kind.capitalized : card.caption
-    return Text(verbatim: caption)
+    return Text(verbatim: caption + (preview.map { "\n\n" + $0 } ?? ""))
       .font(.system(size: max(8, 15 * zoom))).padding(7 * zoom)
       .frame(
         width: card.frame.width * zoom, height: card.frame.height * zoom,
