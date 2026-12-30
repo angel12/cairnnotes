@@ -56,7 +56,7 @@ These are priorities from the [audit and acceptance plan](obsidian-parity.md#pro
 | 9B · Structured editing | Safe table cell edits, property lists, template merging and richer Markdown rendering | Compare changed ranges and rendered results in both apps. Reject clipped tables and preserve unknown YAML |
 | 9C · Navigation | Aliases, mentions, link updates, tag browser, search operators and pane history | Compare destinations and search results on a shared vault. Keep links and navigation valid after moves |
 | 9D · Migration | Vault report, selected preferences, attachment placement, PDFs, Canvas and Bases | Verify a zero-write opening, then round-trip targeted edits and reject unsafe rewrites |
-| 9E · Advanced workflows | Shortcut and mobile controls, selection counts, note composition, multi-cursor and Vim evaluation | Check keyboard, touch, assistive technology, undo, interruption, offline and live edits |
+| [9E · Advanced workflows](phase-9e.md) | Shortcut and mobile controls, selection counts, note composition, multi-cursor and Vim evaluation | Check keyboard, touch, assistive technology, undo, interruption, offline and live edits |
 
 Run the shared core tests on Windows and Linux and build a Kotlin binding smoke test before selecting additional client shells. Measure editor portability separately. Keep community plugin execution, publishing, slides and embedded browsing as separate decisions. Preserve plugin files without running vault code.
 

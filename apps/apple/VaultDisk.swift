@@ -158,9 +158,10 @@ struct VaultDisk: Sendable {
 
   // Expose a fully written file without clobbering an external creation.
   func installNew(
-    _ path: String, data: Data, checkFolderCase: Bool = false, beforePublish: () throws -> Void = {}
+    _ path: String, data: Data, createParents: Bool = true, checkFolderCase: Bool = false,
+    beforePublish: () throws -> Void = {}
   ) throws {
-    let target = try location(path, createParents: true, checkFolderCase: checkFolderCase)
+    let target = try location(path, createParents: createParents, checkFolderCase: checkFolderCase)
     let temporary = target.deletingLastPathComponent().appending(
       path: Self.temporaryPrefix + UUID().uuidString)
     try data.write(to: temporary, options: .withoutOverwriting)

@@ -76,6 +76,7 @@ struct NoteView: View {
   @AppStorage("collaborationName") private var collaborationName = ""
   @State private var status = "Opening…"
   private var busy: Bool { library.busy }
+  @State private var composition: NoteComposition?
   @State private var confirmTrash = false
   @State private var links: [NoteLink] = []
   @State private var previewImage: String?
@@ -109,6 +110,10 @@ struct NoteView: View {
       VaultIndex.isImage($0) && seen.insert($0).inserted
     }
   }
+  @AppStorage("cairn.editorKeys") private var keys = EditorKeys.initial()
+  #if os(iOS)
+    @AppStorage("cairn.mobileTools") private var tools = MobileTools.standard
+  #endif
   @StateObject private var editor = EditorSession()
   @AppStorage("editorMode") private var mode = EditorMode.formatted
   private var stateFile: URL {
@@ -130,6 +135,19 @@ struct NoteView: View {
         editable: !busy && !syncPending && !library.loading && original != nil,
         session: editor, mode: mode
       )
+      #if os(iOS)
+        if !tools.rawValue.isEmpty {
+          ScrollView(.horizontal, showsIndicators: false) {
+            HStack {
+              ForEach(tools.actions, id: \.self) { command in
+                Button(command.rawValue) { run(command) }
+                  .disabled(!available(command) || library.noteSheetOpen || library.action != nil)
+                  .frame(minHeight: 44)
+              }
+            }.padding(.horizontal)
+          }.fixedSize(horizontal: false, vertical: true).buttonStyle(.bordered)
+        }
+      #endif
       if recorder.active {
         RecordingBar(recorder: recorder, insert: insertRecording)
       }
@@ -165,7 +183,7 @@ struct NoteView: View {
     .onChange(
       of: showingOutline || showingCommands || properties != nil || tableSheet != nil
         || linkRequest != nil || previewImage != nil || pdf != nil || pickingAttachment
-        || confirmTrash
+        || composition != nil || confirmTrash
     ) { _, presented in
       library.noteSheetOpen = presented
     }
@@ -182,6 +200,9 @@ struct NoteView: View {
         pendingCommand = command
         showingCommands = false
       }
+    }
+    .sheet(item: $composition) { plan in
+      CompositionSheet(plan: plan, library: library, root: root)
     }
     .sheet(item: $linkRequest, onDismiss: finishLink) { request in
       LinkBrowser(index: library.index, request: request) { result, fragment in
@@ -465,6 +486,9 @@ struct NoteView: View {
 
   private func run(_ command: NoteCommand) {
     guard available(command) else { return }
+    if [.bold, .italic, .highlight, .code].contains(command) {
+      guard editor.view.isEditable, !editor.liveComposing else { return }
+    }
     switch command {
     case .reader: library.action = .reader
     case .graph: library.action = .graph
@@ -506,6 +530,9 @@ struct NoteView: View {
       Button("Properties") { run(.properties) }.keyboardShortcut(
         "p", modifiers: [.command, .shift])
       Button("Reference pane") { run(.split) }.keyboardShortcut("\\")
+      ForEach([NoteCommand.highlight, .code, .outline], id: \.self) { command in
+        Button(command.rawValue) { run(command) }.editorShortcut(keys[command])
+      }
       Button("Bold") { run(.bold) }.keyboardShortcut("b")
       Button("Italic") { run(.italic) }.keyboardShortcut("i")
     }.disabled(
@@ -658,6 +685,12 @@ struct NoteView: View {
         .disabled(library.locked)
       Button("Open today’s note", systemImage: "calendar") { library.openToday() }
         .disabled(library.locked)
+      Button("Extract or merge a copy…", systemImage: "doc.on.doc") {
+        guard !editor.liveComposing, !dirty, editor.liveText.utf8.elementsEqual(bodyText.utf8)
+        else { return }
+        composition = NoteComposition(
+          path: path, source: bodyText, selection: editor.liveSelection, index: library.index)
+      }.disabled(!available(.move) || library.locked)
       Button("New note", systemImage: "square.and.pencil") { library.action = .note }
         .disabled(library.locked)
       Button("Attach file…", systemImage: "paperclip") { pickingAttachment = true }
@@ -840,9 +873,17 @@ struct NoteView: View {
         Text(footerStatus).lineLimit(1)
           .truncationMode(.middle)
         Spacer(minLength: 12)
-        Text("\(wordCount) words").monospacedDigit()
-        Text("·")
-        Text(mode == .formatted ? "Formatted" : "Source")
+        if let count = editor.selectionCount {
+          let words = count.words == 1 ? "1 word" : "\(count.words) words"
+          let chars = count.characters == 1 ? "1 character" : "\(count.characters) characters"
+          Text("Selected · \(words) · \(chars)")
+            .monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
+            .accessibilityLabel("Selection, \(words), \(chars)")
+        } else {
+          Text("\(wordCount) words").monospacedDigit()
+          Text("·")
+          Text(mode == .formatted ? "Formatted" : "Source")
+        }
       }
       .font(.caption)
       .foregroundStyle(.secondary)
