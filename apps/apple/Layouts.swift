@@ -94,9 +94,7 @@ struct LayoutsView: View {
   @ObservedObject var library: Library
   @AppStorage private var data: Data
   @AppStorage("cairn.theme") private var theme = "System"
-  @AppStorage("cairn.graphKey") private var graphKey = "g"
-  @AppStorage("cairn.layoutKey") private var layoutKey = "l"
-  @AppStorage("cairn.boardKey") private var boardKey = "b"
+
   @State private var name = ""
   init(library: Library, root: URL) {
     self.library = library
@@ -107,15 +105,6 @@ struct LayoutsView: View {
     var next = settings
     edit(&next)
     if let encoded = try? JSONEncoder().encode(next) { data = encoded }
-  }
-  private func shortcut(_ title: String, _ key: Binding<String>) -> some View {
-    Picker(title, selection: key) {
-      ForEach(["g", "l", "b", "k", "j", "u", "y", "e", "r", "m"], id: \.self) { k in
-        if k == key.wrappedValue || ![graphKey, layoutKey, boardKey].contains(k) {
-          Text("⌃⌘" + k.uppercased()).tag(k)
-        }
-      }
-    }
   }
   var body: some View {
     NavigationStack {
@@ -205,14 +194,12 @@ struct LayoutsView: View {
             }
           }
         }
-        Section("Appearance and keyboard") {
+        Section("Appearance") {
           Picker("Theme", selection: $theme) {
             ForEach(["System", "Light", "Dark"], id: \.self) { Text($0) }
           }
-          shortcut("Graph", $graphKey)
-          shortcut("Workspaces", $layoutKey)
-          shortcut("Canvas and Bases", $boardKey)
         }
+        EditorControlSettings()
       }.formStyle(.grouped).buttonStyle(.borderless)
         .navigationTitle("Workspaces")
         .toolbar { Button("Done") { library.action = nil } }

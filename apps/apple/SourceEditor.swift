@@ -15,6 +15,42 @@ import SwiftUI
   var mode = EditorMode.formatted
   private var pendingStyle: Task<Void, Never>?
 
+  struct SelectionCount: Equatable {
+    let words: Int
+    let characters: Int
+  }
+  @Published private(set) var selectionCount: SelectionCount?
+  private(set) var pendingCount: Task<Void, Never>?
+  private var countedRange: NSRange?
+  private var countedRevision = 0
+
+  // Ignore caret motion and styling-only redraws. A live edit can change the
+  // selected words without moving either endpoint.
+  private func updateSelectionCount(_ selection: NSRange?) {
+    let range = selection.flatMap { $0.length > 0 && $0.location != NSNotFound ? $0 : nil }
+    guard range != countedRange || (range != nil && countedRevision != liveEdits.revision) else {
+      return
+    }
+    countedRange = range
+    countedRevision = liveEdits.revision
+    pendingCount?.cancel()
+    pendingCount = Task { [weak self] in
+      guard !Task.isCancelled else { return }
+      self?.selectionCount = nil
+      guard let range else { return }
+      do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+      guard let self, !self.liveComposing, self.liveSelection == range else { return }
+      let text = self.liveText
+      let result = await Task.detached(priority: .utility) { () -> SelectionCount? in
+        guard let span = Range(range, in: text) else { return nil }
+        let selected = String(text[span])
+        return SelectionCount(words: NoteView.countWords(selected), characters: selected.count)
+      }.value
+      guard !Task.isCancelled else { return }
+      self.selectionCount = result
+    }
+  }
+
   private var loadedRevision = -1
 
   private let liveEdits = LiveEdits()
@@ -37,16 +73,17 @@ import SwiftUI
     defer { layoutPeers() }
     pendingStyle?.cancel()
     pendingStyle = nil
+    if liveComposing { return updateSelectionCount(nil) }
     #if os(macOS)
-      guard !view.hasMarkedText(), let storage = view.textStorage else { return }
+      guard let storage = view.textStorage else { return }
       let selection = view.window?.firstResponder === view ? view.selectedRange() : nil
       view.setAccessibilityLabel(mode.label)
     #else
-      guard view.markedTextRange == nil else { return }
       let storage = view.textStorage
       let selection = view.isFirstResponder ? view.selectedRange : nil
       view.accessibilityLabel = mode.label
     #endif
+    updateSelectionCount(selection)
     if presentation.match != liveSelection { presentation.match = nil }
     // Coalesce rapid input on large notes. Only styling waits, never the text binding.
     if presentation.folds.isEmpty && storage.length > 32_000 && mode == .formatted
@@ -656,6 +693,7 @@ final class LiveEdits: NSObject, NSTextStorageDelegate {
   /// Upper bound of every range an undo or redo record can touch; nil with no local edits.
   var undoLimit: Int?
   var remote = false
+  private(set) var revision = 0
 
   #if os(macOS)
     typealias Actions = NSTextStorageEditActions
@@ -667,7 +705,9 @@ final class LiveEdits: NSObject, NSTextStorageDelegate {
     _ textStorage: NSTextStorage, didProcessEditing editedMask: Actions, range editedRange: NSRange,
     changeInLength delta: Int
   ) {
-    guard editedMask.contains(.editedCharacters), !remote else { return }
+    guard editedMask.contains(.editedCharacters) else { return }
+    revision &+= 1
+    guard !remote else { return }
     undoLimit = max(NSMaxRange(editedRange), (undoLimit ?? 0) + delta)
   }
 }

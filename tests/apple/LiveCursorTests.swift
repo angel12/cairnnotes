@@ -76,6 +76,39 @@ import XCTest
     session = nil
   }
 
+  func testFormattingSelectionPreservesTextAndUndo() async throws {
+    session.insert("a 🌲 note")
+    let undo = try XCTUnwrap(session.view.undoManager)
+    undo.removeAllActions()
+    session.liveSelection = NSRange(location: 2, length: 2)
+    session.wrap("==")
+    XCTAssertEqual(text, "a ==🌲== note")
+    XCTAssertEqual(session.liveSelection, NSRange(location: 4, length: 2))
+    try await settle()
+    undo.undo()
+    XCTAssertEqual(text, "a 🌲 note")
+    XCTAssertEqual(model, text)
+  }
+
+  func testSelectionCountsTrackLiveReplacementWithoutEditing() async {
+    let sample = "👩🏽‍💻 e\u{301}"
+    let range = NSRange(location: 2, length: sample.utf16.count)
+    session.insert("a " + sample)
+    session.liveSelection = range
+    session.refresh()
+    await session.pendingCount?.value
+    XCTAssertEqual(session.selectionCount, .init(words: 2, characters: 3))
+    let replacement = String(repeating: "x", count: range.length)
+    XCTAssertTrue(session.applyLiveText("a " + replacement, selection: range))
+    await session.pendingCount?.value
+    XCTAssertEqual(session.selectionCount, .init(words: 1, characters: range.length))
+    session.liveSelection = NSRange(location: 0, length: 0)
+    session.refresh()
+    await session.pendingCount?.value
+    XCTAssertNil(session.selectionCount)
+    XCTAssertEqual(model, "a " + sample)
+  }
+
   func testRemoteTextKeepsSelectionAndSkipsBinding() async throws {
     session.insert("Hello 😀 world")
     XCTAssertEqual(model, "Hello 😀 world")

@@ -31,7 +31,6 @@ enum NoteCommand: String, CaseIterable {
     case .find: "⌘F"
     case .quick: "⌘O"
     case .newNote: "⌘N"
-    case .todos: "⌃⌘T"
     case .today: "⇧⌘D"
     case .save: "⌘S"
     case .bold: "⌘B"
@@ -44,6 +43,7 @@ enum NoteCommand: String, CaseIterable {
 }
 
 struct CommandPalette: View {
+  @AppStorage("cairn.editorKeys") private var keys = EditorKeys.initial()
   let commands: [NoteCommand]
   let choose: (NoteCommand) -> Void
   @State private var query = ""
@@ -83,7 +83,8 @@ struct CommandPalette: View {
                   HStack {
                     Text(command.rawValue)
                     Spacer()
-                    Text(command.shortcut).foregroundStyle(.secondary)
+                    Text(keys[command].map { "⌃⌘" + $0.uppercased() } ?? command.shortcut)
+                      .foregroundStyle(.secondary)
                   }.padding(10).background(
                     row == i ? Color.teal.opacity(0.16) : .clear,
                     in: RoundedRectangle(cornerRadius: 8)

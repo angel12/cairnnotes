@@ -813,9 +813,7 @@ struct Workspace: View {
   @StateObject private var library = Library()
   @StateObject private var sidebarInset = SidebarInset()
   @AppStorage("cairn.theme") private var theme = "System"
-  @AppStorage("cairn.graphKey") private var graphKey = "g"
-  @AppStorage("cairn.layoutKey") private var layoutKey = "l"
-  @AppStorage("cairn.boardKey") private var boardKey = "b"
+  @AppStorage("cairn.editorKeys") private var keys = EditorKeys.initial()
   @ObservedObject private var history = RecentVaults.shared
   @State private var picking = false
   @AppStorage("syncInterval") private var syncInterval = 5
@@ -933,13 +931,13 @@ struct Workspace: View {
     .background {
       HStack {
         Button("Graph") { library.navigationShortcut { library.action = .graph } }
-          .keyboardShortcut(KeyEquivalent(graphKey.first ?? "g"), modifiers: [.control, .command])
+          .editorShortcut(keys[.graph])
         Button("To-dos") { library.navigationShortcut { library.action = .todos } }
-          .keyboardShortcut("t", modifiers: [.control, .command])
+          .editorShortcut(keys[.todos])
         Button("Workspaces") { library.navigationShortcut { library.action = .layouts } }
-          .keyboardShortcut(KeyEquivalent(layoutKey.first ?? "l"), modifiers: [.control, .command])
+          .editorShortcut(keys[.layouts])
         Button("Canvas and Bases") { library.navigationShortcut { library.action = .collections } }
-          .keyboardShortcut(KeyEquivalent(boardKey.first ?? "b"), modifiers: [.control, .command])
+          .editorShortcut(keys[.collections])
         Button("Next tab") { library.navigationShortcut { library.cycleTab(1) } }.keyboardShortcut(
           "]", modifiers: [.command, .shift])
         Button("Previous tab") { library.navigationShortcut { library.cycleTab(-1) } }
