@@ -626,6 +626,7 @@ pub fn edit_canvas(source: &str, change: CanvasChange) -> Result<String, Failure
                 edge,
                 &[
                     ("color", json(&color)?),
+                    ("fromEnd", json("none")?),
                     ("toEnd", json(if arrow { "arrow" } else { "none" })?),
                 ],
             );
@@ -759,7 +760,7 @@ mod tests {
             },
         )
         .unwrap();
-        let linked = linked.replace(r#""joins""#, r#""joins","custom":1.000"#);
+        let linked = linked.replace(r#""joins""#, r#""joins","fromEnd":"arrow","custom":1.000"#);
         let linked = edit_canvas(
             &linked,
             CanvasChange::StyleEdge {
@@ -773,6 +774,7 @@ mod tests {
         assert_eq!(wires.len(), 1);
         assert_eq!(wires[0].color, "4");
         assert!(!wires[0].arrow);
+        assert!(linked.contains(r#""fromEnd":"none""#));
         assert!(linked.contains(r#""custom":1.000"#));
         let deleted = edit_canvas(&linked, CanvasChange::Remove { id: "a".into() }).unwrap();
         let result = inspect_canvas(&deleted).unwrap();

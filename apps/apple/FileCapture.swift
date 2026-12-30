@@ -42,7 +42,8 @@ struct CapturedFile: Sendable {
       let path = try settings.attachmentPath(candidate, beside: note)
       let target = settings.attachment == "./" ? candidate : "/" + path
       let link = "![[" + target + "]]"
-      guard let parsed = noteLinks(source: link).first, parsed.target == target,
+      guard target == target.trimmingCharacters(in: .whitespacesAndNewlines),
+        let parsed = noteLinks(source: link).first, parsed.target == target,
         parsed.length == link.utf16.count
       else { throw VaultIssue("Rename the attachment or folder to use a plain filename.") }
       do {

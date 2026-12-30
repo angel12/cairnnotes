@@ -129,6 +129,9 @@ extension MigrationTests {
     let file = CapturedFile(name: "scan.pdf", bytes: Data([1]))
     let (_, numbered) = try file.install(disk, note: "Shared/Plan.md", settings: CaptureSettings())
     XCTAssertEqual(numbered, "![[scan 2.pdf]]")
+    XCTAssertThrowsError(
+      try CapturedFile(name: " Scan.pdf", bytes: Data([2])).install(
+        disk, note: "Shared/Plan.md", settings: CaptureSettings()))
     try disk.create("C#/Plan.md")
     let (_, local) = try file.install(disk, note: "C#/Plan.md", settings: CaptureSettings())
     XCTAssertEqual(local, "![[scan.pdf]]")
