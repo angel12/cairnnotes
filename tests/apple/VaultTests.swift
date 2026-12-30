@@ -795,7 +795,8 @@ final class VaultTests: XCTestCase {
     let disk = try bundledVault()
     let bytes = try disk.file("Flag.png").read()
     let path = "North/Camp.md"
-    let embed = try disk.paste(bytes, beside: path)
+    let (_, embed) = try CapturedFile(name: "Image-test.png", bytes: bytes)
+      .install(disk, note: path, settings: CaptureSettings())
     let index = try VaultIndex(disk)
     let link = try XCTUnwrap(noteLinks(source: embed).first)
     let target = try XCTUnwrap(index.target(link, from: path))

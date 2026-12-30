@@ -259,6 +259,9 @@ struct Row<'a> {
     steps: usize,
     work: &'a mut Work,
 }
+// Bare file is the built-in path, while note.file is a YAML property.
+const FILE_ALIAS: &str = "file";
+
 impl Row<'_> {
     fn property(&mut self, key: &str, depth: usize) -> Query<Value> {
         self.work.charge(key.len())?;
@@ -277,7 +280,7 @@ impl Row<'_> {
                 .and_then(|x| x.to_str())
                 .unwrap_or_default()
                 .into(),
-            "file.path" | "file" => self.input.path.clone().into(),
+            "file.path" | FILE_ALIAS => self.input.path.clone().into(),
             "file.folder" => path
                 .parent()
                 .and_then(|x| x.to_str())
@@ -804,4 +807,74 @@ views:
             &Value::from(9007199254740992.0)
         ));
     }
+}
+
+/// Only allow editing direct checkbox columns in a single simple table.
+/// The reader deliberately tolerates additional settings that a writer must reject.
+#[uniffi::export]
+pub fn editable_base_columns(source: &str) -> Vec<String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Simple {
+        filters: Option<String>,
+        views: Vec<Table>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Table {
+        #[serde(rename = "type")]
+        kind: String,
+        name: String,
+        order: Vec<String>,
+        #[serde(default)]
+        sort: Vec<Sorting>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Sorting {
+        property: String,
+        direction: String,
+    }
+    if source.len() > 262144 {
+        return vec![];
+    }
+    let Ok(simple) = crate::yaml::from_str::<Simple>(source) else {
+        return vec![];
+    };
+    let [table] = simple.views.as_slice() else {
+        return vec![];
+    };
+    if table.kind != "table"
+        || table.name.trim().is_empty()
+        || simple
+            .filters
+            .is_some_and(|filter| filter != r#"file.ext == "md""#)
+        || table.order.len() > 64
+        || table.sort.len() > 10
+        || table.sort.iter().any(|s| {
+            !table.order.contains(&s.property)
+                || !matches!(s.direction.to_ascii_uppercase().as_str(), "ASC" | "DESC")
+        })
+    {
+        return vec![];
+    }
+    let mut result = Vec::new();
+    for column in &table.order {
+        if matches!(
+            column.as_str(),
+            FILE_ALIAS | "file.name" | "file.path" | "file.folder" | "file.ext"
+        ) {
+            continue;
+        }
+        let key = column.strip_prefix("note.").unwrap_or(column);
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+        {
+            return vec![];
+        }
+        result.push(key.to_owned());
+    }
+    result
 }

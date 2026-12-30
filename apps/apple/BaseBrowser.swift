@@ -28,6 +28,36 @@ struct BasesView: View {
   @State private var choices = [BaseViewInfo]()
   @State private var snapshot: (source: String, inputs: [BaseInput])?
   @State private var selected = 0
+  @State private var editable = [String]()
+  @State private var pending: BaseCheckbox?
+  @State private var indexedText = [String: String]()
+  @State private var saving = false
+  private func save(_ change: BaseCheckbox) {
+    guard !saving else { return }
+    saving = true
+    Task {
+      defer { saving = false }
+      do {
+        let account = try SyncIdentity.account(root)
+        let reservation = VaultReservation(account)
+        await reservation.acquire()
+        defer { reservation.release() }
+        guard library.root == root, !library.dirty, !library.locked,
+          !library.needsSyncReload(account)
+        else { throw NoteError.changed }
+        #if os(macOS)
+          guard !library.openElsewhere(change.path) else {
+            throw VaultIssue("Close this note in the other window first.")
+          }
+        #endif
+        try SavedPair.requireInkAccess(root, path: change.path)
+        try change.save(in: VaultDisk(root: root), base: path)
+        library.syncGeneration = UUID()
+        library.action = nil
+        library.open(root, select: library.selection)
+      } catch { self.error = error.localizedDescription }
+    }
+  }
   @State private var error: String?
   @State private var search = ""
   @State private var sort: Int?
@@ -82,6 +112,15 @@ struct BasesView: View {
           library.open(root, select: library.selection)
         }.help("Close and refresh vault")
       }
+      .disabled(saving)
+      .interactiveDismissDisabled(saving)
+      .alert(item: $pending) { change in
+        Alert(
+          title: Text("Update " + change.key + "?"),
+          message: Text(change.path + (change.checked ? " · true → false" : " · false → true")),
+          primaryButton: .default(Text("Save and refresh")) { save(change) },
+          secondaryButton: .cancel())
+      }
       .task {
         do {
           let loaded = try await Task.detached(priority: .userInitiated) {
@@ -90,10 +129,15 @@ struct BasesView: View {
             guard let source = String(data: bytes, encoding: .utf8) else {
               throw VaultIssue("Expected UTF-8 YAML.")
             }
-            return (try baseViews(source: source), source, index.baseInputs())
+            return (
+              try baseViews(source: source), source, index.baseInputs(), index.text,
+              editableBaseColumns(source: source)
+            )
           }.value
           guard !Task.isCancelled else { return }
           snapshot = (loaded.1, loaded.2)
+          indexedText = loaded.3
+          editable = loaded.4
           selected = loaded.0.firstIndex(where: { $0.supported }) ?? 0
           choices = loaded.0
         } catch { if !Task.isCancelled { self.error = collectionError(error) } }
@@ -141,6 +185,19 @@ struct BasesView: View {
           LazyVStack(alignment: .leading, spacing: 0, pinnedViews: .sectionHeaders) {
             Section {
               ForEach(filtered, id: \.path) { row in
+                HStack(spacing: 0) {
+                  if result.notices.isEmpty, !editable.isEmpty {
+                    let changes = BaseCheckbox.choices(
+                      path: row.path, body: indexedText[row.path] ?? "",
+                      definition: snapshot?.source ?? "", columns: editable)
+                    Menu("Edit checkbox", systemImage: "checkmark.square") {
+                      ForEach(changes) { change in
+                        Button(change.key + (change.checked ? " · true" : " · false")) {
+                          pending = change
+                        }
+                      }
+                    }.labelsHidden().frame(width: 48).disabled(changes.isEmpty)
+                  }
                 Button {
                   library.action = nil
                   library.navigate(row.path)
@@ -152,10 +209,14 @@ struct BasesView: View {
                     }
                   }.contentShape(Rectangle())
                 }.buttonStyle(.plain).help(row.path).accessibilityHint("Open " + row.path)
+                }
                 Divider()
               }
             } header: {
               HStack(spacing: 0) {
+                if result.notices.isEmpty, !editable.isEmpty {
+                  Color.clear.frame(width: 48, height: 1)
+                }
                 ForEach(result.columns.indices, id: \.self) { i in
                   Button {
                     if sort == i {
@@ -178,5 +239,55 @@ struct BasesView: View {
       }
       if filtered.isEmpty { Text("No matching notes").foregroundStyle(.secondary) }
     }
+  }
+}
+
+struct BaseCheckbox: Identifiable {
+  let id = UUID()
+  let path: String
+  let key: String
+  let original: String
+  let definition: String
+  let checked: Bool
+
+  static func choices(path: String, body: String, definition: String, columns: [String]) -> [Self] {
+    guard !columns.isEmpty, let properties = try? Properties(body) else { return [] }
+    return properties.fields.compactMap { field in
+      guard field.kind == .checkbox, columns.contains(field.key) else { return nil }
+      return Self(
+        path: path, key: field.key, original: body, definition: definition,
+        checked: field.value == "true")
+    }
+  }
+
+  func save(in disk: VaultDisk, base: String) throws {
+    var properties = try Properties(original)
+    guard base.lowercased().hasSuffix(".base"), path.lowercased().hasSuffix(".md"),
+      editableBaseColumns(source: definition).contains(key),
+      let i = properties.fields.firstIndex(where: { $0.key == key && $0.kind == .checkbox }),
+      properties.fields[i].value == (checked ? "true" : "false")
+    else { throw VaultIssue("Unsupported table or property.") }
+    properties.fields[i].value = checked ? "false" : "true"
+    let replacement =
+      try properties.rendered() + (original as NSString).substring(from: properties.length)
+    let note = try disk.file(path)
+    let config = try disk.file(base)
+    var failure: NSError?
+    var result: Result<Void, Error>?
+    NSFileCoordinator().coordinate(
+      readingItemAt: config.url, options: [], writingItemAt: note.url, options: .forReplacing,
+      error: &failure
+    ) { configURL, noteURL in
+      result = Result {
+        try config.validate(configURL)
+        try note.validate(noteURL)
+        guard !disk.hasDraft(path),
+          try Data(contentsOf: configURL) == Data(definition.utf8),
+          try Data(contentsOf: noteURL) == Data(original.utf8)
+        else { throw NoteError.changed }
+        try Data(replacement.utf8).write(to: noteURL, options: .atomic)
+      }
+    }
+    try NoteFile.coordinated(result, error: failure)
   }
 }

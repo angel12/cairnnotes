@@ -46,6 +46,12 @@ targets:
     sources:
       - assets/icons/macOS/Assets.xcassets
     platform: macOS
+    info:
+      path: Generated/CairnMac-Info.plist
+      properties:
+        CFBundleURLTypes:
+          - CFBundleURLName: com.spencermcguire.cairnnotes.open
+            CFBundleURLSchemes: [cairnnotes]
     deploymentTarget: "14.0"
     settings:
       INFOPLIST_KEY_NSLocalNetworkUsageDescription: Connect to your Cairn sync server on the local network.
@@ -65,6 +71,9 @@ targets:
     info:
       path: Generated/CairnMobile-Info.plist
       properties:
+        CFBundleURLTypes:
+          - CFBundleURLName: com.spencermcguire.cairnnotes.open
+            CFBundleURLSchemes: [cairnnotes]
         UIBackgroundModes: [fetch]
         BGTaskSchedulerPermittedIdentifiers: [com.spencermcguire.cairnnotes.refresh]
         NSLocalNetworkUsageDescription: Connect to your Cairn sync server on the local network.

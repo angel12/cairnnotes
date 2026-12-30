@@ -82,7 +82,7 @@ struct NoteFile {
     guard readable, download != .notDownloaded else { throw NoteError.unavailable }
   }
 
-  private func validate(_ file: URL) throws {
+  func validate(_ file: URL) throws {
     let base = root.resolvingSymlinksInPath().standardizedFileURL.pathComponents
     let path = file.resolvingSymlinksInPath().standardizedFileURL.pathComponents
     guard path.starts(with: base), path.count > base.count else { throw NoteError.unsafePath }

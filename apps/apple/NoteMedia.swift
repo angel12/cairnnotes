@@ -33,12 +33,14 @@ struct NoteAttachment {
 
   // Stage the bytes under a hidden name until the note or drawing draft accepts the embed.
   // Never remove a published file: other notes can already reference it.
-  func install(in disk: VaultDisk, beside path: String, persist: (String) throws -> Void) throws
+  func install(
+    in disk: VaultDisk, beside path: String, settings: CaptureSettings = CaptureSettings(),
+    persist: (String) throws -> Void
+  ) throws
     -> String
   {
-    let relative = ((path as NSString).deletingLastPathComponent as NSString)
-      .appendingPathComponent(name)
-    let embed = "![[" + name + "]]"
+    let relative = try settings.attachmentPath(name, beside: path)
+    let embed = "![[" + (settings.attachment == "./" ? name : "/" + relative) + "]]"
     let target = try disk.file(relative)
     if FileManager.default.fileExists(atPath: target.url.path) {
       guard try target.read(limit: InkDocument.byteLimit) == data else {
@@ -48,7 +50,7 @@ struct NoteAttachment {
       }
       try persist(embed)
     } else {
-      try disk.installNew(relative, data: data) { try persist(embed) }
+      try disk.installNew(relative, data: data, checkFolderCase: true) { try persist(embed) }
     }
     return relative
   }

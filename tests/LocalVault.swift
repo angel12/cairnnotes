@@ -11,7 +11,9 @@ import Foundation
     let before = try file.read()
     if CommandLine.arguments[2] == "checkpoint" {
       let image = try disk.file("Flag.png").read()
-      let embed = try disk.paste(image, beside: path)
+      let name = "Image-" + UUID().uuidString + ".png"
+      try disk.installNew(name, data: image)
+      let embed = "![[" + name + "]]"
       let edited =
         String(decoding: before, as: UTF8.self) + "\nRecovered after restart\n\n" + embed + "\n"
       try disk.checkpoint(edited, path: path, original: before)

@@ -203,14 +203,6 @@ struct VaultDisk: Sendable {
       at: location(path, createParents: true), withIntermediateDirectories: false)
   }
 
-  func paste(_ bytes: Data, beside path: String) throws -> String {
-    let name = "Image-" + UUID().uuidString + ".png"
-    let relative = ((path as NSString).deletingLastPathComponent as NSString)
-      .appendingPathComponent(name)
-    try create(relative, data: bytes)
-    return "![[\(name)]]"
-  }
-
   func trash(_ path: String, expecting original: Data? = nil) throws {
     try requireNoRecording(path)
     if path.lowercased().hasSuffix(".cairnink"), hasDraft(path) {
