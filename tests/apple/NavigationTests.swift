@@ -1,0 +1,161 @@
+import XCTest
+
+@testable import Cairn
+
+final class NavigationTests: XCTestCase {
+  func testSearchPathsAndContext() throws {
+    var index = VaultIndex()
+    index.addNote("Camp.md", body: "---\nregion: west\n---\n- [ ] Pack tent\nLake shore")
+    index.addNote("Trail.md", body: "---\nregion: east\n---\n- [x] Pack stove\nForest")
+    index.addNote("Map.md", body: "Lake shore\n```\n- [ ] Pack lunch\n```")
+    XCTAssertEqual(
+      index.searchPage("task:Pack").contexts,
+      ["Camp.md": "- [ ] Pack tent", "Trail.md": "- [x] Pack stove"])
+    XCTAssertEqual(index.search("task-todo:Pack"), ["Camp.md"])
+    XCTAssertEqual(index.search("task-done:Pack"), ["Trail.md"])
+    XCTAssertEqual(index.search("[region]"), ["Camp.md", "Trail.md"])
+    XCTAssertEqual(index.searchPage("[region:west]").contexts, ["Camp.md": "region: west"])
+    let query = "(Lake OR Forest) -file:Map"
+    XCTAssertEqual(
+      index.searchPage(query).contexts, ["Camp.md": "Lake shore", "Trail.md": "Forest"])
+    XCTAssertEqual(index.search("-(Lake OR Forest)"), [])
+    XCTAssertEqual(
+      ReadingBlock.parse("```query\n" + query + "\n```", path: "Map.md", index: index),
+      [.query(query)])
+    XCTAssertTrue(index.search("task:x").isEmpty)
+    XCTAssertNil(index.searchPage("/").issue)
+    index.addNote("Field/Archive/Lake.md", body: "/Lake")
+    index.addNote("Trips/Forest.md", body: "")
+    XCTAssertEqual(
+      index.searchPage("path:/Archive OR path:Trips/").paths,
+      ["Field/Archive/Lake.md", "Trips/Forest.md"])
+    XCTAssertEqual(index.searchPage(#""/Lake" path:Archive/"#).paths, ["Field/Archive/Lake.md"])
+    for invalid in [
+      "Lake OR", "/ Lake/ OR Forest", "[region:/west/]", "(unclosed", "[region", "unknown:term",
+      "/regex/", "/Lake OR Forest/", "/Lake path:Archive/ OR Forest", "is:missing",
+    ] {
+      XCTAssertNotNil(index.searchPage(invalid).issue, invalid)
+    }
+  }
+
+  func testQuickCreateChecksNamesDespiteInformationalWarnings() throws {
+    let disk = try bundledVault()
+    try disk.create("spec.pdf")
+    try disk.quickCreate("Trip.md")
+    XCTAssertEqual(try disk.file("Trip.md").read(), Data())
+    try disk.create("Next.md", data: Data("---\naliases: [Voyage]\n---\n".utf8))
+    XCTAssertThrowsError(try disk.quickCreate("Voyage.md"))
+    try disk.create("Broken.md", data: Data([0xff]))
+    XCTAssertThrowsError(try disk.quickCreate("Another.md"))
+  }
+
+  func testAliasLinksAndMentions() throws {
+    var index = VaultIndex()
+    index.addNote("North/Base.md", body: "---\naliases: [Camp]\n---\n# Map")
+    index.addNote("South/Base.md", body: "")
+    index.addNote(
+      "Ref.md", body: "---\nx: Camp\n---\n[[North/Base|Camp]] \n`Camp` %%Camp%% Camping")
+    index.addNote("Other.md", body: "Meet at Camp.")
+    XCTAssertEqual(index.mentions(of: "North/Base.md"), ["Other.md": "Meet at Camp."])
+    XCTAssertNil(index.quickCreation("base"))
+    XCTAssertNil(index.quickCreation("CAMP"))
+    XCTAssertNil(index.quickCreation("../Trip"))
+    XCTAssertEqual(index.quickCreation("Trip"), "Trip.md")
+    let source = "🌲 [[Camp#Map]]"
+    let request = LinkRequest(
+      source: source, selection: NSRange(location: source.utf16.count - 2, length: 0))
+    XCTAssertEqual(request.query, "Camp#Map")
+    let result = try XCTUnwrap(index.quickResults("Camp").first)
+    let markup = try XCTUnwrap(
+      request.replacement(result, fragment: "Map", index: index, from: "Ref.md"))
+    let code = LinkRequest(source: "`[[Camp`", selection: NSRange(location: 7, length: 0))
+    XCTAssertNil(code.replacement(result, fragment: nil, index: index, from: "Ref.md"))
+    XCTAssertEqual(
+      (source as NSString).replacingCharacters(in: request.range, with: markup),
+      "🌲 [[/North/Base.md#Map|Camp]]")
+    let link = try XCTUnwrap(noteLinks(source: markup).first)
+    XCTAssertEqual(index.target(link, from: "Ref.md"), "North/Base.md")
+    XCTAssertEqual(link.fragment, "Map")
+    for fragment in ["Map", "^camp"] {
+      let ambiguous = try XCTUnwrap(noteLinks(source: "[[Base#\(fragment)]]").first)
+      XCTAssertNil(index.target(ambiguous, from: "Ref.md"))
+      XCTAssertEqual(
+        LinkRequest(source: "", selection: NSRange(), target: ambiguous.target).fragment, fragment)
+    }
+    index.addNote("Trip (2024).md", body: "")
+    let trip = try XCTUnwrap(index.quickResults("Trip").first)
+    XCTAssertEqual(
+      index.wikiMarkup(trip, from: "Ref.md", fragment: nil), "[[/Trip (2024).md|Trip (2024)]]")
+    index.addNote("Trip%20Plan.md", body: "")
+    let percent = try XCTUnwrap(index.quickResults("Trip%20Plan").first)
+    XCTAssertEqual(
+      index.wikiMarkup(percent, from: "Ref.md", fragment: "Map"),
+      "[Trip%20Plan](</Trip%2520Plan.md#Map>)")
+  }
+
+  func testMovePreviewSeparatesManualReferencesWithoutWriting() throws {
+    let disk = try temporaryVault()
+    let ref =
+      "---\nrelated: \"[[Base]]\"\n---\n[[Base#^camp]]\n\n[home\npage]: Base.md\n> [quote]: Base.md\n[more]:\n  Base.md\n"
+    try disk.create("Ref.md", data: Data(ref.utf8))
+    try disk.create("Base.md", data: Data("Here ^camp".utf8))
+    let board =
+      #"{"nodes":[{"id":"1","type":"file","file":"Base.md","x":0,"y":0,"width":20,"height":40}],"edges":[]}"#
+    try disk.create("Escaped.md", data: Data(#"[trip]: Trip\(2024\).md"#.utf8))
+    try disk.create("Trip.canvas", data: Data(board.utf8))
+    let index = try VaultIndex(disk)
+    let plan = try index.plan(from: "Base.md", to: "New.md")
+    let warnings = index.manualReferences(from: plan.from)
+    XCTAssertEqual(warnings.filter { $0.contains("reference definition") }.count, 3)
+    XCTAssertTrue(
+      index.manualReferences(from: "Trip(2024).md").contains { $0.contains("Escaped.md") })
+    for label in ["property link", "Canvas file card"] {
+      XCTAssertTrue(warnings.contains { $0.contains(label) }, "\(warnings)")
+    }
+    let changed = try XCTUnwrap(plan.changes.first)
+    XCTAssertEqual(
+      String(decoding: changed.after, as: UTF8.self),
+      ref.replacingOccurrences(of: "[[Base#^camp]]", with: "[[New#^camp]]"))
+    XCTAssertEqual(try disk.file("Ref.md").read(), Data(ref.utf8))
+    XCTAssertEqual(try disk.file("Trip.canvas").read(), Data(board.utf8))
+    XCTAssertEqual(try disk.file("Base.md").read(), Data("Here ^camp".utf8))
+    XCTAssertThrowsError(try disk.file("New.md").read())
+  }
+
+  @MainActor func testHistoryAndNamedLayoutRecovery() throws {
+    let library = Library()
+    for name in ["A.md", "B.md", "C.md"] { library.index.addNote(name, body: "") }
+    library.navigate("A.md", fragment: "Start")
+    library.navigate("B.md", fragment: "^ref")
+    library.navigate("C.md")
+    library.travel(forward: false)
+    XCTAssertEqual(library.selection, "B.md")
+    XCTAssertEqual(library.anchor, "^ref")
+    library.travel(forward: true)
+    XCTAssertEqual(library.selection, "C.md")
+    library.travel(forward: false)
+    let disk = try temporaryVault()
+    let key = WorkspaceSettings.key(disk.root)
+    defer { UserDefaults.standard.removeObject(forKey: key) }
+    var settings = WorkspaceSettings()
+    settings.locations = [Visit(path: "B.md", fragment: "^ref")]
+    settings.layouts = [
+      SavedLayout(
+        name: "Trip", tabs: library.tabs, selection: library.selection, reference: "C.md",
+        query: "", history: library.trail)
+    ]
+    UserDefaults.standard.set(try JSONEncoder().encode(settings), forKey: key)
+    WorkspaceSettings.moved(["B.md": "New.md"], root: disk.root)
+    let reopened = WorkspaceSettings.decode(try XCTUnwrap(UserDefaults.standard.data(forKey: key)))
+    let restored = try XCTUnwrap(reopened.layouts.first).available(in: ["A.md", "New.md"])
+    let missing = try XCTUnwrap(reopened.layouts.first).available(in: ["A.md", "C.md"])
+    XCTAssertEqual(missing.history?.current, Visit(path: "A.md", fragment: "Start"))
+    XCTAssertEqual(missing.history?.forward, [Visit(path: "C.md")])
+    XCTAssertEqual(restored.selection, "New.md")
+    XCTAssertEqual(restored.history?.current, Visit(path: "New.md", fragment: "^ref"))
+    XCTAssertEqual(restored.history?.current, reopened.locations?.first)
+    XCTAssertNil(restored.reference)
+    XCTAssertEqual(restored.history?.forward, [])
+    XCTAssertEqual(restored.history?.back, [Visit(path: "A.md", fragment: "Start")])
+  }
+}

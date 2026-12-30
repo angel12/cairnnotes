@@ -86,6 +86,11 @@ struct NoteView: View {
   @State private var showingCommands = false
   @State private var pendingCommand: NoteCommand?
   @State private var properties: Properties?
+  @State private var suggestions: [VaultIndex.QuickResult] = []
+  @State private var suggestionRequest: LinkRequest?
+  @State private var linkRequest: LinkRequest?
+  @State private var pendingLink: (LinkRequest, String)?
+  @State private var pendingVisit: Visit?
   @State private var tableSheet: TableSheet?
   @State private var pendingCell: TableEdit?
   @StateObject private var recorder = NoteRecorder()
@@ -157,7 +162,7 @@ struct NoteView: View {
     .background { shortcuts }
     .onChange(
       of: showingOutline || showingCommands || properties != nil || tableSheet != nil
-        || previewImage != nil
+        || linkRequest != nil || previewImage != nil
         || confirmTrash
     ) { _, presented in
       library.noteSheetOpen = presented
@@ -174,6 +179,20 @@ struct NoteView: View {
       CommandPalette(commands: NoteCommand.allCases.filter(available)) { command in
         pendingCommand = command
         showingCommands = false
+      }
+    }
+    .sheet(item: $linkRequest, onDismiss: finishLink) { request in
+      LinkBrowser(index: library.index, request: request) { result, fragment in
+        if request.inserting {
+          guard editor.liveText.utf8.elementsEqual(request.source.utf8),
+            let markup = request.replacement(
+              result, fragment: fragment, index: library.index, from: path)
+          else { return false }
+          pendingLink = (request, markup)
+        } else {
+          pendingVisit = Visit(path: result.path, fragment: fragment)
+        }
+        return true
       }
     }
     .sheet(item: $properties) { model in
@@ -218,6 +237,7 @@ struct NoteView: View {
         return true
       }
     }
+    .task(id: bodyText) { await suggestLinks() }
     .task(id: bodyText) {
       guard dirty else { editingAudioLinks = links.filter(\.embed); return }
       guard bodyText.utf8.count > 32_000 else { return }
@@ -485,9 +505,76 @@ struct NoteView: View {
     .frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
   }
 
+  private func suggestLinks() async {
+    suggestions = []
+    suggestionRequest = nil
+    guard dirty, !editor.liveComposing, editor.liveSelection.length == 0 else { return }
+    let selection = editor.liveSelection
+    let request = LinkRequest(source: bodyText, selection: selection)
+    guard request.range.length > 0 else { return }
+    do { try await Task.sleep(for: .milliseconds(140)) } catch { return }
+    let term = String(request.query.prefix { $0 != "#" })
+    let matches = await Task.detached(priority: .userInitiated) { [snapshot = library.index] in
+      Array(snapshot.quickResults(term).prefix(5))
+    }.value
+    guard !Task.isCancelled, editor.liveSelection == selection else { return }
+    suggestionRequest = request
+    suggestions = matches
+  }
+
+  @ViewBuilder private var linkSuggestions: some View {
+    if let request = suggestionRequest, !suggestions.isEmpty {
+      ScrollView(.horizontal, showsIndicators: false) {
+        HStack {
+          Button("Dismiss", systemImage: "xmark") { suggestions = [] }.labelStyle(.iconOnly)
+          ForEach(suggestions, id: \.path) { result in
+            Button {
+              suggestions = []
+              guard editor.liveSelection.length == 0,
+                request.range
+                  == LinkRequest(source: editor.liveText, selection: editor.liveSelection).range,
+                let markup = request.replacement(
+                  result, fragment: request.fragment, index: library.index, from: path)
+              else { status = "Move the cursor to a Markdown link and try again."; return }
+              pendingLink = (request, markup)
+              finishLink()
+            } label: {
+              Text(verbatim: (result.alias.map { $0 + " · " } ?? "") + result.path)
+            }
+          }
+        }.padding(6).buttonStyle(.bordered)
+      }
+    }
+  }
+
+  private func finishLink() {
+    defer { pendingLink = nil; pendingVisit = nil }
+    if let visit = pendingVisit { library.navigate(visit.path, fragment: visit.fragment) }
+    if let (request, markup) = pendingLink {
+      guard available(.properties), editor.view.isEditable, !editor.liveComposing,
+        editor.liveText.utf8.elementsEqual(request.source.utf8)
+      else {
+        library.error = "The note changed. Reopen Insert link."
+        return
+      }
+      editor.expandFolds(at: request.range)
+      editor.insert(markup, at: request.range)
+    }
+  }
+
   private var linksMenu: some View {
     let incoming = library.index.backlinks(path)
     return Menu {
+      Button("Insert link…", systemImage: "link.badge.plus") {
+        linkRequest = LinkRequest(source: editor.liveText, selection: editor.liveSelection)
+      }.disabled(!available(.properties))
+      Button("Preview notes…", systemImage: "eye") {
+        linkRequest = LinkRequest(source: "", selection: NSRange(), target: "")
+      }
+      Button("Unlinked mentions…", systemImage: "text.magnifyingglass") {
+        library.action = .mentions
+      }
+      Button("Browse tags…", systemImage: "tag") { library.action = .tags }
       Section("Links in this note") {
         if links.isEmpty { Text("None") }
         ForEach(links, id: \.start) { link in
@@ -705,6 +792,7 @@ struct NoteView: View {
 
   private var footer: some View {
     VStack(spacing: 0) {
+      linkSuggestions
       Divider()
       HStack(spacing: 6) {
         Image(systemName: statusIcon.0).foregroundStyle(statusIcon.1)
@@ -790,6 +878,9 @@ struct NoteView: View {
   func follow(_ link: NoteLink) {
     guard let target = library.index.target(link, from: path) else {
       status = "Missing or ambiguous · " + link.target
+      if link.wiki {
+        linkRequest = LinkRequest(source: "", selection: NSRange(), target: link.target)
+      }
       return
     }
     if VaultIndex.isImage(target) {

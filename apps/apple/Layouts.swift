@@ -6,18 +6,22 @@ struct SavedLayout: Codable, Equatable {
   var selection: String?
   var reference: String?
   let query: String
+  var history: NavigationTrail?
 
   func available(in paths: [String]) -> Self {
     let valid = Set(paths)
     var copy = self
+    copy.history?.remap({ $0 }, valid: valid)
     copy.tabs = Array(tabs.filter(valid.contains).prefix(8))
     copy.selection = selection.flatMap { valid.contains($0) ? $0 : nil } ?? copy.tabs.first
+    copy.history?.reconcile(copy.selection)
     copy.reference = reference.flatMap { valid.contains($0) ? $0 : nil }
     return copy
   }
 }
 
 struct WorkspaceSettings: Codable {
+  var locations: [Visit]?
   var bookmarks = [String]()
   var layouts = [SavedLayout]()
   var searches = [String]()
@@ -72,8 +76,10 @@ struct WorkspaceSettings: Codable {
       return paths.map { moves[$0] ?? $0 }.filter { seen.insert($0).inserted }
     }
     bookmarks = remap(bookmarks)
+    locations = locations?.map { Visit(path: moves[$0.path] ?? $0.path, fragment: $0.fragment) }
     if let notes = todos?.notes { todos?.notes = remap(notes) }
     for i in layouts.indices {
+      layouts[i].history?.remap { moves[$0] ?? $0 }
       layouts[i].tabs = remap(layouts[i].tabs)
       layouts[i].selection = layouts[i].selection.map { moves[$0] ?? $0 }
       layouts[i].reference = layouts[i].reference.map { moves[$0] ?? $0 }
@@ -120,6 +126,23 @@ struct LayoutsView: View {
               update { $0.bookmarks.append(path) }
             }
           }
+          if let visit = library.trail.current, visit.fragment != nil,
+            !(settings.locations ?? []).contains(visit)
+          {
+            Button("Bookmark " + visit.title) {
+              update { $0.locations = ($0.locations ?? []) + [visit] }
+            }
+          }
+          ForEach(settings.locations ?? [], id: \.self) { visit in
+            HStack {
+              Button(visit.title) {
+                library.action = nil
+                library.navigate(visit.path, fragment: visit.fragment)
+              }.disabled(!library.index.documents.contains(visit.path))
+              Spacer()
+              remove { update { $0.locations?.removeAll { $0 == visit } } }
+            }
+          }
           ForEach(settings.bookmarks, id: \.self) { path in
             HStack {
               Button(path) {
@@ -148,7 +171,7 @@ struct LayoutsView: View {
             }
           }
           Text(
-            "Combine tag:, path:, task:, links:, linkedby: or is:orphan with OR. Prefix a term with a hyphen to exclude it."
+            "Try [region:west] (Lake OR Forest) -path:Archive. Search task-todo:pack or task-done:pack for checkbox text."
           ).font(.caption)
         }
         Section("Workspaces") {
@@ -156,7 +179,7 @@ struct LayoutsView: View {
           Button("Save tabs, reference and search") {
             let layout = SavedLayout(
               name: name, tabs: library.tabs, selection: library.selection,
-              reference: library.reference, query: library.search)
+              reference: library.reference, query: library.search, history: library.trail)
             update { $0.layouts.append(layout) }
             name = ""
           }.disabled(
@@ -167,7 +190,11 @@ struct LayoutsView: View {
               Button(layout.name) {
                 guard !library.locked else { return }
                 let next = layout.available(in: library.index.documents)
-                guard library.select(next.selection) else { return }
+                let history = next.history
+                guard library.select(next.selection, fragment: history?.current?.fragment) else {
+                  return
+                }
+                if let history, history.current?.path == next.selection { library.trail = history }
                 library.tabs = next.tabs
                 library.reference = next.reference
                 library.search = next.query

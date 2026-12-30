@@ -5,6 +5,7 @@ enum ReadingBlock: Equatable {
   case prose(String)
   case item(Int, String, String)
   case literal(String)
+  case query(String)
   case callout(String, String, Bool?)
   case diagram([FlowStep])
   case formula(String)
@@ -72,7 +73,11 @@ enum ReadingBlock: Equatable {
           i += 1
         }
         let code = lines[start..<i].joined(separator: "\n")
-        if i < lines.count, info == "mermaid", let steps = FlowStep.parse(code) {
+        if i < lines.count, info == "query",
+          !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+          blocks.append(.query(code))
+        } else if i < lines.count, info == "mermaid", let steps = FlowStep.parse(code) {
           blocks.append(.diagram(steps))
         } else {
           blocks.append(
@@ -333,6 +338,8 @@ private struct ReadingContent: View {
         Label(title, systemImage: folded.contains(i) ? "chevron.right" : "chevron.down")
           .font(level == 1 ? .title : level == 2 ? .title2 : .headline).bold()
       }.buttonStyle(.plain).padding(.top, 8)
+    case .query(let query):
+      EmbeddedQuery(query: query, index: index) { openDrawing($0, nil) }.id(query)
     case .literal(let value):
       Text(verbatim: value).font(.system(.body, design: .monospaced)).padding(10).background(
         .secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8)
@@ -497,5 +504,48 @@ struct ReadingLine {
       start = range.upperBound
     }
     text += parsed[start...]
+  }
+}
+
+private struct EmbeddedQuery: View {
+  let query: String
+  let index: VaultIndex
+  let open: (String) -> Void
+  @State private var page: SearchPage?
+  @State private var expanded = false
+
+  var body: some View {
+    DisclosureGroup(isExpanded: $expanded) {
+      if let page {
+        if let issue = page.issue { Text(issue) } else if page.paths.isEmpty { Text("No matches") }
+        ForEach(Array(page.paths.prefix(50)), id: \.self) { path in
+          Button {
+            open(path)
+          } label: {
+            VStack(alignment: .leading) {
+              Text(verbatim: path)
+              if let excerpt = page.contexts[path] { Text(verbatim: excerpt).font(.caption) }
+            }
+          }
+        }
+        if page.paths.count > 50 { Text("Showing the first 50 matches.") }
+      } else {
+        ProgressView()
+      }
+    } label: {
+      Label(query, systemImage: "magnifyingglass")
+    }
+    .task(id: expanded) {
+      guard expanded, page == nil else { return }
+      let worker = Task.detached(priority: .userInitiated) { [index, query] in
+        index.searchPage(query, limit: 51)
+      }
+      let result = await withTaskCancellationHandler {
+        await worker.value
+      } onCancel: {
+        worker.cancel()
+      }
+      if !Task.isCancelled { page = result }
+    }
   }
 }

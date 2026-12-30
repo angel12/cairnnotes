@@ -3,7 +3,7 @@ import SwiftUI
 extension VaultIndex {
   func map(query: String, focus: String?, depth: Int, isolates: Bool) -> GraphMap {
     let paths = documents
-    let matches = Set(search(query))
+    let matches = Set(searchPage(query).paths)
     var ids: [String: UInt32] = [:]
     for (i, path) in paths.enumerated() { ids[path] = UInt32(i) }
     var edges = [GraphEdge]()
@@ -56,6 +56,10 @@ struct GraphView: View {
           } label: {
             Label("Options", systemImage: "slider.horizontal.3").labelStyle(.iconOnly)
           }
+        }
+        if (try? NoteQuery.parse(query)) == nil {
+          Text("Unsupported search. Check operators, quotes, brackets and parentheses.")
+            .font(.caption).foregroundStyle(.secondary)
         }
         if let focus {
           Stepper("Depth \(depth) · \(focus)", value: $depth, in: 1...4).lineLimit(1)

@@ -213,3 +213,25 @@ fn utf16_offsets_follow_multibyte_text() {
     );
     assert_disjoint(&links);
 }
+
+#[test]
+fn aliases_are_top_level_yaml_strings_only() {
+    let aliases = |source: &str| cairn::index_note(source).aliases;
+    assert_eq!(
+        aliases("---\r\naliases: ['Camp, West', 山, 1, null]\r\n---\r\n"),
+        ["Camp, West", "山"]
+    );
+    assert_eq!(
+        aliases("---\nAliases:\n  - North # comment\n  - 'Trail'\n  - [nested]\n---\nBody"),
+        ["North", "Trail"]
+    );
+    assert_eq!(aliases("---\nalias: Old name\n---"), ["Old name"]);
+    for source in [
+        "aliases: body",
+        "---\nother:\n  aliases: nope\n---",
+        "---\naliases: [oops\n---",
+        "~~~\naliases: code\n~~~",
+    ] {
+        assert!(aliases(source).is_empty());
+    }
+}

@@ -326,6 +326,24 @@ final class VaultTests: XCTestCase {
     XCTAssertEqual(index.backlinks("North/Camp.md"), ["Welcome.md"])
   }
 
+  func testQuickSwitcherDisambiguatesAliasesAndRefreshesOnSave() {
+    var index = VaultIndex()
+    index.addNote("North/Base.md", body: "---\naliases: [Camping, Camp]\n---\n")
+    index.addNote("South/Base.md", body: "---\naliases:\n  - Camp\n---\n")
+    index.addNote("Camp.md", body: "[[Camp#Map]]")
+    index.addNote("Camping.md", body: "")
+    let results = index.quickResults(" camp ")
+    XCTAssertEqual(
+      results.map(\.path), ["Camp.md", "North/Base.md", "South/Base.md", "Camping.md"])
+    XCTAssertEqual(results.map(\.alias), [nil, "Camp", "Camp", nil])
+    XCTAssertEqual(index.quickMatches("south CAMP"), ["South/Base.md"])
+    index.saved(path: "South/Base.md", body: "---\nalias: Lake\n---\n")
+    XCTAssertTrue(index.quickMatches("south camp").isEmpty)
+    XCTAssertEqual(index.quickMatches("lake"), ["South/Base.md"])
+    index.saved(path: "South/Base.md", body: "aliases: Lake")
+    XCTAssertTrue(index.quickMatches("lake").isEmpty)
+  }
+
   func testQuickSwitcherRanksNamesBeforeFolders() throws {
     var index = try VaultIndex(bundledVault())
     XCTAssertEqual(index.quickMatches("  CAMP "), ["North/Camp.md", "South/Camp.md"])
