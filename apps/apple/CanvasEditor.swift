@@ -138,6 +138,7 @@ private struct CardForm: Identifiable {
   var y: Int32
   var target = ""
   var label = ""
+  var edges = [String: CanvasChange]()
   init(_ card: CanvasCard?, at origin: (x: Int32, y: Int32) = (0, 0)) {
     existing = card != nil
     x = card?.x ?? origin.x
@@ -446,6 +447,16 @@ private struct CardEditor: View {
         if form.existing, let scene {
           Section("Outgoing connections") {
             ForEach(scene.wires.filter { $0.source == form.id }, id: \.id) { wire in
+              if let change = form.edges[wire.id] {
+                switch change {
+                case .remove: Text("Connection will be removed")
+                case .styleEdge(_, let color, let arrow):
+                  Label(arrow ? "Arrow" : "Line", systemImage: "circle.fill")
+                    .foregroundStyle(CanvasCard.palette(color))
+                default: EmptyView()
+                }
+                Button("Reset connection") { form.edges[wire.id] = nil }
+              }
               Menu(
                 "Style → " + (scene.cards.first { $0.id == wire.target }?.caption ?? wire.target)
               ) {
@@ -453,10 +464,12 @@ private struct CardEditor: View {
                 ForEach(colors.indices, id: \.self) { i in
                   Menu(colors[i]) {
                     Button("Arrow") {
-                      submit([.styleEdge(id: wire.id, color: String(i + 1), arrow: true)])
+                      form.edges[wire.id] = .styleEdge(
+                        id: wire.id, color: String(i + 1), arrow: true)
                     }
                     Button("Line") {
-                      submit([.styleEdge(id: wire.id, color: String(i + 1), arrow: false)])
+                      form.edges[wire.id] = .styleEdge(
+                        id: wire.id, color: String(i + 1), arrow: false)
                     }
                   }
                 }
@@ -465,7 +478,7 @@ private struct CardEditor: View {
                 "Remove → " + (scene.cards.first { $0.id == wire.target }?.caption ?? wire.target),
                 role: .destructive
               ) {
-                submit([.remove(id: wire.id)])
+                form.edges[wire.id] = .remove(id: wire.id)
               }
             }
             Picker("Connect to", selection: $form.target) {
@@ -485,7 +498,7 @@ private struct CardEditor: View {
           ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
           ToolbarItem(placement: .confirmationAction) {
             Button("Apply") {
-              var changes: [CanvasChange] = []
+              var changes = Array(form.edges.values)
               if form.existing {
                 changes.append(
                   .update(id: form.id, content: form.value, width: form.width, height: form.height))

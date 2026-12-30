@@ -50,7 +50,7 @@ struct NoteAttachment {
       }
       try persist(embed)
     } else {
-      try disk.installNew(relative, data: data) { try persist(embed) }
+      try disk.installNew(relative, data: data, checkFolderCase: true) { try persist(embed) }
     }
     return relative
   }

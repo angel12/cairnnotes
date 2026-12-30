@@ -164,7 +164,7 @@ struct NoteView: View {
     .background { shortcuts }
     .onChange(
       of: showingOutline || showingCommands || properties != nil || tableSheet != nil
-        || linkRequest != nil || previewImage != nil
+        || linkRequest != nil || previewImage != nil || pdf != nil || pickingAttachment
         || confirmTrash
     ) { _, presented in
       library.noteSheetOpen = presented

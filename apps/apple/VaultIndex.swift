@@ -663,11 +663,13 @@ struct VaultIndex {
       }
     }
     for path in assets where path.lowercased().hasSuffix(".canvas") {
-      guard let disk = drawingDisk, let canvas = try? CanvasBuffer(file: disk.file(path)) else {
+      guard let disk = drawingDisk, let data = try? disk.file(path).read(limit: 16 * 1024 * 1024),
+        let source = String(data: data, encoding: .utf8), let canvas = try? inspectCanvas(source: source)
+      else {
         warnings.append(path + " · Canvas unavailable for review")
         continue
       }
-      for card in canvas.scene.cards where card.kind == "file" {
+      for card in canvas.cards where card.kind == "file" {
         if linkKey(path: card.caption) == linkKey(path: from)
           || linkKey(path: (card.caption as NSString).lastPathComponent) == linkKey(path: leaf)
         {

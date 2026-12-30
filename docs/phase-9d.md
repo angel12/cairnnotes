@@ -22,7 +22,7 @@ With the vault already open, `cairnnotes://open?file=Places%2FLake.md` offers to
 
 ## Canvas and Bases
 
-File cards show the first 320 characters of indexed Markdown for an exact vault path. In the source card's outgoing connections menu, choose a palette color and either a line or an arrow. This changes the connection immediately in the board draft. Save the board to publish it. Existing unknown JSON fields keep their original representation.
+File cards show the first 320 characters of indexed Markdown for an exact vault path. In the source card's outgoing connections menu, choose a palette color and either a line or an arrow. Apply commits pending connection and card changes together to the board draft. Cancel discards them. Save the board to publish it. Existing unknown JSON fields keep their original representation.
 
 For a single named table with direct columns, use the checkbox menu beside a row to toggle one existing lowercase YAML boolean. Review the note, property and proposed value before saving. The table closes and the vault reloads. A changed definition, changed note, recovery draft or unsupported frontmatter blocks the write. Cairn never rewrites the Base itself. Formula, custom setting and multi-view definitions stay read-only. Editing allows an optional exact Markdown filter and explicit column sorts. For example
 

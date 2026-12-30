@@ -111,6 +111,29 @@ extension MigrationTests {
         disk, note: "Dir/A.md", settings: settings))
   }
 
+  func testAttachmentScopeAndLocalNames() throws {
+    let disk = try temporaryVault()
+    try disk.create("Shared/Scan.pdf")
+    // Some simulators deny the alternate spelling but cannot create both folders.
+    do { try disk.folder("shared") } catch CocoaError.fileWriteFileExists {}
+    let exact = VaultDisk.folderIdentity(disk.root.appending(path: "Shared"))
+    let alternate = VaultDisk.folderIdentity(disk.root.appending(path: "shared"))
+    if exact == nil || exact != alternate {
+      XCTAssertThrowsError(
+        try disk.checkAttachmentScope(
+          note: "shared/Private.md", target: "Shared/scan.pdf", folder: "Shared"))
+    }
+    XCTAssertThrowsError(
+      try disk.checkAttachmentScope(note: "Private.md", target: "Shared/scan.pdf", folder: "Shared")
+    )
+    let file = CapturedFile(name: "scan.pdf", bytes: Data([1]))
+    let (_, numbered) = try file.install(disk, note: "Shared/Plan.md", settings: CaptureSettings())
+    XCTAssertEqual(numbered, "![[scan 2.pdf]]")
+    try disk.create("C#/Plan.md")
+    let (_, local) = try file.install(disk, note: "C#/Plan.md", settings: CaptureSettings())
+    XCTAssertEqual(local, "![[scan.pdf]]")
+  }
+
   func testSafeOpenLinksAndPages() throws {
     let disk = try temporaryVault()
     try disk.create("Dir/My Note.md")
@@ -132,7 +155,7 @@ extension MigrationTests {
     let page = try PDFLocation(path: "Guide.pdf", fragment: "page=2")
     XCTAssertNotNil(try page.open(bytes).page(at: page.page - 1))
     XCTAssertThrowsError(try PDFLocation(path: "Guide.pdf", fragment: "page=3").open(bytes))
-    XCTAssertEqual(try PDFLocation(path: "Guide.pdf", fragment: "page=3").page, 3)
+    XCTAssertEqual(try PDFLocation(path: "Guide.pdf", fragment: "page=2&selection=1,2").page, 2)
     XCTAssertThrowsError(try PDFLocation(path: "Guide.pdf", fragment: "page=0"))
   }
 
@@ -143,6 +166,11 @@ extension MigrationTests {
     let body = "---\r\ndone: false # keep\r\nunknown: 007\r\n---\r\nOriginal"
     try disk.create("List.base", data: Data(base.utf8))
     for path in ["A.md", "B.md"] { try disk.create(path, data: Data(body.utf8)) }
+    let aliases = base.replacingOccurrences(of: "file.name", with: "file")
+    XCTAssertEqual(editableBaseColumns(source: aliases), ["done"])
+    XCTAssertEqual(
+      editableBaseColumns(source: aliases.replacingOccurrences(of: "note.done", with: "note.file")),
+      ["file"])
     let choices = editableBaseColumns(source: base)
     XCTAssertEqual(choices, ["done"])
     XCTAssertEqual(editableBaseColumns(source: base + "unsupported: true\n"), [])

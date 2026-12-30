@@ -29,12 +29,21 @@ struct CapturedFile: Sendable {
     else { throw VaultIssue("Choose an attachment, not a vault document.") }
     let ext = (name as NSString).pathExtension
     let stem = (name as NSString).deletingPathExtension
+    let first = try settings.attachmentPath(name, beside: note)
+    let parent = try disk.file(first).url.deletingLastPathComponent()
+    let existing: Set<String>
+    do {
+      existing = Set(
+        try FileManager.default.contentsOfDirectory(atPath: parent.path).map { linkKey(path: $0) })
+    } catch CocoaError.fileReadNoSuchFile { existing = [] }
     for i in 1...100 {
       let candidate = i == 1 ? name : stem + " \(i)" + (ext.isEmpty ? "" : "." + ext)
+      guard !existing.contains(linkKey(path: candidate)) else { continue }
       let path = try settings.attachmentPath(candidate, beside: note)
-      let link = "![[/" + path + "]]"
-      guard let parsed = noteLinks(source: link).first, parsed.target == "/" + path,
-        parsed.length == link.utf16.count, !path.contains(where: { "#%[]|".contains($0) })
+      let target = settings.attachment == "./" ? candidate : "/" + path
+      let link = "![[" + target + "]]"
+      guard let parsed = noteLinks(source: link).first, parsed.target == target,
+        parsed.length == link.utf16.count
       else { throw VaultIssue("Rename the attachment or folder to use a plain filename.") }
       do {
         try disk.installNew(path, data: bytes, checkFolderCase: true)
@@ -45,17 +54,41 @@ struct CapturedFile: Sendable {
   }
 }
 
+extension VaultDisk {
+  // Folder identity distinguishes case-sensitive siblings and accepts aliases on
+  // case-insensitive volumes. Never infer share membership from folded names alone.
+  func checkAttachmentScope(note: String, target: String, folder: String) throws {
+    guard !folder.isEmpty else { return }
+    let count = folder.split(separator: "/").count
+    let shared = try file(folder).url
+    func inside(_ path: String) throws -> Bool {
+      let pieces = path.split(separator: "/")
+      guard pieces.count > count else { return false }
+      let ancestor = pieces.prefix(count).joined(separator: "/")
+      if ancestor.utf8.elementsEqual(folder.utf8) { return true }
+      let candidate = try file(ancestor).url
+      if let a = Self.folderIdentity(candidate), let b = Self.folderIdentity(shared) {
+        return a == b
+      }
+      guard linkKey(path: ancestor) != linkKey(path: folder) else {
+        throw VaultIssue("Use the exact spelling of the shared folder.")
+      }
+      return false
+    }
+    guard try inside(note) == inside(target) else {
+      throw VaultIssue("Keep the attachment in the same sync share as the note.")
+    }
+  }
+}
+
 extension Library {
   func attachmentSettings(for note: String) throws -> CaptureSettings {
     guard let root else { throw NoteError.changed }
     let target = try capture.attachmentPath("attachment.png", beside: note)
     if capture.attachment != "./" {
       for entry in try SavedPair.read(root) where !entry.folder.isEmpty {
-        let prefix = linkKey(path: entry.folder) + "/"
-        guard linkKey(path: note).hasPrefix(prefix) == linkKey(path: target).hasPrefix(prefix)
-        else {
-          throw VaultIssue("Keep the attachment in the same sync share as the note.")
-        }
+        try VaultDisk(root: root).checkAttachmentScope(
+          note: note, target: target, folder: entry.folder)
       }
     }
     try SavedPair.requireInkAccess(root, path: target)
@@ -79,7 +112,8 @@ struct PDFLocation: Identifiable {
       page = 1
       return
     }
-    guard fragment.hasPrefix("page="), let number = Int(fragment.dropFirst(5)), number > 0
+    guard fragment.hasPrefix("page="), let number = Int(fragment.dropFirst(5).prefix { $0 != "&" }),
+      number > 0
     else { throw VaultIssue("Use #page= followed by a positive page number.") }
     page = number
   }

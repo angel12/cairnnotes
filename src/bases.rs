@@ -259,6 +259,9 @@ struct Row<'a> {
     steps: usize,
     work: &'a mut Work,
 }
+// Bare file is the built-in path, while note.file is a YAML property.
+const FILE_ALIAS: &str = "file";
+
 impl Row<'_> {
     fn property(&mut self, key: &str, depth: usize) -> Query<Value> {
         self.work.charge(key.len())?;
@@ -277,7 +280,7 @@ impl Row<'_> {
                 .and_then(|x| x.to_str())
                 .unwrap_or_default()
                 .into(),
-            "file.path" | "file" => self.input.path.clone().into(),
+            "file.path" | FILE_ALIAS => self.input.path.clone().into(),
             "file.folder" => path
                 .parent()
                 .and_then(|x| x.to_str())
@@ -859,7 +862,7 @@ pub fn editable_base_columns(source: &str) -> Vec<String> {
     for column in &table.order {
         if matches!(
             column.as_str(),
-            "file.name" | "file.path" | "file.folder" | "file.ext"
+            FILE_ALIAS | "file.name" | "file.path" | "file.folder" | "file.ext"
         ) {
             continue;
         }
