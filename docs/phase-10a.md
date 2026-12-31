@@ -43,7 +43,7 @@ The evidence column describes how the original problem was found. The device obs
 | Ambiguous notes | Observed | Link to `[[Camp#Map]]` from outside two folders containing Camp.md. Reading view offers the matching paths and carries the heading to the chosen note. |
 | Dynamic Type | Observed | Change text size while editing. Formatted mode refreshes the whole note, including unchanged paragraphs, without reloading the buffer. Check selection, folds and undo on device. |
 | Private sync | Observed unpaired on iPad, paired flow inspected in code | Status, errors and preview come first. Review changes jumps to conflicts and the plan. Schedule and revision history open separately. Done uses the confirmation position. |
-| Vault options | Observed | Switching and Settings come before Go to and Maintenance. On mobile the menu ignores unrelated updates. Check sync progress in the note footer instead. |
+| Vault options | Observed | Switching and Settings come before Go to and Maintenance. On mobile the menu ignores unrelated updates. Vault options flags sync problems. Check progress in the note footer or Private sync → Status. |
 | Welcome | Observed | A first launch still opens Welcome. The folder button opens the picker directly. |
 | Sidebar | Observed on iPad | Open a nested note through the quick switcher. Returning to the sidebar reveals its parent folders and scrolls to the selection. |
 | Tables | Observed | An aliased wikilink alone no longer shows Tables. Detection waits for a pause in typing. |
@@ -95,6 +95,7 @@ The paired check (`scripts/roundtrip.sh`) runs the Mac and iPhone simulator suit
 | 6 | After the follow-up changes | 278 passed, restore passed | 279 passed, dictation skipped, restore passed |
 | 7 | First council fixes | New nested emphasis check failed | Same failure |
 | 8 | Parse link labels separately and preserve outer emphasis | 278 passed, restore passed | 279 passed, dictation skipped, restore passed |
+| 9 | Styled image labels and sync attention indicator | 279 passed, restore passed | 280 passed, dictation skipped, restore passed |
 
 Load averages were 50 to 160 on a 10-core Mac, and swap was nearly full when checked after run 4. The cause of those timeouts is unconfirmed. `testVaultSync` also failed on Mac in run 4 with the source that passed in run 2.
 

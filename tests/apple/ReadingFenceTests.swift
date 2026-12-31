@@ -20,6 +20,19 @@ final class ReadingFenceTests: XCTestCase {
     XCTAssertEqual(line.choices.values.first?.paths.sorted(), ["Trips/Camp.md", "Trips/camp.md"])
   }
 
+  func testReadingKeepsStylesAroundLiteralAndEmbeddedImages() throws {
+    var index = VaultIndex()
+    index.addNote("Camp.md", body: "")
+    let line = ReadingLine(
+      #"[**Camp** \![west]](Camp.md) [==Trail== ![Map](a.png)](Camp.md)"#,
+      index: index, path: "A.md", includeNotes: true)
+    XCTAssertEqual(String(line.text.characters), "Camp ![west] Trail Map")
+    XCTAssertTrue(
+      line.text.runs.first?.inlinePresentationIntent?.contains(.stronglyEmphasized) == true)
+    XCTAssertNotNil(line.text[try XCTUnwrap(line.text.range(of: "Trail"))].backgroundColor)
+    XCTAssertTrue(line.text.runs.allSatisfy { $0.imageURL == nil })
+  }
+
   func testReadingOffersAmbiguousNotesAndResolvesLocalImages() throws {
     var index = VaultIndex()
     index.addNote("North/Camp.md", body: "# Map")

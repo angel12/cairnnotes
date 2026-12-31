@@ -440,9 +440,9 @@ struct ReadingLine {
   var drawings: [URL: (path: String, fragment: String?)] = [:]
 
   init(_ value: String, index: VaultIndex, path: String, includeNotes: Bool = false) {
-    func inline(_ source: String) -> AttributedString {
-      if source.contains("`") { return AttributedString(source) }
-      if source.contains("$") { return AttributedString(ReadingMath.inline(source)) }
+    func inline(_ source: String, label: Bool = false) -> AttributedString {
+      if !label && source.contains("`") { return AttributedString(source) }
+      if !label && source.contains("$") { return AttributedString(ReadingMath.inline(source)) }
       var parsed =
         (try? AttributedString(
           markdown: source, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
@@ -494,20 +494,19 @@ struct ReadingLine {
           title = AttributedString(
             String(
               markup.dropFirst(2).dropLast(2).split(separator: "|", maxSplits: 1).last ?? ""))
-        } else if imageLabel, let parsed = try? AttributedString(markdown: markup) {
-          // Drop the inner image URL and empty image placeholder.
-          title = AttributedString(
-            String(parsed.characters).replacingOccurrences(of: "\u{fffc}", with: ""))
         } else {
           // Foundation drops emphasis inside links. Parse only the label,
           // whose last ]( before the destination excludes escaped lookalikes.
           guard let close = prefix.range(of: "](", options: .backwards) else { continue }
           let label = String(prefix[..<close.lowerBound].dropFirst(link.embed ? 2 : 1))
-          title =
-            (try? AttributedString(
-              markdown: label,
-              options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
-            ?? AttributedString(label)
+          let parsed = inline(label, label: true)
+          title = AttributedString()
+          for run in parsed.runs {
+            let part = parsed[run.range]
+            if run.imageURL != nil && part.characters.elementsEqual("\u{fffc}") { continue }
+            title += part
+          }
+          title.imageURL = nil
         }
         if title.characters.isEmpty { title = AttributedString(resolved ?? link.target) }
         if !matches.isEmpty { title = AttributedString("⚠ ") + title }
@@ -545,7 +544,7 @@ struct ReadingLine {
       guard let range = parsed[start...].range(of: marker) else { continue }
       text += parsed[start..<range.lowerBound]
       var styled = title
-      styled.backgroundColor = parsed[range].backgroundColor
+      if let color = parsed[range].backgroundColor { styled.backgroundColor = color }
       if let outer = parsed[range].inlinePresentationIntent {
         for run in title.runs {
           styled[run.range].inlinePresentationIntent = outer.union(

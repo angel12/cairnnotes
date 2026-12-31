@@ -294,6 +294,9 @@ struct SyncSettings: View {
       ScrollViewReader { proxy in
         Form {
           Section("Status") {
+            if let live = library.syncMessage, live != message {
+              Text(live).textSelection(.enabled)
+            }
             if deletes {
               Label(
                 "Missing local files will be proposed for deletion.",

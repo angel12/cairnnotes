@@ -916,7 +916,7 @@ struct Workspace: View {
               state: VaultMenuState(
                 root: library.root, current: library.currentPath,
                 recent: history.entries, selection: library.selection, locked: library.locked,
-                dirty: library.dirty)
+                dirty: library.dirty, attention: library.syncNeedsAttention)
             ) {
               Menu {
                 vaultMenuItems
@@ -1146,6 +1146,7 @@ struct Workspace: View {
     let selection: String?
     let locked: Bool
     let dirty: Bool
+    let attention: Bool
   }
 
   @ViewBuilder private var vaultMenuItems: some View {
@@ -1190,10 +1191,10 @@ struct Workspace: View {
       #endif
       Button("Private sync…", systemImage: "arrow.triangle.2.circlepath") { library.action = .sync }
         .disabled(library.dirty)
-      // On mobile keep live progress in the footer so polls don't close submenus.
-      #if os(macOS)
-        if let message = library.syncMessage { Text(message) }
-      #endif
+      // Keep changing progress text out of open submenus.
+      if library.syncNeedsAttention {
+        Label("Sync needs attention", systemImage: "exclamationmark.triangle")
+      }
       Button("New folder", systemImage: "folder.badge.plus") { library.action = .folder }
       Menu("Maintenance", systemImage: "wrench.and.screwdriver") {
         Button("Refresh", systemImage: "arrow.clockwise") {
