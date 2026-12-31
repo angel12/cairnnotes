@@ -87,10 +87,10 @@ extension Library {
       guard !Self.agentReviewBlocked(root, target: path) else {
         throw VaultIssue("Another window is still saving. Try again in a moment.")
       }
-      guard !openElsewhere(path) else {
-        throw VaultIssue("“" + path + "” is open in another window. Check the item there.")
-      }
     #endif
+    guard !openElsewhere(path) else {
+      throw VaultIssue("“" + path + "” is open in another window. Check the item there.")
+    }
     let stale = VaultIssue("“" + path + "” changed. Check the updated list and try again.")
     guard let body = index.text[path], body.utf8.elementsEqual(todo.source.utf8),
       let marker = Int(exactly: todo.task.marker)
@@ -222,8 +222,14 @@ extension [TodoGroup] {
   /// Saved with the vault, so its own list shows the same notes.
   func setScope(_ scope: TodoScope) {
     guard library != nil else { return }
-    self.scope = scope
     var next = saved
+    if let latest = next.todos, latest != self.scope {
+      // A rename or another window changed the choice. Show it instead of undoing it.
+      self.scope = latest
+      list()
+      return
+    }
+    self.scope = scope
     next.todos = scope
     if let encoded = try? JSONEncoder().encode(next) {
       UserDefaults.standard.set(encoded, forKey: settings)
@@ -257,6 +263,7 @@ extension [TodoGroup] {
     if unreadable > 0 {
       return unreadable == 1 ? "1 note could not be read." : "\(unreadable) notes could not be read."
     }
+    if library?.index.completeNoteNames == false { return "Some folders could not be read." }
     return nil
   }
 
@@ -266,9 +273,21 @@ extension [TodoGroup] {
     guard !window.shows(root.appending(path: todo.path)) else {
       throw VaultIssue("“" + todo.path + "” is open. Check the item there.")
     }
-    guard !VaultReservation.isHeld(try SyncIdentity.account(root)) else {
-      throw VaultIssue("“" + root.lastPathComponent + "” is updating. Try again in a moment.")
+    for folder in VaultDisk.containing(todo.path, in: root) {
+      let name = folder.root.lastPathComponent
+      if let account = try? SyncIdentity.account(folder.root), VaultReservation.isHeld(account) {
+        throw VaultIssue("“" + name + "” is updating. Try again in a moment.")
+      }
+      let disk = VaultDisk(root: folder.root)
+      guard !disk.hasPendingMove else {
+        throw VaultIssue("Open “" + name + "” to finish an interrupted move, then try again.")
+      }
+      guard !disk.hasDraft(folder.path) else {
+        throw VaultIssue("“" + folder.path + "” has unsaved edits in “" + name + "”.")
+      }
     }
+    // No draft is left on disk, so one seen while listing has been resolved.
+    library.index.drafts.removeAll { $0.path == todo.path }
     defer {
       groups?.relist(todo.path, from: library.index)
       // A listing already under way read the older text.

@@ -148,7 +148,13 @@ extension Library {
         self?.error = error.localizedDescription
       }
     }) { [weak self] in
-      if let todo, self?.selection == todo.path { self?.markerJump = todo }
+      if let todo {
+        if self?.selection == todo.path {
+          self?.markerJump = todo
+        } else {
+          self?.error = "“" + todo.path + "” is no longer in “" + url.lastPathComponent + "”."
+        }
+      }
       do { try await history.remember(url, replacing: entry, requested: requested) } catch {
         self?.error = "Opened the vault, but could not remember it. " + error.localizedDescription
       }

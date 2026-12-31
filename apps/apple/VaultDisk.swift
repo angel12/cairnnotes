@@ -282,6 +282,21 @@ struct VaultDisk: Sendable {
     }
   }
 
+  /// An interrupted move still has links to rewrite, and expects the notes as they are.
+  var hasPendingMove: Bool { fm.fileExists(atPath: journal.path) }
+
+  /// `path` as seen from every folder that contains it. Any of them can be a vault
+  /// too, with drafts and moves of its own for the same file.
+  static func containing(_ path: String, in root: URL) -> [(root: URL, path: String)] {
+    let base = root.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+    let parts = base + path.components(separatedBy: "/")
+    guard parts.count > 2 else { return [] }
+    return (2..<parts.count).map { depth in
+      (URL(filePath: "/" + parts[1..<depth].joined(separator: "/")),
+        parts[depth...].joined(separator: "/"))
+    }
+  }
+
   // The background indexer may retire an already-saved checkpoint while a
   // window is editing. Compare and replace it under the same lock.
   private static let canvasLock = NSLock()
