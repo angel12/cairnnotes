@@ -146,11 +146,7 @@ extension EditorSession {
       view.insertingLiteral = true
       defer { view.insertingLiteral = previous }
       if let range { view.selectedRange = range }
-      if text.isEmpty && view.selectedRange.length > 0 {
-        view.deleteBackward()
-      } else {
-        view.insertText(text)
-      }
+      view.insertText(text)
     #endif
   }
   func reveal(_ fragment: String, in text: String) {

@@ -86,15 +86,10 @@ import SwiftUI
     if expandFolds(at: range) || expandFolds(at: edit.range) { return true }
     #if os(macOS)
       view.breakUndoCoalescing()
-      insert(edit.replacement, at: edit.range)
+    #endif
+    insert(edit.replacement, at: edit.range)
+    #if os(macOS)
       view.breakUndoCoalescing()
-    #else
-      if edit.replacement.isEmpty {
-        view.selectedRange = edit.range
-        view.deleteBackward()
-      } else {
-        insert(edit.replacement, at: edit.range)
-      }
     #endif
     return true
   }
