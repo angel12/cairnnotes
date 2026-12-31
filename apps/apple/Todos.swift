@@ -127,21 +127,217 @@ extension Library {
   }
 }
 
+extension [TodoGroup] {
+  mutating func relist(_ path: String, from index: VaultIndex) {
+    guard let i = firstIndex(where: { $0.path == path }) else { return }
+    if let group = index.todos(note: path) { self[i] = group } else { remove(at: i) }
+  }
+}
+
+/// A remembered vault read for its to-dos without opening it in a window.
+@MainActor @Observable final class TodoVault: Identifiable {
+  /// Folder access lasts as long as the list needs it.
+  private final class Access: Sendable {
+    let url: URL
+    private let scoped: Bool
+    init(_ url: URL) {
+      self.url = url
+      scoped = url.startAccessingSecurityScopedResource()
+    }
+    deinit { if scoped { url.stopAccessingSecurityScopedResource() } }
+  }
+
+  private struct Contents: Sendable {
+    let access: Access
+    let index: VaultIndex
+    let templates: Set<String>
+    let settings: String
+  }
+
+  let entry: RecentVault
+  nonisolated var id: String { entry.id }
+  /// Never shown in a window. It lends the vault the same checks and writes as an open one.
+  private(set) var library: Library?
+  private(set) var groups: [TodoGroup]?
+  private(set) var failed = false
+  private(set) var scope = TodoScope()
+  private var unreadable = 0
+  @ObservationIgnored private var access: Access?
+  @ObservationIgnored private var templates = Set<String>()
+  @ObservationIgnored private var settings = ""
+  @ObservationIgnored private var loading: Task<Void, Never>?
+  @ObservationIgnored private var listing: Task<Void, Never>?
+
+  init(_ entry: RecentVault) {
+    self.entry = entry
+    // Slow or missing volumes must not hold up the other vaults.
+    let work = Task.detached(priority: .userInitiated) {
+      let access = Access(try entry.resolve())
+      // Leave drafts and unfinished moves to the window that opens this vault.
+      let index = try VaultIndex(VaultDisk(root: access.url), recoverDrafts: false)
+      return Contents(
+        access: access, index: index,
+        templates: Set(CaptureSettings.load(access.url).templates(in: index.paths)),
+        settings: WorkspaceSettings.key(access.url))
+    }
+    loading = Task { [weak self] in
+      let result = await withTaskCancellationHandler {
+        await work.result
+      } onCancel: {
+        work.cancel()
+      }
+      guard !Task.isCancelled else { return }
+      self?.loaded(result)
+    }
+  }
+
+  deinit {
+    loading?.cancel()
+    listing?.cancel()
+  }
+
+  private func loaded(_ result: Result<Contents, Error>) {
+    guard case .success(let contents) = result else {
+      failed = true
+      return
+    }
+    let library = Library()
+    // Not a window, so window-wide saves and reloads leave it alone.
+    library.windowClosed()
+    library.root = contents.access.url
+    library.index = contents.index
+    self.library = library
+    access = contents.access
+    templates = contents.templates
+    settings = contents.settings
+    scope = saved.todos ?? TodoScope()
+    unreadable = contents.index.paths.count { contents.index.text[$0] == nil }
+    list()
+  }
+
+  private var saved: WorkspaceSettings {
+    WorkspaceSettings.decode(UserDefaults.standard.data(forKey: settings) ?? Data())
+  }
+
+  /// Saved with the vault, so its own list shows the same notes.
+  func setScope(_ scope: TodoScope) {
+    guard library != nil else { return }
+    self.scope = scope
+    var next = saved
+    next.todos = scope
+    if let encoded = try? JSONEncoder().encode(next) {
+      UserDefaults.standard.set(encoded, forKey: settings)
+    }
+    list()
+  }
+
+  private func list() {
+    guard let library else { return }
+    listing?.cancel()
+    let work = Task.detached(priority: .userInitiated) {
+      [index = library.index, scope, templates, previous = groups ?? []] in
+      index.todos(in: scope, excluding: templates, previous: previous)
+    }
+    listing = Task { [weak self] in
+      let next = await withTaskCancellationHandler {
+        await work.value
+      } onCancel: {
+        work.cancel()
+      }
+      guard !Task.isCancelled else { return }
+      self?.groups = next
+      self?.listing = nil
+    }
+  }
+
+  /// What the list should say about this vault besides its items.
+  var notice: String? {
+    if failed { return "Unavailable. Reconnect its drive, or use Open vault… to locate it." }
+    if groups == nil { return "Reading notes…" }
+    if unreadable > 0 {
+      return unreadable == 1 ? "1 note could not be read." : "\(unreadable) notes could not be read."
+    }
+    return nil
+  }
+
+  func toggle(_ todo: Todo, from window: Library) throws {
+    guard let library, let root = library.root else { throw NoteError.unavailable }
+    // Vaults can overlap, and the editor would keep the older text.
+    guard !window.shows(root.appending(path: todo.path)) else {
+      throw VaultIssue("“" + todo.path + "” is open. Check the item there.")
+    }
+    guard !VaultReservation.isHeld(try SyncIdentity.account(root)) else {
+      throw VaultIssue("“" + root.lastPathComponent + "” is updating. Try again in a moment.")
+    }
+    defer {
+      groups?.relist(todo.path, from: library.index)
+      // A listing already under way read the older text.
+      if listing != nil { list() }
+    }
+    try library.toggle(todo)
+  }
+}
+
 struct TodosView: View {
   enum Filter: String, CaseIterable { case open = "Open", done = "Completed", all = "All" }
   @ObservedObject var library: Library
+  @ObservedObject private var history: RecentVaults
   @AppStorage private var data: Data
+  @AppStorage("cairn.todoAllVaults") private var allVaults = false
+  /// Paths of the vaults left out of All vaults.
+  @AppStorage("cairn.todoHiddenVaults") private var hiddenData = Data()
+  @State private var others: [TodoVault] = []
   @State private var filter = Filter.open
   @State private var query = ""
   @State private var groups: [TodoGroup]?
   /// Items toggled here stay listed, so a mistaken tap can be undone in place.
-  @State private var touched = Set<Todo.ID>()
+  @State private var touched: [String: Set<Todo.ID>] = [:]
   @State private var choosing = false
   @State private var error: String?
 
-  init(library: Library, root: URL) {
+  init(library: Library, root: URL, history: RecentVaults = .shared) {
     self.library = library
+    self.history = history
     _data = AppStorage(wrappedValue: Data(), WorkspaceSettings.key(root))
+  }
+
+  private var current: String { library.currentPath ?? "" }
+  private var hidden: Set<String> {
+    (try? JSONDecoder().decode(Set<String>.self, from: hiddenData)) ?? []
+  }
+  private func setHidden(_ hidden: Set<String>) {
+    if let encoded = try? JSONEncoder().encode(hidden) { hiddenData = encoded }
+  }
+  private var otherEntries: [RecentVault] { history.entries.filter { $0.id != current } }
+  private var spansVaults: Bool { allVaults && !otherEntries.isEmpty }
+  private var wanted: [RecentVault] {
+    spansVaults ? otherEntries.filter { !hidden.contains($0.id) } : []
+  }
+  private func title(_ id: String) -> String {
+    history.entries.first { $0.id == id }.map(history.title) ?? (id as NSString).lastPathComponent
+  }
+
+  /// One vault's part of the list. `vault` is nil for the open vault.
+  private struct Listing: Identifiable {
+    let id: String
+    let vault: TodoVault?
+    var groups: [TodoGroup]
+  }
+
+  private var listings: [Listing] {
+    var result: [Listing] = []
+    if !spansVaults || !hidden.contains(current) {
+      result.append(Listing(id: current, vault: nil, groups: groups ?? []))
+    }
+    guard spansVaults else { return result }
+    result += others.map { Listing(id: $0.id, vault: $0, groups: $0.groups ?? []) }
+    // A vault inside another one lists the same files. Show each file once.
+    var seen = Set<String>()
+    for i in result.indices {
+      let root = result[i].vault?.library?.currentPath ?? result[i].id
+      result[i].groups.removeAll { !seen.insert(root + "/" + $0.path).inserted }
+    }
+    return result
   }
 
   private var scope: TodoScope { WorkspaceSettings.decode(data).todos ?? TodoScope() }
@@ -156,8 +352,9 @@ struct TodosView: View {
     let scope: TodoScope
   }
 
-  private func visible(_ groups: [TodoGroup]) -> [TodoGroup] {
-    groups.compactMap { group in
+  private func visible(_ listing: Listing) -> [TodoGroup] {
+    let touched = touched[listing.id] ?? []
+    return listing.groups.compactMap { group in
       let items = group.items.filter { item in
         (filter == .all || item.task.checked == (filter == .done) || touched.contains(item.id))
           && (query.isEmpty || item.task.text.localizedCaseInsensitiveContains(query)
@@ -168,6 +365,7 @@ struct TodosView: View {
   }
 
   var body: some View {
+    let listings = listings
     NavigationStack {
       VStack(spacing: 0) {
         VStack(spacing: 10) {
@@ -179,9 +377,16 @@ struct TodosView: View {
             Button(scopeLabel, systemImage: "folder") { choosing = true }
               .accessibilityHint("Choose notes and folders")
             Spacer()
-            if let groups {
-              Text("\(groups.reduce(0) { $0 + $1.items.count { !$0.task.checked } }) open")
+            if groups != nil {
+              let items = listings.flatMap(\.groups).flatMap(\.items)
+              Text("\(items.count { !$0.task.checked }) open")
                 .foregroundStyle(.secondary).monospacedDigit()
+            }
+            if !otherEntries.isEmpty {
+              Picker("Vaults", selection: $allVaults) {
+                Text("This vault").tag(false)
+                Text("All vaults").tag(true)
+              }.pickerStyle(.menu).labelsHidden().fixedSize()
             }
           }.font(.callout)
           if let error {
@@ -190,15 +395,28 @@ struct TodosView: View {
           }
         }.padding()
         Divider()
-        content.frame(maxWidth: .infinity, maxHeight: .infinity)
+        content(listings).frame(maxWidth: .infinity, maxHeight: .infinity)
       }
       .navigationTitle("To-dos")
       .toolbar { Button("Done") { library.action = nil } }
       .navigationDestination(isPresented: $choosing) {
-        TodoScopeView(index: library.index, scope: Binding(get: { scope }, set: setScope))
+        let own = Binding(get: { scope }, set: setScope)
+        if spansVaults {
+          TodoVaultsView(
+            current: current, index: library.index, scope: own, others: others,
+            entries: otherEntries, title: title,
+            hidden: Binding(get: { hidden }, set: setHidden))
+        } else {
+          TodoScopeView(index: library.index, scope: own)
+        }
       }
       .onAppear { library.autosave() }
-      .onChange(of: filter) { touched = [] }
+      .onChange(of: filter) { touched = [:] }
+      .onChange(of: wanted, initial: true) { _, wanted in
+        others = wanted.map { entry in
+          others.first { $0.entry == entry } ?? TodoVault(entry)
+        }
+      }
       .task(id: Request(revision: library.indexRevision, scope: scope)) {
         let work = Task.detached(priority: .userInitiated) {
           [index = library.index, scope, templates = Set(library.templates), previous = groups ?? []]
@@ -216,31 +434,59 @@ struct TodosView: View {
   }
 
   private var scopeLabel: String {
+    if spansVaults {
+      let count = wanted.count + (hidden.contains(current) ? 0 : 1)
+      return count == 1 ? "1 vault" : "\(count) vaults"
+    }
     if scope.everything { return "All notes" }
     let count = scope.folders.count + scope.notes.count
     return count == 0 ? "Choose notes…" : count == 1 ? "1 selected" : "\(count) selected"
   }
 
-  @ViewBuilder private var content: some View {
-    if let groups {
-      let shown = visible(groups)
-      if !shown.isEmpty {
+  @ViewBuilder private func content(_ listings: [Listing]) -> some View {
+    if groups != nil {
+      let shown = listings.map { Listing(id: $0.id, vault: $0.vault, groups: visible($0)) }
+      let notices = others.filter { $0.notice != nil }
+      if !notices.isEmpty || shown.contains(where: { !$0.groups.isEmpty }) {
         List {
-          ForEach(shown) { group in
+          ForEach(shown) { listing in
+            ForEach(listing.groups) { group in
+              Section {
+                ForEach(group.items) { row($0, in: listing) }
+              } header: {
+                header(group.path, vault: spansVaults ? title(listing.id) : nil)
+              }
+            }
+          }
+          if !notices.isEmpty {
             Section {
-              ForEach(group.items) { row($0) }
-            } header: {
-              header(group.path)
+              ForEach(notices) { vault in
+                Label {
+                  Text("\(title(vault.id)): \(vault.notice ?? "")")
+                } icon: {
+                  if vault.groups == nil && !vault.failed {
+                    ProgressView().controlSize(.small)
+                  } else {
+                    Image(systemName: "exclamationmark.triangle")
+                  }
+                }.font(.callout).foregroundStyle(.secondary)
+              }
             }
           }
         }
-      } else if !scope.everything && scope.folders.isEmpty && scope.notes.isEmpty {
+      } else if spansVaults && listings.isEmpty {
+        ContentUnavailableView {
+          Label("No vaults selected", systemImage: "folder")
+        } actions: {
+          Button("Choose vaults…") { choosing = true }
+        }
+      } else if !spansVaults && !scope.everything && scope.folders.isEmpty && scope.notes.isEmpty {
         ContentUnavailableView {
           Label("No notes selected", systemImage: "folder")
         } actions: {
           Button("Choose notes…") { choosing = true }
         }
-      } else if groups.isEmpty {
+      } else if listings.allSatisfy(\.groups.isEmpty) {
         ContentUnavailableView(
           "No to-dos", systemImage: "checklist",
           description: Text("Add a line such as “- [ ] Pack the tent” to a note."))
@@ -255,33 +501,51 @@ struct TodosView: View {
     }
   }
 
-  private func header(_ path: String) -> some View {
+  private func header(_ path: String, vault: String?) -> some View {
     let name = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
     let folder = (path as NSString).deletingLastPathComponent
     return HStack(spacing: 6) {
       Text(name).fontWeight(.semibold)
       if !folder.isEmpty { Text(folder).foregroundStyle(.secondary) }
+      if let vault {
+        Spacer()
+        Text(vault).foregroundStyle(.secondary).truncationMode(.head)
+      }
     }.lineLimit(1).textCase(nil).help(path)
   }
 
-  private func row(_ todo: Todo) -> some View {
+  private func toggle(_ todo: Todo, in listing: Listing) {
+    do {
+      if let vault = listing.vault {
+        try vault.toggle(todo, from: library)
+      } else {
+        try library.toggle(todo)
+      }
+      touched[listing.id, default: []].insert(todo.id)
+      error = nil
+    } catch { self.error = error.localizedDescription }
+    // Show the note as it is now, without waiting for the next scan.
+    if listing.vault == nil { groups?.relist(todo.path, from: library.index) }
+  }
+
+  private func open(_ todo: Todo, in listing: Listing) {
+    if let vault = listing.vault {
+      guard let root = vault.library?.root else { return }
+      library.openFolder(root, history: history, replacing: vault.entry, showing: todo)
+    } else {
+      library.navigate(todo.path)
+      guard library.selection == todo.path else { return }
+      library.markerJump = todo
+    }
+    library.action = nil
+  }
+
+  private func row(_ todo: Todo, in listing: Listing) -> some View {
     let task = todo.task
     let title = task.text.isEmpty ? "Untitled" : task.text
     return HStack(alignment: .firstTextBaseline, spacing: 10) {
       Button {
-        do {
-          try library.toggle(todo)
-          touched.insert(todo.id)
-          error = nil
-        } catch { self.error = error.localizedDescription }
-        // Show the note as it is now, without waiting for the next scan.
-        if let i = groups?.firstIndex(where: { $0.path == todo.path }) {
-          if let group = library.index.todos(note: todo.path) {
-            groups?[i] = group
-          } else {
-            groups?.remove(at: i)
-          }
-        }
+        toggle(todo, in: listing)
       } label: {
         Image(systemName: task.checked ? "checkmark.circle.fill" : "circle")
           .foregroundStyle(task.checked ? Color.green : Color.secondary).imageScale(.large)
@@ -292,10 +556,7 @@ struct TodosView: View {
       .accessibilityValue(task.checked ? "Done" : "Open")
       .disabled(library.locked)
       Button {
-        library.navigate(todo.path)
-        guard library.selection == todo.path else { return }
-        library.markerJump = todo
-        library.action = nil
+        open(todo, in: listing)
       } label: {
         VStack(alignment: .leading, spacing: 2) {
           Text(verbatim: title).strikethrough(task.checked).lineLimit(4)
@@ -305,11 +566,57 @@ struct TodosView: View {
           }
         }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
       }
-      .accessibilityHint("Opens the note")
+      .accessibilityHint(listing.vault == nil ? "Opens the note" : "Opens the note in its vault")
       .disabled(library.locked)
     }
     .buttonStyle(.plain)
     .padding(.leading, CGFloat(min(task.depth, 4)) * 20)
+  }
+}
+
+/// Which vaults All vaults reads, and the notes chosen in each.
+private struct TodoVaultsView: View {
+  let current: String
+  let index: VaultIndex
+  @Binding var scope: TodoScope
+  let others: [TodoVault]
+  let entries: [RecentVault]
+  let title: (String) -> String
+  @Binding var hidden: Set<String>
+
+  var body: some View {
+    List {
+      Section {
+        toggle(current)
+        ForEach(entries) { toggle($0.id) }
+      } header: {
+        Text("Vaults")
+      } footer: {
+        Text("Vaults you have opened on this device appear here.")
+      }
+      Section("Notes and folders") {
+        if !hidden.contains(current) {
+          NavigationLink(title(current)) { TodoScopeView(index: index, scope: $scope) }
+        }
+        ForEach(others) { vault in
+          if let library = vault.library {
+            NavigationLink(title(vault.id)) {
+              TodoScopeView(
+                index: library.index,
+                scope: Binding(get: { vault.scope }, set: { vault.setScope($0) }))
+            }
+          }
+        }
+      }
+    }.navigationTitle("Choose vaults")
+  }
+
+  private func toggle(_ id: String) -> some View {
+    Toggle(
+      title(id),
+      isOn: Binding(
+        get: { !hidden.contains(id) },
+        set: { if $0 { hidden.remove(id) } else { hidden.insert(id) } }))
   }
 }
 

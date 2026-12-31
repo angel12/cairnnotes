@@ -139,15 +139,16 @@ extension Library {
 
   func openFolder(
     _ url: URL, history: RecentVaults, replacing entry: RecentVault? = nil,
-    requested: ContinuousClock.Instant = .now
+    requested: ContinuousClock.Instant = .now, showing todo: Todo? = nil
   ) {
-    open(url, report: entry == nil, onFailure: { [weak self] error in
+    open(url, select: todo?.path, report: entry == nil, onFailure: { [weak self] error in
       if let entry {
         self?.reopenFailed(entry, history: history, requested: requested)
       } else {
         self?.error = error.localizedDescription
       }
     }) { [weak self] in
+      if let todo, self?.selection == todo.path { self?.markerJump = todo }
       do { try await history.remember(url, replacing: entry, requested: requested) } catch {
         self?.error = "Opened the vault, but could not remember it. " + error.localizedDescription
       }

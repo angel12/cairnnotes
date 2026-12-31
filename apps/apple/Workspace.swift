@@ -46,11 +46,8 @@ enum VaultAction: String, Identifiable {
 
     /// Another window shows this note and would keep the older text after a write here.
     func openElsewhere(_ path: String) -> Bool {
-      guard let file = root?.appending(path: path).resolvingSymlinksInPath() else { return false }
-      return Self.windows.allObjects.contains { window in
-        guard window !== self, let base = window.root, let open = window.selection else { return false }
-        return base.appending(path: open).resolvingSymlinksInPath() == file
-      }
+      guard let file = root?.appending(path: path) else { return false }
+      return Self.windows.allObjects.contains { $0 !== self && $0.shows(file) }
     }
 
     func reloadAgentChange(_ root: URL, path: String) {
@@ -70,6 +67,12 @@ enum VaultAction: String, Identifiable {
 
     func windowAppeared() { Self.windows.add(self) }
   #endif
+  /// The open note is this file, perhaps through another vault that contains it.
+  func shows(_ file: URL) -> Bool {
+    guard let root, let selection else { return false }
+    return root.appending(path: selection).resolvingSymlinksInPath() == file.resolvingSymlinksInPath()
+  }
+
   @Published var capture = CaptureSettings() {
     didSet {
       templates = capture.templates(in: index.paths)
