@@ -202,33 +202,53 @@ final class TodoTests: XCTestCase {
     XCTAssertEqual(kept.todos, renamed.todos)
   }
 
-  @MainActor func testOverlappingVaultCannotChangeTheOpenNote() async throws {
-    let disk = try seed()
-    let window = try library(disk, select: "Work/Plan.md")
-    let vault = TodoVault(try RecentVault.make(disk.root.appending(path: "Work")))
+  @MainActor func testOverlappingVaultsGuardEachOther() async throws {
+    let disk = try temporaryVault()
+    // Composed on disk. URL would spell it decomposed and miss the outer draft.
+    let folder = "Caf\u{e9}"
+    XCTAssertEqual(mkdir(disk.root.path + "/" + folder, 0o755), 0)
+    let before = Data("- [ ] Draft\n".utf8)
+    let outer = VaultDisk(root: disk.root)
+    let inner = VaultDisk(root: disk.root.appending(path: folder))
+    try inner.create("Plan.md", data: before)
+    addTeardownBlock {
+      for folder in [outer.recovery, outer.state, inner.recovery] {
+        try? FileManager.default.removeItem(at: folder)
+      }
+    }
+    let window = try library(disk)
+    let path = try XCTUnwrap(window.index.paths.first)
+    let row = try todo("Draft", in: window.index)
+    let vault = TodoVault(try RecentVault.make(inner.root))
     let groups = try await listed(vault)
-    let plan = try XCTUnwrap(groups.first { $0.path == "Plan.md" }?.items.first)
-    let before = try disk.file("Work/Plan.md").read()
-    XCTAssertThrowsError(try vault.toggle(plan, from: window))
+    let item = try XCTUnwrap(groups.first?.items.first)
 
-    // With its window closed, the outer vault's draft, move and sync still count.
-    let elsewhere = Library()
+    window.navigate(path)
+    XCTAssertThrowsError(try vault.toggle(item, from: window), "Open in the editor")
     window.windowClosed()
-    let app = VaultDisk(root: disk.root)
-    addTeardownBlock { try? FileManager.default.removeItem(at: app.recovery) }
-    try app.checkpoint("- [ ] Kept\n", path: "Work/Plan.md", original: before)
-    XCTAssertThrowsError(try vault.toggle(plan, from: elsewhere))
-    try app.clear("Work/Plan.md")
-    let journal = app.recovery.appending(path: "move.json")
+    let elsewhere = Library()
+
+    try outer.checkpoint("- [ ] Kept\n", path: path, original: before)
+    XCTAssertThrowsError(try vault.toggle(item, from: elsewhere), "Outer draft")
+    try outer.clear(path)
+    // An earlier version kept its journal by path until the vault is next opened.
+    try FileManager.default.createDirectory(at: outer.state, withIntermediateDirectories: true)
+    let journal = outer.state.appending(path: "move.json")
     try Data("{}".utf8).write(to: journal)
-    XCTAssertThrowsError(try vault.toggle(plan, from: elsewhere))
+    XCTAssertThrowsError(try vault.toggle(item, from: elsewhere), "Outer move")
     try FileManager.default.removeItem(at: journal)
-    let install = VaultReservation(try SyncIdentity.account(disk.root))
+    let install = VaultReservation(try SyncIdentity.account(outer.root))
     await install.acquire()
-    XCTAssertThrowsError(try vault.toggle(plan, from: elsewhere))
+    XCTAssertThrowsError(try vault.toggle(item, from: elsewhere), "Outer sync")
     install.release()
-    XCTAssertEqual(try disk.file("Work/Plan.md").read(), before)
-    try vault.toggle(plan, from: elsewhere)
+
+    // The same file listed by the outer vault respects the inner one.
+    try inner.checkpoint("- [ ] Kept\n", path: "Plan.md", original: before)
+    XCTAssertThrowsError(try window.toggle(row), "Inner draft")
+    try inner.clear("Plan.md")
+    XCTAssertEqual(try inner.file("Plan.md").read(), before)
+    try vault.toggle(item, from: elsewhere)
+    XCTAssertEqual(try inner.file("Plan.md").read(), Data("- [x] Draft\n".utf8))
   }
 
   @MainActor func testMissingVaultIsReported() async throws {

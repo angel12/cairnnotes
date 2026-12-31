@@ -83,6 +83,17 @@ extension Library {
     guard !disk.hasDraft(path) else {
       throw VaultIssue("“" + path + "” has unsaved edits in another window or a kept draft.")
     }
+    // One vault can sit inside another, each with its own drafts, moves and syncs.
+    for folder in VaultDisk.containing(path, in: root) {
+      let name = folder.root.lastPathComponent
+      if let account = try? SyncIdentity.account(folder.root), VaultReservation.isHeld(account) {
+        throw VaultIssue("“" + name + "” is updating. Try again in a moment.")
+      }
+      guard !VaultDisk(root: folder.root).awaitsRecovery(folder.path) else {
+        throw VaultIssue(
+          "“" + name + "” has a draft or an interrupted move. Open that vault to finish it first.")
+      }
+    }
     #if os(macOS)
       guard !Self.agentReviewBlocked(root, target: path) else {
         throw VaultIssue("Another window is still saving. Try again in a moment.")
@@ -273,21 +284,10 @@ extension [TodoGroup] {
     guard !window.shows(root.appending(path: todo.path)) else {
       throw VaultIssue("“" + todo.path + "” is open. Check the item there.")
     }
-    for folder in VaultDisk.containing(todo.path, in: root) {
-      let name = folder.root.lastPathComponent
-      if let account = try? SyncIdentity.account(folder.root), VaultReservation.isHeld(account) {
-        throw VaultIssue("“" + name + "” is updating. Try again in a moment.")
-      }
-      let disk = VaultDisk(root: folder.root)
-      guard !disk.hasPendingMove else {
-        throw VaultIssue("Open “" + name + "” to finish an interrupted move, then try again.")
-      }
-      guard !disk.hasDraft(folder.path) else {
-        throw VaultIssue("“" + folder.path + "” has unsaved edits in “" + name + "”.")
-      }
+    // A draft seen while listing may have been resolved since.
+    if !VaultDisk(root: root).hasDraft(todo.path) {
+      library.index.drafts.removeAll { $0.path == todo.path }
     }
-    // No draft is left on disk, so one seen while listing has been resolved.
-    library.index.drafts.removeAll { $0.path == todo.path }
     defer {
       groups?.relist(todo.path, from: library.index)
       // A listing already under way read the older text.
