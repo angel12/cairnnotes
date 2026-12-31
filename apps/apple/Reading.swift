@@ -453,7 +453,8 @@ struct ReadingLine {
       let visible = String(parsed.characters)
       for match in visible.matches(of: #/==([^=\r\n]+)==(?!=)/#).reversed() {
         guard !match.1.allSatisfy(\.isWhitespace),
-          let range = Range(NSRange(match.range, in: visible), in: parsed)
+          let range = Range(NSRange(match.range, in: visible), in: parsed),
+          !parsed[range].runs.contains(where: { $0.inlinePresentationIntent?.contains(.code) == true })
         else { continue }
         var marked = AttributedString(
           parsed[

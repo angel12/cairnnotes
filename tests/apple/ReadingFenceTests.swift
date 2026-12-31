@@ -24,9 +24,9 @@ final class ReadingFenceTests: XCTestCase {
     var index = VaultIndex()
     index.addNote("Camp.md", body: "")
     let line = ReadingLine(
-      #"[**Camp** \![west]](Camp.md) [==Trail== ![Map](a.png)](Camp.md)"#,
+      #"[**Camp** \![west]](Camp.md) [==Trail== ![Map](a.png) `==flag==`](Camp.md)"#,
       index: index, path: "A.md", includeNotes: true)
-    XCTAssertEqual(String(line.text.characters), "Camp ![west] Trail Map")
+    XCTAssertEqual(String(line.text.characters), "Camp ![west] Trail Map ==flag==")
     XCTAssertTrue(
       line.text.runs.first?.inlinePresentationIntent?.contains(.stronglyEmphasized) == true)
     XCTAssertNotNil(line.text[try XCTUnwrap(line.text.range(of: "Trail"))].backgroundColor)

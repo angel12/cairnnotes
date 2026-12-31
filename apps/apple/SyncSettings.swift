@@ -661,6 +661,7 @@ struct SyncSettings: View {
             try SavedPair.store(
               root, replacing: connections, with: connections.filter { $0 != saved })
             library.automaticSyncResults[saved.folder] = nil
+            library.syncNeedsAttention = false
             library.syncMessage = nil
             library.action = nil
           } catch { self.error = error.localizedDescription }
