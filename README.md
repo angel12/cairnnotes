@@ -81,6 +81,10 @@ Run `xcodegen generate` once in each existing checkout after this update. Both D
 
 ## Editing and navigation
 
+In **Formatted** mode, press Return in a Markdown list to continue the bullet, advance the number or start an unchecked task. Return in the middle splits the item. Return on an empty item removes its marker and indentation, keeping any blockquote prefix. Existing numbers below the edit stay unchanged. Use **Source** for a plain newline.
+
+Type `/` on a blank line for block suggestions. Tap a choice or press Tab to insert the first match. Tab and Shift-Tab also indent and outdent list items or selected lines. Move the caret onto an image, table or callout to [preview it below the editor](docs/phase-10b.md).
+
 Open **☰ → Commands** (⌘P) in a note to filter the available actions. Use the arrow keys and Return to run one. The palette includes Source and Formatted modes, Save, sync, template settings and formatting actions. Use ⌘B or ⌘I to wrap a selection in bold or italic Markdown. **Highlight selection** wraps text in `==`. Formatted mode highlights plain text between paired markers and reveals the markers on the active line.
 
 **Find and replace** (⌘F) searches the open note’s Markdown, including unsaved edits, in Source and Formatted modes. Use the arrows or ⌘G and ⇧⌘G to wrap through matches. Toggle **Match case** for case-sensitive searches. Expand the replacement field to change the selected match or choose **Replace All** for one undoable edit. An empty replacement deletes matches. Replace All limits the combined inserted text to 16 MiB. Escape closes the bar.

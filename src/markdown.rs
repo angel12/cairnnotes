@@ -225,7 +225,16 @@ pub(crate) fn task_marker(source: &str, range: Range<usize>) -> Range<usize> {
 #[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
 pub struct MarkdownTables {
     pub tables: Vec<Vec<Vec<String>>>,
+    /// Original UTF-16 source ranges, in the same order as the displayed tables.
+    pub ranges: Vec<MarkdownRange>,
     pub notices: Vec<String>,
+}
+
+/// Half-open UTF-16 range in the original Markdown source.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MarkdownRange {
+    pub start: u64,
+    pub end: u64,
 }
 
 /// Tables kept per document.
@@ -322,6 +331,41 @@ fn table_budget_prefix(source: &str) -> usize {
     source.len()
 }
 
+/// Return disjoint exclusions for all candidate markers in a single pass.
+/// Include the unread tail so shortcuts stay disabled beyond the parser budget.
+#[uniffi::export]
+pub fn table_and_html_ranges(source: &str) -> Vec<MarkdownRange> {
+    let doc = crate::comments::Markdown::new(source);
+    let text = doc.text.as_ref();
+    let readable = table_budget_prefix(text);
+    let options = Options::ENABLE_TABLES | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
+    let mut ranges = Vec::new();
+    let mut previous = 0;
+    let mut position = 0;
+    let mut push = |range: Range<usize>| {
+        if range.end <= previous {
+            return;
+        }
+        let start = range.start.max(previous);
+        let offset = position + source[previous..start].encode_utf16().count() as u64;
+        position = offset + source[start..range.end].encode_utf16().count() as u64;
+        previous = range.end;
+        ranges.push(MarkdownRange {
+            start: offset,
+            end: position,
+        });
+    };
+    for (event, range) in Parser::new_ext(&text[..readable], options).into_offset_iter() {
+        if matches!(event, Event::Start(Tag::Table(_) | Tag::HtmlBlock)) {
+            push(doc.original(range));
+        }
+    }
+    if readable < text.len() {
+        push(doc.offset(readable, false)..source.len());
+    }
+    ranges
+}
+
 /// Extract text cells for the table viewer, ignoring fenced examples.
 /// Shared folders can deliver hostile Markdown, so tables, cells per table,
 /// total cells read and cell length are all capped; a notice reports each cut.
@@ -331,8 +375,12 @@ pub fn markdown_tables(source: &str) -> MarkdownTables {
 }
 
 fn read_tables(source: &str, target: Option<usize>) -> (MarkdownTables, Option<Range<usize>>) {
+    let original = source;
     let doc = crate::comments::Markdown::new(source);
     let source = doc.text.as_ref();
+    let mut table_range = 0..0;
+    let mut previous = 0;
+    let mut position = 0;
     let mut selected = None;
     let mut depth = 0;
     let options = Options::ENABLE_TABLES | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
@@ -348,7 +396,10 @@ fn read_tables(source: &str, target: Option<usize>) -> (MarkdownTables, Option<R
     let mut clipped = false;
     let mut cell_clipped = false;
     let mut skipped = 0;
-    let mut finish = |rows: Vec<Vec<String>>, truncated: bool, result: &mut MarkdownTables| {
+    let mut finish = |rows: Vec<Vec<String>>,
+                      truncated: bool,
+                      result: &mut MarkdownTables,
+                      range: Range<usize>| {
         if result.tables.len() >= MAX_TABLES {
             skipped += 1;
             return;
@@ -367,6 +418,14 @@ fn read_tables(source: &str, target: Option<usize>) -> (MarkdownTables, Option<R
                 rows.len()
             ));
         }
+        // Tables are disjoint and emitted in document order. Convert each byte once.
+        let start = position + original[previous..range.start].encode_utf16().count() as u64;
+        position = start + original[range.clone()].encode_utf16().count() as u64;
+        previous = range.end;
+        result.ranges.push(MarkdownRange {
+            start,
+            end: position,
+        });
         result.tables.push(rows);
     };
     for (event, range) in Parser::new_ext(&source[..readable], options).into_offset_iter() {
@@ -377,6 +436,7 @@ fn read_tables(source: &str, target: Option<usize>) -> (MarkdownTables, Option<R
         }
         match event {
             Event::Start(Tag::Table(_)) => {
+                table_range = doc.original(range.clone());
                 if target == Some(result.tables.len()) && depth == 1 && !doc.touches_gap(&range) {
                     selected = Some(doc.original(range));
                 }
@@ -408,13 +468,23 @@ fn read_tables(source: &str, target: Option<usize>) -> (MarkdownTables, Option<R
                     rows.push(row);
                 }
             }
-            Event::End(TagEnd::Table) => finish(std::mem::take(&mut rows), truncated, &mut result),
+            Event::End(TagEnd::Table) => finish(
+                std::mem::take(&mut rows),
+                truncated,
+                &mut result,
+                table_range.clone(),
+            ),
             _ => {}
         }
     }
     // Keep what was read of a table cut off by the read limit.
     if !rows.is_empty() {
-        finish(std::mem::take(&mut rows), truncated, &mut result);
+        finish(
+            std::mem::take(&mut rows),
+            truncated,
+            &mut result,
+            table_range.clone(),
+        );
     }
     if skipped > 0 {
         result.notices.push(format!(

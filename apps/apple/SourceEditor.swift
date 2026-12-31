@@ -12,6 +12,7 @@ import SwiftUI
   }()
   var noteURL: URL?
   let presentation = MarkdownPresentation()
+  let context = EditorContext()
   var mode = EditorMode.formatted
   private var pendingStyle: Task<Void, Never>?
 
@@ -69,10 +70,37 @@ import SwiftUI
     return true
   }
 
+  /// Return in the editable preview is a single native edit. Keep composition,
+  /// selections, undo and Source mode under the platform's normal handling.
+  func continueList(at range: NSRange) -> Bool {
+    guard mode == .formatted, view.isEditable, range.length == 0,
+      range == liveSelection, !liveComposing, view.undoManager?.isUndoing != true,
+      view.undoManager?.isRedoing != true
+    else { return false }
+    #if os(macOS)
+      guard view.selectedRanges.count == 1 else { return false }
+    #else
+      guard !view.insertingLiteral else { return false }
+    #endif
+    guard let edit = ListContinuation.plan(liveText, caret: range.location) else { return false }
+    if expandFolds(at: range) || expandFolds(at: edit.range) { return true }
+    #if os(macOS)
+      view.breakUndoCoalescing()
+    #endif
+    insert(edit.replacement, at: edit.range)
+    #if os(macOS)
+      view.breakUndoCoalescing()
+    #endif
+    return true
+  }
+
   func refresh() {
     defer { layoutPeers() }
     pendingStyle?.cancel()
     pendingStyle = nil
+    context.update(
+      mode == .formatted && view.isEditable && !liveComposing ? liveSelection : nil,
+      revision: liveEdits.revision, session: self)
     if liveComposing { return updateSelectionCount(nil) }
     #if os(macOS)
       guard let storage = view.textStorage else { return }
@@ -142,6 +170,17 @@ import SwiftUI
         text.wrappedValue = session.liveText
         session.refresh()
       }
+      func textView(_ textView: NSTextView, doCommandBy command: Selector) -> Bool {
+        if command == #selector(NSResponder.insertTab(_:)) {
+          return session.indentLines(outdent: false, keyboard: true)
+        }
+        if command == #selector(NSResponder.insertBacktab(_:)) {
+          return session.indentLines(outdent: true, keyboard: true)
+        }
+        return command == #selector(NSResponder.insertNewline(_:))
+          && session.continueList(at: textView.selectedRange())
+      }
+
       // A delete at a fold boundary first shows what it would remove.
       func textView(
         _ textView: NSTextView, shouldChangeTextIn range: NSRange, replacementString: String?
@@ -226,7 +265,8 @@ import SwiftUI
       func textView(
         _ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String
       ) -> Bool {
-        !session.expandFolds(at: range) || textView.undoManager?.isUndoing == true
+        if text == "\n", session.continueList(at: range) { return false }
+        return !session.expandFolds(at: range) || textView.undoManager?.isUndoing == true
           || textView.undoManager?.isRedoing == true
       }
       func textViewDidChange(_ view: UITextView) {

@@ -10,6 +10,107 @@ import XCTest
 #endif
 
 final class NativeTests: XCTestCase {
+  @MainActor func testListReturnUsesNativeEditorAndUndo() throws {
+    let session = EditorSession()
+    let view = session.view
+    let original = "- [x] Camp 🌲"
+    var model = original
+    let delegate = SourceEditor.Delegate(
+      Binding(get: { model }, set: { model = $0 }), session: session)
+    defer { withExtendedLifetime(delegate) {} }
+    #if os(macOS)
+      let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 500, height: 500), styleMask: .titled,
+        backing: .buffered, defer: false)
+      window.contentView = view
+      window.makeFirstResponder(view)
+      view.string = original
+      func pressReturn() { view.doCommand(by: #selector(NSResponder.insertNewline(_:))) }
+    #else
+      let window = try XCTUnwrap(
+        UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first?.keyWindow)
+      view.frame = window.bounds
+      window.addSubview(view)
+      defer { view.removeFromSuperview() }
+      view.becomeFirstResponder()
+      view.text = original
+      func pressReturn() { view.insertText("\n") }
+    #endif
+    view.delegate = delegate
+    session.liveSelection = NSRange(location: original.utf16.count, length: 0)
+    let undo = try XCTUnwrap(view.undoManager)
+    undo.removeAllActions()
+    pressReturn()
+    let next = original + "\n- [ ] "
+    XCTAssertEqual(session.liveText, next)
+    XCTAssertEqual(model, next)
+    XCTAssertEqual(session.liveCaret, next.utf16.count)
+    undo.undo()
+    XCTAssertEqual(session.liveText, original)
+    undo.redo()
+    XCTAssertEqual(session.liveText, next)
+    session.liveSelection = NSRange(location: next.utf16.count, length: 0)
+    pressReturn()
+    XCTAssertEqual(session.liveText, original + "\n")
+    XCTAssertEqual(model, session.liveText)
+    session.mode = .source
+    session.liveSelection = NSRange(location: original.utf16.count, length: 0)
+    pressReturn()
+    XCTAssertEqual(session.liveText, original + "\n\n")
+    session.mode = .formatted
+    let end = NSRange(location: original.utf16.count, length: 0)
+    session.liveSelection = end
+    session.insert("\n")
+    XCTAssertEqual(session.liveText, original + "\n\n\n")
+    session.liveSelection = NSRange(location: 6, length: 4)
+    XCTAssertFalse(session.continueList(at: session.liveSelection))
+    #if os(iOS)
+      session.liveSelection = end
+      XCTAssertFalse(delegate.textView(view, shouldChangeTextIn: end, replacementText: "\n"))
+      XCTAssertEqual(session.liveText, next + "\n\n\n")
+      XCTAssertEqual(model, session.liveText)
+    #endif
+  }
+
+  @MainActor func testBlockEditsKeepNativeSelectionAndDelegateInSync() throws {
+    let session = EditorSession()
+    let view = session.view
+    var model = ""
+    let delegate = SourceEditor.Delegate(
+      Binding(get: { model }, set: { model = $0 }), session: session)
+    view.delegate = delegate
+    defer { withExtendedLifetime(delegate) {} }
+    session.insert("- Camp")
+    #if os(macOS)
+      view.doCommand(by: #selector(NSResponder.insertTab(_:)))
+    #else
+      XCTAssertTrue(session.indentLines(outdent: false, keyboard: true))
+    #endif
+    XCTAssertEqual(model, "  - Camp")
+    XCTAssertEqual(session.liveCaret, 8)
+    XCTAssertTrue(session.indentLines(outdent: false, keyboard: true))
+    XCTAssertEqual(model, "  - Camp")
+    XCTAssertTrue(session.indentLines(outdent: true, keyboard: true))
+    XCTAssertEqual(model, "- Camp")
+    session.insert("\n- ")
+    for suffix in ["", "> quote"] {
+      session.insert(suffix)
+      XCTAssertTrue(session.indentLines(outdent: false, keyboard: true))
+      XCTAssertEqual(model, "- Camp\n  - " + suffix)
+      XCTAssertTrue(session.indentLines(outdent: true, keyboard: true))
+    }
+    session.insert("/task", at: NSRange(location: 7, length: model.utf16.count - 7))
+    session.context.findOpen = true
+    XCTAssertFalse(session.indentLines(outdent: false, keyboard: true))
+    session.context.findOpen = false
+    XCTAssertTrue(session.indentLines(outdent: false, keyboard: true))
+    XCTAssertEqual(model, "- Camp\n- [ ] ")
+    XCTAssertEqual(session.liveCaret, model.utf16.count)
+    view.isEditable = false
+    XCTAssertFalse(session.indentLines(outdent: false))
+    XCTAssertEqual(session.liveText, model)
+  }
+
   @MainActor func testImagePasteAfterTabRoundTrip() throws {
     let disk = try temporaryVault()
     let library = Library()

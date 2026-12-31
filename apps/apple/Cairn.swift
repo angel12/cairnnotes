@@ -152,6 +152,14 @@ struct NoteView: View {
         editable: !busy && !syncPending && !library.loading && original != nil,
         session: editor, mode: mode
       )
+      if mode == .formatted, findRequest == nil, original != nil {
+        BlockTools(
+          context: editor.context, editor: editor, source: bodyText, index: library.index,
+          disk: disk, path: path, editTable: openTables
+        )
+        .disabled(
+          busy || syncPending || library.loading || library.noteSheetOpen || library.action != nil)
+      }
       #if os(iOS)
         if !tools.rawValue.isEmpty {
           ScrollView(.horizontal, showsIndicators: false) {
@@ -179,6 +187,7 @@ struct NoteView: View {
       if !recordings.isEmpty || (mode == .formatted && !images.isEmpty) { attachments }
       footer
     }
+    .onChange(of: findRequest) { _, request in editor.context.findOpen = request != nil }
     .onChange(of: recorder.active) { _, active in library.recording = active }
     .alert(
       "Recording",
@@ -553,6 +562,7 @@ struct NoteView: View {
     case .italic: editor.wrap("*")
     case .highlight: editor.wrap("==")
     case .code: editor.wrap("`")
+    case .indent, .outdent: editor.indentLines(outdent: command == .outdent)
     case .move: library.action = .move
     case .settings: library.action = .capture
     case .preferences:
@@ -705,6 +715,19 @@ struct NoteView: View {
       tables: hasTables, templates: library.templates)
   }
 
+  private func openTables() {
+    guard !busy, !syncPending, !library.loading, original != nil,
+      !editor.liveComposing, editor.view.isEditable
+    else { return }
+    let source = editor.liveText
+    let result = markdownTables(source: source)
+    if result.tables.isEmpty {
+      status = result.notices.first ?? "No Markdown tables found."
+    } else {
+      tableSheet = TableSheet(source: source, result: result)
+    }
+  }
+
   private var noteMenu: some View {
     Menu {
       Picker("Editor mode", selection: $mode) {
@@ -739,15 +762,8 @@ struct NoteView: View {
       Button("Properties…", systemImage: "list.bullet.rectangle") { run(.properties) }.disabled(
         !available(.properties))
       if hasTables {
-        Button("Tables", systemImage: "tablecells") {
-          let source = editor.liveText
-          let result = markdownTables(source: source)
-          if result.tables.isEmpty {
-            status = result.notices.first ?? "No Markdown tables found."
-          } else {
-            tableSheet = TableSheet(source: source, result: result)
-          }
-        }.disabled(busy || syncPending || original == nil || editor.liveComposing)
+        Button("Tables", systemImage: "tablecells", action: openTables).disabled(
+          busy || syncPending || original == nil || editor.liveComposing)
       }
       Divider()
       insertMenu

@@ -53,6 +53,31 @@ private let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0
   }
 #else
   final class CairnTextView: UITextView {
+    var insertingLiteral = false
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+      if presses.count == 1, let key = presses.first?.key, key.keyCode == .keyboardTab,
+        key.modifierFlags.intersection([.command, .control, .alternate]).isEmpty,
+        let coordinator = delegate as? SourceEditor.Delegate,
+        coordinator.session.indentLines(outdent: key.modifierFlags.contains(.shift), keyboard: true)
+      {
+        return
+      }
+      super.pressesBegan(presses, with: event)
+    }
+
+    // UIKit can send keyboard input directly through UIKeyInput without
+    // asking the delegate first. Both paths use the same checked edit.
+    override func insertText(_ text: String) {
+      if text == "\n", !insertingLiteral,
+        let coordinator = delegate as? SourceEditor.Delegate,
+        coordinator.session.continueList(at: selectedRange)
+      {
+        return
+      }
+      super.insertText(text)
+    }
+
     var pasteImage: ((Data) -> Void)?
     var activate: ((Int) -> Bool)?
     static let readableWidth: CGFloat = 700
@@ -88,6 +113,8 @@ private let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0
         pasteImage(bytes)
         return
       }
+      insertingLiteral = true
+      defer { insertingLiteral = false }
       super.paste(sender)
     }
     @objc func hitNote(_ tap: UITapGestureRecognizer) {
@@ -115,6 +142,9 @@ extension EditorSession {
     #if os(macOS)
       view.insertText(text, replacementRange: range ?? view.selectedRange())
     #else
+      let previous = view.insertingLiteral
+      view.insertingLiteral = true
+      defer { view.insertingLiteral = previous }
       if let range { view.selectedRange = range }
       view.insertText(text)
     #endif

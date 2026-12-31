@@ -51,14 +51,14 @@ extension View {
 #if os(iOS)
   struct MobileTools: RawRepresentable, Equatable {
     static let choices: [NoteCommand] = [
-      .bold, .italic, .highlight, .code, .find, .outline, .properties, .save,
+      .bold, .italic, .highlight, .code, .find, .outline, .properties, .save, .indent, .outdent,
     ]
     static let standard = MobileTools()
     private init() { rawValue = "0123" }
     let rawValue: String
     init?(rawValue: String) {
       guard Set(rawValue).count == rawValue.count,
-        rawValue.allSatisfy({ "01234567".contains($0) })
+        rawValue.allSatisfy({ "0123456789".contains($0) })
       else { return nil }
       self.rawValue = rawValue
     }

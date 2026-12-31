@@ -75,6 +75,10 @@ Prioritize anything that hides unsaved work, blocks editing or makes the next ac
 
 Keep the [production readiness checks](phase-8e.md#remaining-device-checks) open until there is physical-device and recovery evidence.
 
+## Phase 10B · Editor experience
+
+[Apple editor changes](phase-10b.md) add list continuation, indentation, slash commands and contextual previews for images, tables and callouts. Keep physical keyboard, input method, accessibility and compact screen checks open until verified on devices.
+
 ## Original engineering baseline
 
 1. Create a synthetic vault with duplicate basenames, mixed link styles, relative URLs, nested tags, YAML comments, unknown plugin syntax, Unicode filenames, CRLF, a Canvas, a Base and binary attachments. Record hashes and expected link destinations in a test directory outside the vault.

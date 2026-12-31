@@ -4,6 +4,8 @@ This file lists changes that matter to people who run or build Cairn. The server
 
 ## Unreleased
 
+- Formatted mode continues lists on Return, offers block commands when you type `/` and previews nearby images, tables and callouts. Indent and Outdent are available in Commands and the mobile toolbar settings.
+
 - Theme, keyboard shortcuts and the mobile editing toolbar moved from Bookmarks and workspaces to **Settings** in Vault options (⌘, on Mac).
 - The note menu now groups its less common actions under Insert, Go to and Manage note.
 - Reading view shows links to other notes by their label and opens them. Choose between matching notes when a link is ambiguous. Standalone local image embeds display in place.
