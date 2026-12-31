@@ -88,12 +88,9 @@ enum EditorPreview: Equatable {
     let current = Self.line(in: text, selection.location)
     let candidates =
       current.blank ? [before(current), after(current)].compactMap { $0 } : [current]
-    // Most caret moves are in prose, which needs no document parse.
-    var spans: [MarkdownSpan]?
+    lazy var spans = markdownSpans(source: source)
     func literal(_ location: Int) -> Bool {
-      let all = spans ?? markdownSpans(source: source)
-      spans = all
-      return all.contains { span in
+      spans.contains { span in
         let range = NSRange(location: Int(span.start), length: Int(span.length))
         guard NSLocationInRange(location, range), NSMaxRange(range) <= text.length else {
           return false
@@ -130,14 +127,23 @@ enum EditorPreview: Equatable {
       {
         return .image(image)
       }
-      guard candidate.text.hasPrefix(">") else { continue }
+      guard candidate.text.hasPrefix(">"),
+        let quote = spans.first(where: {
+          $0.style == .quote && $0.start <= candidate.range.location
+            && candidate.range.location < $0.start + $0.length
+        })
+      else { continue }
       var above = [Line]()
-      while let next = before(above.last ?? candidate), next.text.hasPrefix(">") {
+      while let next = before(above.last ?? candidate), next.range.location >= quote.start,
+        next.text.hasPrefix(">")
+      {
         above.append(next)
       }
       var lines = Array(above.reversed()) + [candidate]
       let caret = above.count
-      while let next = after(lines[lines.count - 1]), next.text.hasPrefix(">") {
+      while let next = after(lines[lines.count - 1]),
+        next.range.location < quote.start + quote.length, next.text.hasPrefix(">")
+      {
         lines.append(next)
       }
       if let callout = findCallout(lines, caret: caret, path: path, index: index, literal: literal)

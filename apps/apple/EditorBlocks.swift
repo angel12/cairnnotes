@@ -82,6 +82,10 @@ enum SlashBlock: String, CaseIterable {
           && $0.start <= start && start < $0.start + $0.length
       })
     else { return nil }
+    // A lone slash command can be the first cell of a pipe-free table row.
+    if source.contains("|"),
+      markdownTables(source: source).ranges.contains(where: { $0.start <= start && start < $0.end })
+    { return nil }
     // Raw HTML blocks don't emit styling spans. Check whether a Markdown
     // block can actually begin here without changing the native text.
     if source.contains("<") {

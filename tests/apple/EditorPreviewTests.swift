@@ -119,7 +119,10 @@ final class EditorPreviewTests: XCTestCase {
     XCTAssertEqual(try callout("> [!tip]¦").map { String($0.title.characters) }, "Tip")
     XCTAssertEqual(try callout("> [!tip]\n> Body\n¦")?.kind, "tip")
     XCTAssertEqual(try callout("> [!note]\n> > Inner¦")?.literal, true)
-    for text in ["> Quote¦", "```\n> [!note]¦\n```", "> [!note]\nLazy¦", "[!note]¦"] {
+    for text in [
+      "<pre>\n> [!note] Literal\n> body¦\n</pre>", "> Quote¦", "```\n> [!note]¦\n```",
+      "> [!note]\nLazy¦", "[!note]¦",
+    ] {
       XCTAssertNil(try find(text), text)
     }
   }

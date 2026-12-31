@@ -28,7 +28,8 @@ final class BlockEditTests: XCTestCase {
 
   func testSlashOnlyAtStandaloneProseLine() throws {
     for body in [
-      "<pre>\n/task\n</pre>", "Intro\u{2028}/task", "/task\u{2028}extra", "text /task", "https://",
+      "| A | B |\n| --- | --- |\n/task", "<pre>\n/task\n</pre>", "Intro\u{2028}/task",
+      "/task\u{2028}extra", "text /task", "https://",
       "/unknown",
       "```\n/task", "%%\n/task\n%%", "---\n/task\n---",
     ] {
