@@ -447,14 +447,24 @@ struct ReadingLine {
         (try? AttributedString(
           markdown: source, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
         ?? AttributedString(source)
-      guard source.contains("=="), !source.contains("\\=") else { return parsed }
-      // Code is a boundary before matching, so a literal delimiter cannot
-      // consume the opening marker of a later highlight. Keep UTF-16 offsets.
+      guard source.contains("==") else { return parsed }
+      // Foundation removes Markdown escapes, so inspect the original source
+      // for escaped equals signs outside code before matching visible text.
+      if source.contains("\\=") {
+        let prose = NSMutableString(string: source)
+        for span in markdownSpans(source: source) where span.style == .code {
+          let range = NSRange(location: Int(span.start), length: Int(span.length))
+          prose.replaceCharacters(in: range, with: String(repeating: " ", count: range.length))
+        }
+        if prose.contains("\\=") { return parsed }
+      }
+      // Hide delimiters inside code without breaking highlights around it.
+      // Keep UTF-16 offsets aligned with the attributed text.
       var visible = ""
       for run in parsed.runs {
         let part = String(parsed[run.range].characters)
         visible += run.inlinePresentationIntent?.contains(.code) == true
-          ? String(repeating: "\n", count: part.utf16.count) : part
+          ? String(repeating: "\u{fffc}", count: part.utf16.count) : part
       }
       guard !visible.contains("===") else { return parsed }
       for match in visible.matches(of: #/==([^=\r\n]+)==(?!=)/#).reversed() {

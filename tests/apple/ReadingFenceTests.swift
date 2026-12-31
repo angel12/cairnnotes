@@ -33,6 +33,19 @@ final class ReadingFenceTests: XCTestCase {
     XCTAssertTrue(line.text.runs.allSatisfy { $0.imageURL == nil })
   }
 
+  func testHighlightsAroundAndAfterCodeInLinkLabels() throws {
+    var index = VaultIndex()
+    index.addNote("Camp.md", body: "")
+    let line = ReadingLine(
+      #"[==Use `x` here== and ==there==](Camp.md) [`\==` then ==Trail==](Camp.md)"#,
+      index: index, path: "A.md", includeNotes: true)
+    XCTAssertEqual(String(line.text.characters), #"Use x here and there \== then Trail"#)
+    for word in ["Use", "x", "here", "there", "Trail"] {
+      XCTAssertNotNil(line.text[try XCTUnwrap(line.text.range(of: word))].backgroundColor)
+    }
+    XCTAssertNil(line.text[try XCTUnwrap(line.text.range(of: "and"))].backgroundColor)
+  }
+
   func testReadingOffersAmbiguousNotesAndResolvesLocalImages() throws {
     var index = VaultIndex()
     index.addNote("North/Camp.md", body: "# Map")
