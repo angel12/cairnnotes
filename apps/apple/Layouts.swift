@@ -93,8 +93,6 @@ struct WorkspaceSettings: Codable {
 struct LayoutsView: View {
   @ObservedObject var library: Library
   @AppStorage private var data: Data
-  @AppStorage("cairn.theme") private var theme = "System"
-
   @State private var name = ""
   init(library: Library, root: URL) {
     self.library = library
@@ -110,6 +108,11 @@ struct LayoutsView: View {
     NavigationStack {
       Form {
         Section("Bookmarks") {
+          if library.selection == nil, settings.bookmarks.isEmpty,
+            (settings.locations ?? []).isEmpty
+          {
+            Text("Open a note to bookmark it.").foregroundStyle(.secondary)
+          }
           if let path = library.selection, !settings.bookmarks.contains(path) {
             Button("Bookmark " + path, systemImage: "bookmark") {
               update { $0.bookmarks.append(path) }
@@ -143,7 +146,7 @@ struct LayoutsView: View {
             }
           }
         }
-        Section("Saved searches") {
+        Section {
           if !library.search.isEmpty, !settings.searches.contains(library.search) {
             Button("Save “" + library.search + "”") {
               update { $0.searches.append(library.search) }
@@ -159,9 +162,12 @@ struct LayoutsView: View {
               remove { update { $0.searches.removeAll { $0 == query } } }
             }
           }
+        } header: {
+          Text("Saved searches")
+        } footer: {
           Text(
-            "Try [region:west] (Lake OR Forest) -path:Archive. Search task-todo:pack or task-done:pack for checkbox text."
-          ).font(.caption)
+            "Search in the sidebar, then return here to save it. Try [region:west] (Lake OR Forest) -path:Archive. Search task-todo:pack or task-done:pack for checkbox text."
+          )
         }
         Section("Workspaces") {
           TextField("Workspace name", text: $name)
@@ -194,14 +200,9 @@ struct LayoutsView: View {
             }
           }
         }
-        Section("Appearance") {
-          Picker("Theme", selection: $theme) {
-            ForEach(["System", "Light", "Dark"], id: \.self) { Text($0) }
-          }
-        }
-        EditorControlSettings()
       }.formStyle(.grouped).buttonStyle(.borderless)
-        .navigationTitle("Workspaces")
+        .navigationTitle("Bookmarks and workspaces")
+        .inlineTitleOnMobile()
         .toolbar { Button("Done") { library.action = nil } }
     }.frame(minWidth: 315, idealWidth: 520, minHeight: 410, idealHeight: 600)
   }

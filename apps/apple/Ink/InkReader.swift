@@ -254,7 +254,7 @@ struct InkReader: View {
       }
       editing.close()
       session = nil
-    }.tint(.teal)
+    }.tint(.cairn)
   }
 
   private var jump: InkJump? { reference ? nil : library.inkJump }
@@ -402,7 +402,7 @@ struct InkReader: View {
           .font(.callout).padding(8)
         }
         if !previewLabel.isEmpty {
-          Text(previewLabel).font(.caption).foregroundStyle(.teal)
+          Text(previewLabel).font(.caption).foregroundStyle(Color.cairn)
         }
         InkPageView(
           library: library, path: path, page: (preview ?? document).pages[location.page],

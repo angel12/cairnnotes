@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
     @NSApplicationDelegateAdaptor(CairnAppDelegate.self) private var appDelegate
   #endif
   var body: some Scene {
-    WindowGroup { Workspace().tint(.teal) }
+    WindowGroup { Workspace().tint(.cairn) }
       #if os(iOS)
         .onChange(of: appPhase) { _, phase in
           if phase == .background { BackgroundSync.schedule() }
@@ -28,8 +28,20 @@ import UniformTypeIdentifiers
           }
         }
       #endif
+    #if os(macOS)
+      Settings { SettingsWindow().tint(.cairn) }
+    #endif
   }
 }
+
+#if os(macOS)
+  private struct SettingsWindow: View {
+    @AppStorage("cairn.theme") private var theme = "System"
+    var body: some View {
+      AppSettings().frame(width: 480, height: 460).preferredColorScheme(Theme.scheme(theme))
+    }
+  }
+#endif
 
 #if os(macOS)
   /// Quitting (⌘Q, logout, restart) can end the app inside the autosave pause.
@@ -60,6 +72,10 @@ struct NoteView: View {
   /// False when a reference pane is stacked below, so the status bar is mid-window.
   var atWindowBottom = true
   @Environment(\.scenePhase) private var scenePhase
+  @Environment(\.dynamicTypeSize) private var typeSize
+  #if os(macOS)
+    @Environment(\.openSettings) private var openSettings
+  #endif
   @StateObject private var drafts = DraftPipeline()
   @State private var syncPending = false
   /// Last sample sync failed before staging anything; cleared by a retry or an edit.
@@ -76,6 +92,7 @@ struct NoteView: View {
   @AppStorage("collaborationName") private var collaborationName = ""
   @State private var status = "Opening…"
   private var busy: Bool { library.busy }
+  @State private var hasTables = false
   @State private var composition: NoteComposition?
   @State private var confirmTrash = false
   @State private var links: [NoteLink] = []
@@ -138,14 +155,22 @@ struct NoteView: View {
       #if os(iOS)
         if !tools.rawValue.isEmpty {
           ScrollView(.horizontal, showsIndicators: false) {
-            HStack {
+            HStack(spacing: 4) {
               ForEach(tools.actions, id: \.self) { command in
-                Button(command.rawValue) { run(command) }
-                  .disabled(!available(command) || library.noteSheetOpen || library.action != nil)
-                  .frame(minHeight: 44)
+                Button {
+                  run(command)
+                } label: {
+                  Label(command.rawValue, systemImage: command.symbol).labelStyle(.iconOnly)
+                    .touchTarget()
+                }
+                .disabled(!available(command) || library.noteSheetOpen || library.action != nil)
+                .accessibilityShowsLargeContentViewer {
+                  Label(command.rawValue, systemImage: command.symbol)
+                }
               }
-            }.padding(.horizontal)
-          }.fixedSize(horizontal: false, vertical: true).buttonStyle(.bordered)
+            }.padding(.horizontal, 8)
+          }.fixedSize(horizontal: false, vertical: true).buttonStyle(.borderless)
+            .dynamicTypeSize(...DynamicTypeSize.accessibility1)
         }
       #endif
       if recorder.active {
@@ -168,7 +193,9 @@ struct NoteView: View {
     .navigationBarBackButtonHiddenOnMobile(library.locked)
     .toolbar {
       ToolbarItem(placement: .primaryAction) { linksMenu }
-      ToolbarItem(placement: .primaryAction) { noteMenu }
+      ToolbarItem(placement: .primaryAction) {
+        SteadyMenu(state: noteMenuState) { noteMenu }.equatable()
+      }
     }
     #if os(iOS)
       // Menu items only register shortcuts while open on iPad; keep ⌘S live.
@@ -261,6 +288,15 @@ struct NoteView: View {
       }
     }
     .task(id: bodyText) { await suggestLinks() }
+    .task(id: bodyText) {
+      guard bodyText.contains("|") else { hasTables = false; return }
+      do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+      let found = await Task.detached(priority: .utility) { [bodyText] in
+        let result = markdownTables(source: bodyText)
+        return !result.tables.isEmpty || !result.notices.isEmpty
+      }.value
+      if !Task.isCancelled { hasTables = found }
+    }
     .task(id: bodyText) {
       guard dirty else { editingAudioLinks = links.filter(\.embed); return }
       guard bodyText.utf8.count > 32_000 else { return }
@@ -519,6 +555,12 @@ struct NoteView: View {
     case .code: editor.wrap("`")
     case .move: library.action = .move
     case .settings: library.action = .capture
+    case .preferences:
+      #if os(macOS)
+        openSettings()
+      #else
+        library.action = .settings
+      #endif
     case .sync: library.action = .sync
     }
   }
@@ -633,6 +675,36 @@ struct NoteView: View {
     .help("Links and backlinks")
   }
 
+  /// Everything the note menu displays. Actions read live state when chosen, so
+  /// anything that adds, removes, checks or disables an item belongs here.
+  private struct NoteMenuState: Equatable {
+    let path: String
+    let revision: UUID
+    let mode: EditorMode
+    let dirty: Bool
+    let busy: Bool
+    let loading: Bool
+    let locked: Bool
+    let syncPending: Bool
+    let unavailable: Bool
+    let recording: Bool
+    let composing: Bool
+    let returnRange: NSRange?
+    let tables: Bool
+    let templates: [String]
+  }
+
+  private var noteMenuState: NoteMenuState {
+    NoteMenuState(
+      path: path, revision: library.editorRevision,
+      mode: mode, dirty: dirty, busy: busy, loading: library.loading, locked: library.locked,
+      syncPending: syncPending, unavailable: original == nil, recording: recorder.active,
+      composing: editor.liveComposing,
+      returnRange: footnoteReturn?.source.utf8.elementsEqual(bodyText.utf8) == true
+        ? footnoteReturn?.range : nil,
+      tables: hasTables, templates: library.templates)
+  }
+
   private var noteMenu: some View {
     Menu {
       Picker("Editor mode", selection: $mode) {
@@ -647,9 +719,65 @@ struct NoteView: View {
           .keyboardShortcut("s")
         #endif
         .disabled(!dirty || busy)
-      Button("Local versions…", systemImage: "clock.arrow.circlepath") {
-        library.action = .versions
-      }.disabled(dirty || library.locked || syncPending || original == nil)
+      Button("Find and replace", systemImage: "magnifyingglass") { run(.find) }
+        .disabled(!available(.find))
+      Button("Outline and footnotes", systemImage: "list.bullet.indent") { run(.outline) }
+        .disabled(!available(.outline))
+      if noteMenuState.returnRange != nil {
+        Button("Return to reference", systemImage: "arrow.uturn.backward") {
+          guard let back = footnoteReturn, !editor.liveComposing,
+            back.source.utf8.elementsEqual(editor.liveText.utf8)
+          else {
+            return
+          }
+          editor.reveal(back.range)
+          footnoteReturn = nil
+        }
+      }
+      Button("Reading view…", systemImage: "book") { library.action = .reader }
+        .disabled(library.locked)
+      Button("Properties…", systemImage: "list.bullet.rectangle") { run(.properties) }.disabled(
+        !available(.properties))
+      if hasTables {
+        Button("Tables", systemImage: "tablecells") {
+          let source = editor.liveText
+          let result = markdownTables(source: source)
+          if result.tables.isEmpty {
+            status = result.notices.first ?? "No Markdown tables found."
+          } else {
+            tableSheet = TableSheet(source: source, result: result)
+          }
+        }.disabled(busy || syncPending || original == nil || editor.liveComposing)
+      }
+      Divider()
+      insertMenu
+      Menu("Go to", systemImage: "arrow.forward.circle") {
+        Button("Quick switcher…", systemImage: "magnifyingglass") { library.action = .quick }
+          .disabled(library.locked)
+        Button("Open today’s note", systemImage: "calendar") { library.openToday() }
+          .disabled(library.locked)
+        Button("New note", systemImage: "square.and.pencil") { library.action = .note }
+          .disabled(library.locked)
+        Button("Open reference pane…", systemImage: "rectangle.split.2x1") { run(.split) }
+          .disabled(!available(.split))
+        Divider()
+        ExploreButtons(library: library, locked: library.locked, reading: false)
+      }
+      Menu("Manage note", systemImage: "folder") {
+        Button("Rename or move…", systemImage: "folder") { library.action = .move }
+          .disabled(dirty || library.locked)
+        Button("Extract or merge a copy…", systemImage: "doc.on.doc") {
+          guard !editor.liveComposing, !dirty, editor.liveText.utf8.elementsEqual(bodyText.utf8)
+          else { return }
+          composition = NoteComposition(
+            path: path, source: bodyText, selection: editor.liveSelection, index: library.index)
+        }.disabled(!available(.move) || library.locked)
+        Button("Local versions…", systemImage: "clock.arrow.circlepath") {
+          library.action = .versions
+        }.disabled(dirty || library.locked || syncPending || original == nil)
+      }
+      Button("Commands…", systemImage: "command") { showingCommands = true }.disabled(
+        !available(.properties))
       Button("Private sync…", systemImage: "lock.icloud") { library.action = .sync }
         .disabled(dirty || library.locked)
       #if DEBUG
@@ -661,40 +789,34 @@ struct NoteView: View {
         }
       #endif
       Divider()
-      Button("Outline and footnotes", systemImage: "list.bullet.indent") { run(.outline) }
-        .disabled(!available(.outline))
-      if let back = footnoteReturn, back.source.utf8.elementsEqual(bodyText.utf8) {
-        Button("Return to reference", systemImage: "arrow.uturn.backward") {
-          guard !editor.liveComposing, back.source.utf8.elementsEqual(editor.liveText.utf8) else {
-            return
-          }
-          editor.reveal(back.range)
-          footnoteReturn = nil
+      if dirty {
+        Button("Discard changes", systemImage: "arrow.uturn.backward", role: .destructive) {
+          read(discard: true)
         }
+        .disabled(busy)
       }
-      Button("Find and replace", systemImage: "magnifyingglass") { run(.find) }
-        .disabled(!available(.find))
-      ExploreButtons(library: library)
-      Button("Commands…", systemImage: "command") { showingCommands = true }.disabled(
-        !available(.properties))
-      Button("Properties…", systemImage: "list.bullet.rectangle") { run(.properties) }.disabled(
-        !available(.properties))
-      Button("Open reference pane…", systemImage: "rectangle.split.2x1") { run(.split) }.disabled(
-        !available(.split))
-      Button("Quick switcher…", systemImage: "magnifyingglass") { library.action = .quick }
-        .disabled(library.locked)
-      Button("Open today’s note", systemImage: "calendar") { library.openToday() }
-        .disabled(library.locked)
-      Button("Extract or merge a copy…", systemImage: "doc.on.doc") {
-        guard !editor.liveComposing, !dirty, editor.liveText.utf8.elementsEqual(bodyText.utf8)
-        else { return }
-        composition = NoteComposition(
-          path: path, source: bodyText, selection: editor.liveSelection, index: library.index)
-      }.disabled(!available(.move) || library.locked)
-      Button("New note", systemImage: "square.and.pencil") { library.action = .note }
-        .disabled(library.locked)
+      Button("Move to Trash", systemImage: "trash", role: .destructive) { confirmTrash = true }
+        .disabled(dirty || library.locked)
+    } label: {
+      Label("Note options", systemImage: "line.3.horizontal")
+    }
+    .menuIndicator(.hidden)
+    .help("Note options")
+  }
+
+  private var insertMenu: some View {
+    Menu("Insert", systemImage: "plus") {
       Button("Attach file…", systemImage: "paperclip") { pickingAttachment = true }
         .disabled(!available(.properties))
+      Button("Paste image", systemImage: "photo") {
+        if let bytes = CairnTextView.clipboardImage() {
+          paste(bytes)
+        } else {
+          status = "Copy an image first."
+        }
+      }.disabled(busy || syncPending || original == nil)
+      Button("Record audio", systemImage: "mic") { recorder.start(disk, path: path) }
+        .disabled(recorder.active || busy || syncPending || library.loading || original == nil)
       Menu("Insert template", systemImage: "doc.on.doc") {
         ForEach(library.templates, id: \.self) { name in
           Button(name) {
@@ -716,42 +838,7 @@ struct NoteView: View {
         Button("Capture and attachments…") { library.action = .capture }
           .disabled(library.locked)
       }.disabled(busy || syncPending || original == nil)
-      Button("Rename or move…", systemImage: "folder") { library.action = .move }
-        .disabled(dirty || library.locked)
-      Button("Record audio", systemImage: "mic") { recorder.start(disk, path: path) }
-        .disabled(recorder.active || busy || syncPending || library.loading || original == nil)
-      Button("Paste image", systemImage: "photo") {
-        if let bytes = CairnTextView.clipboardImage() {
-          paste(bytes)
-        } else {
-          status = "Copy an image first."
-        }
-      }.disabled(busy || syncPending || original == nil)
-      if bodyText.contains("|") {
-        Button("Tables", systemImage: "tablecells") {
-          let source = editor.liveText
-          let result = markdownTables(source: source)
-          if result.tables.isEmpty {
-            status = result.notices.first ?? "No Markdown tables found."
-          } else {
-            tableSheet = TableSheet(source: source, result: result)
-          }
-        }.disabled(busy || syncPending || original == nil || editor.liveComposing)
-      }
-      Divider()
-      if dirty {
-        Button("Discard changes", systemImage: "arrow.uturn.backward", role: .destructive) {
-          read(discard: true)
-        }
-        .disabled(busy)
-      }
-      Button("Move to Trash", systemImage: "trash", role: .destructive) { confirmTrash = true }
-        .disabled(dirty || library.locked)
-    } label: {
-      Label("Note options", systemImage: "line.3.horizontal")
     }
-    .menuIndicator(.hidden)
-    .help("Note options")
   }
 
   private var attachments: some View {
@@ -852,7 +939,7 @@ struct NoteView: View {
               systemName: library.syncNeedsAttention
                 ? "icloud.slash" : "arrow.triangle.2.circlepath"
             )
-            .foregroundStyle(library.syncNeedsAttention ? Color.orange : Color.teal)
+            .foregroundStyle(library.syncNeedsAttention ? Color.orange : Color.cairn)
           }
           .buttonStyle(.plain)
           .accessibilityLabel("Sync status. " + message)
@@ -868,7 +955,7 @@ struct NoteView: View {
           }
         }
         if !liveStatus.isEmpty {
-          Text(liveStatus).foregroundStyle(.teal).lineLimit(1)
+          Text(liveStatus).foregroundStyle(Color.cairn).lineLimit(1)
         }
         Text(footerStatus).lineLimit(1)
           .truncationMode(.middle)
@@ -880,9 +967,12 @@ struct NoteView: View {
             .monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
             .accessibilityLabel("Selection, \(words), \(chars)")
         } else {
-          Text("\(wordCount) words").monospacedDigit()
-          Text("·")
-          Text(mode == .formatted ? "Formatted" : "Source")
+          Text("\(wordCount) words").monospacedDigit().lineLimit(1).fixedSize()
+          // At the largest text sizes the save state needs this space more.
+          if !typeSize.isAccessibilitySize {
+            Text("·")
+            Text(mode == .formatted ? "Formatted" : "Source").lineLimit(1).fixedSize()
+          }
         }
       }
       .font(.caption)
@@ -1233,6 +1323,15 @@ struct NoteView: View {
   }
   #endif
 
+}
+
+/// Rebuilding a menu closes its open submenu, and the library publishes on every
+/// sync poll and vault refresh. Rebuild only when the displayed state changes.
+struct SteadyMenu<State: Equatable, Content: View>: View, Equatable {
+  let state: State
+  @ViewBuilder let content: () -> Content
+  static func == (lhs: Self, rhs: Self) -> Bool { lhs.state == rhs.state }
+  var body: some View { content() }
 }
 
 extension View {

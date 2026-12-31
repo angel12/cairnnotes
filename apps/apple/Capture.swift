@@ -161,18 +161,24 @@ struct CaptureSheet: View {
     NavigationStack {
       Form {
         if let root = library.root { ImportPreview(root: root, settings: $settings) }
-        Section("Markdown attachments") {
+        Section {
           TextField("Attachment location", text: $settings.attachment)
+        } header: {
+          Text("Markdown attachments")
+        } footer: {
           Text(
             "Use ./ beside the note, / at the vault root, ./Media for a subfolder or Media for a vault folder. Attachments must stay within the same sync share."
-          ).font(.caption)
+          )
         }
-        Section("Sidebar search exclusions") {
+        Section {
           TextField("One path per line", text: $settings.exclusions, axis: .vertical).lineLimit(
             2...8)
+        } header: {
+          Text("Sidebar search exclusions")
+        } footer: {
           Text(
             "Literal file or folder paths only. Exclusions do not affect syncing or embedded queries."
-          ).font(.caption)
+          )
         }
         Section("Daily notes") {
           TextField("Daily folder", text: $settings.dailyFolder, prompt: Text("Vault root"))
@@ -186,18 +192,29 @@ struct CaptureSheet: View {
             }
           }
         }
-        Section("Templates") {
+        Section {
           TextField("Templates folder", text: $settings.templateFolder)
             .onChange(of: settings.templateFolder) { _, _ in settings.dailyTemplate = "" }
+        } header: {
+          Text("Templates")
+        } footer: {
           Text(
             "Save a Markdown note in this folder. Use {{title}}, {{date}} and {{time}} for the note name, local date and time."
-          ).foregroundStyle(.secondary)
+          )
         }
         if let error { Text(error).foregroundStyle(.red) }
       }
       .formStyle(.grouped)
       .navigationTitle("Capture and attachments")
+      .inlineTitleOnMobile()
       .toolbar {
+        #if os(iOS)
+          // The full name is slightly too wide between Cancel and Save on iPhone.
+          ToolbarItem(placement: .principal) {
+            Text("Capture and attachments").font(.headline).lineLimit(1).minimumScaleFactor(0.75)
+              .accessibilityAddTraits(.isHeader)
+          }
+        #endif
         ToolbarItem(placement: .cancellationAction) { Button("Cancel") { library.action = nil } }
         ToolbarItem(placement: .confirmationAction) {
           Button("Save") {

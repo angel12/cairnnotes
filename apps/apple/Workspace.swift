@@ -14,7 +14,8 @@ enum VaultAction: String, Identifiable {
   case reader = "Reading view"
   case reference = "Choose reference"
   case quick = "Quick switcher"
-  case capture = "Daily notes and templates"
+  case capture = "Capture and attachments"
+  case settings = "Settings"
   case note = "New note"
   case folder = "New folder"
   case move = "Rename or move"
@@ -417,6 +418,7 @@ enum VaultAction: String, Identifiable {
 
   // Completed checks belong to a connection. A different folder in the
   // same vault can still be local-only or waiting for its first check.
+  var automaticSyncWarnings: [String: String] = [:]
   @Published var automaticSyncResults: [String: String] = [:]
 
   func automaticSyncFolder(for path: String) -> String? {
@@ -490,6 +492,7 @@ enum VaultAction: String, Identifiable {
           incomingNote = nil
           renamedNote = nil
           automaticSyncResults.removeAll()
+          automaticSyncWarnings.removeAll()
           syncProgress = nil
           syncMessage = nil
           syncNeedsAttention = false
@@ -828,64 +831,74 @@ struct Workspace: View {
   }
   var body: some View {
     NavigationSplitView {
-      List(selection: Binding(get: { library.selection }, set: { library.select($0) })) {
-        if library.search.isEmpty {
-          if !library.index.drafts.isEmpty {
-            Section("Drafts") {
-              ForEach(library.index.drafts, id: \.path) { draft in
-                Button {
-                  library.openDraft(draft.path)
-                } label: {
-                  pathLabel(draft.path, systemImage: "exclamationmark.arrow.circlepath")
-                    .foregroundStyle(.orange)
+      ScrollViewReader { proxy in
+        List(selection: Binding(get: { library.selection }, set: { library.select($0) })) {
+          if library.search.isEmpty {
+            if library.root == library.demo, history.entries.isEmpty {
+              Section {
+                Button("Open your notes folder…", systemImage: "folder.badge.plus") {
+                  picking = true
                 }
-                .buttonStyle(.plain)
+                #if os(macOS)
+                  .buttonStyle(.borderless)
+                #endif
+              } footer: {
+                Text("You’re exploring a sample vault. Your notes stay in the folder you choose.")
               }
             }
-          }
-          Section {
-            OutlineGroup(library.index.tree, children: \.children) { node in
-              if node.children != nil {
-                Label {
-                  Text(node.label)
-                } icon: {
-                  Image(systemName: "folder").foregroundStyle(.tint)
+            if !library.index.drafts.isEmpty {
+              Section("Drafts") {
+                ForEach(library.index.drafts, id: \.path) { draft in
+                  Button {
+                    library.openDraft(draft.path)
+                  } label: {
+                    pathLabel(draft.path, systemImage: "exclamationmark.arrow.circlepath")
+                      .foregroundStyle(.orange)
+                  }
+                  .buttonStyle(.plain)
                 }
-                .contextMenu {
-                  Button("New note here") {
-                    library.search = ""
-                    prefix = node.id + "/"
-                    library.action = .note
+              }
+            }
+            Section {
+              branch(library.index.tree)
+            } header: {
+              vaultHeader
+            }
+          } else {
+            let results = library.searchResults
+            let pending = library.searchedQuery != library.search
+            Section(
+              pending && results.isEmpty
+                ? "Searching…" : results.isEmpty ? "No matches" : "\(results.count) matches"
+            ) {
+              if !pending, let issue = library.searchPage.issue {
+                Text(issue).foregroundStyle(.secondary)
+              }
+              ForEach(results, id: \.self) { path in
+                NavigationLink(value: path) {
+                  VStack(alignment: .leading) {
+                    pathLabel(path, systemImage: VaultIndex.icon(path))
+                    if let excerpt = library.searchPage.contexts[path] {
+                      Text(verbatim: excerpt).font(.caption).foregroundStyle(.secondary).lineLimit(
+                        2)
+                    }
                   }
                 }
-              } else {
-                row(node.id, label: node.label)
-              }
-            }
-          } header: {
-            vaultHeader
-          }
-        } else {
-          let results = library.searchResults
-          let pending = library.searchedQuery != library.search
-          Section(
-            pending && results.isEmpty
-              ? "Searching…" : results.isEmpty ? "No matches" : "\(results.count) matches"
-          ) {
-            if !pending, let issue = library.searchPage.issue {
-              Text(issue).foregroundStyle(.secondary)
-            }
-            ForEach(results, id: \.self) { path in
-              NavigationLink(value: path) {
-                VStack(alignment: .leading) {
-                  pathLabel(path, systemImage: VaultIndex.icon(path))
-                  if let excerpt = library.searchPage.contexts[path] {
-                    Text(verbatim: excerpt).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                  }
-                }
               }
             }
           }
+        }
+        .task(
+          id: Reveal(root: library.root, path: library.search.isEmpty ? library.selection : nil)
+        ) {
+          if expandedRoot != library.root {
+            expanded.removeAll()
+            expandedRoot = library.root
+          }
+          guard library.search.isEmpty, let path = library.selection else { return }
+          expanded.formUnion(Self.parents(of: path))
+          await Task.yield()
+          if !Task.isCancelled { proxy.scrollTo(path) }
         }
       }
       .overlay { if library.loading { ProgressView("Opening vault…") } }
@@ -901,12 +914,19 @@ struct Workspace: View {
         // iOS floats search at the bottom, so vault controls go in the top bar.
         .toolbar {
           ToolbarItemGroup(placement: .topBarTrailing) {
-            Menu {
-              vaultMenuItems
-            } label: {
-              Label("Vault options", systemImage: "folder.badge.gearshape")
-            }
-            .disabled(library.locked)
+            SteadyMenu(
+              state: VaultMenuState(
+                root: library.root, current: library.currentPath,
+                recent: history.entries, selection: library.selection, locked: library.locked,
+                dirty: library.dirty, attention: library.syncNeedsAttention)
+            ) {
+              Menu {
+                vaultMenuItems
+              } label: {
+                Label("Vault options", systemImage: "folder.badge.gearshape")
+              }
+              .disabled(library.locked)
+            }.equatable()
             newNoteButton
           }
         }
@@ -914,6 +934,18 @@ struct Workspace: View {
     } detail: {
       if let root = library.root, let path = library.selection, library.index.documents.contains(path) {
         NotePanes(library: library, root: root, path: path).environmentObject(sidebarInset)
+          #if os(iOS)
+            .toolbar {
+              if root == library.demo, history.entries.isEmpty, path == "Welcome.md" {
+                ToolbarItem(placement: .topBarTrailing) {
+                  Button("Open your notes folder", systemImage: "folder.badge.plus") {
+                    picking = true
+                  }
+                  .disabled(library.locked)
+                }
+              }
+            }
+          #endif
       } else {
         ContentUnavailableView {
           Label("No note selected", systemImage: "mountain.2")
@@ -956,7 +988,7 @@ struct Workspace: View {
       .frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
     }
     .modifier(OpenNoteHandler(library: library))
-    .preferredColorScheme(theme == "Light" ? .light : theme == "Dark" ? .dark : nil)
+    .preferredColorScheme(Theme.scheme(theme))
     .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
       do { library.openFolder(try result.get(), history: history) } catch {
         library.error = error.localizedDescription
@@ -1015,6 +1047,10 @@ struct Workspace: View {
         QuickSwitcher(library: library, reference: action == .reference)
       } else if action == .capture {
         CaptureSheet(library: library, settings: library.capture)
+      } else if action == .settings {
+        #if os(iOS)
+          AppSettingsSheet()
+        #endif
       } else if action == .sync, let root = library.root {
         SyncSettings(library: library, root: root)
       } else {
@@ -1034,6 +1070,44 @@ struct Workspace: View {
     }
   }
   @State private var prefix = ""
+  private struct Reveal: Equatable {
+    let root: URL?
+    let path: String?
+  }
+  @State private var expandedRoot: URL?
+  @State private var expanded = Set<String>()
+
+  static func parents(of path: String) -> [String] {
+    let parts = path.split(separator: "/").dropLast()
+    return parts.indices.map { parts[...$0].joined(separator: "/") }
+  }
+
+  private func branch(_ nodes: [VaultNode]) -> some View {
+    ForEach(nodes) { node in
+      if let children = node.children {
+        DisclosureGroup(
+          isExpanded: Binding(
+            get: { expanded.contains(node.id) },
+            set: { if $0 { expanded.insert(node.id) } else { expanded.remove(node.id) } }
+          )
+        ) {
+          if expanded.contains(node.id) { AnyView(branch(children)) }
+        } label: {
+          Label(node.label, systemImage: "folder")
+            .contextMenu {
+              Button("New note here") {
+                library.search = ""
+                prefix = node.id + "/"
+                library.action = .note
+              }
+            }
+        }
+      } else {
+        row(node.id, label: node.label).id(node.id)
+      }
+    }
+  }
+
   func row(_ path: String, label: String) -> some View {
     NavigationLink(value: path) { Label(label, systemImage: VaultIndex.icon(path)) }
   }
@@ -1067,10 +1141,23 @@ struct Workspace: View {
     }
   }
 
+  private struct VaultMenuState: Equatable {
+    let root: URL?
+    let current: String?
+    let recent: [RecentVault]
+    let selection: String?
+    let locked: Bool
+    let dirty: Bool
+    let attention: Bool
+  }
+
   @ViewBuilder private var vaultMenuItems: some View {
     if !history.entries.isEmpty {
       ForEach(history.entries.prefix(10)) { entry in
-        Button(history.title(for: entry), systemImage: library.currentPath == entry.id ? "checkmark" : "folder") {
+        Button(
+          history.title(for: entry),
+          systemImage: library.currentPath == entry.id ? "checkmark" : "folder"
+        ) {
           library.reopen(entry, history: history)
         }
         .disabled(library.currentPath == entry.id)
@@ -1083,12 +1170,20 @@ struct Workspace: View {
       let requested = ContinuousClock.now
       library.open(library.demo, onOpened: { history.useSampleOnLaunch(requested: requested) })
     }
+    Divider()
+    #if os(macOS)
+      SettingsLink { Label("Settings…", systemImage: "gearshape") }
+    #else
+      Button("Settings…", systemImage: "gearshape") { library.action = .settings }
+    #endif
     if let root = library.root {
       Divider()
-      ExploreButtons(library: library)
-      Button("Browse tags…", systemImage: "tag") { library.action = .tags }
-      Button("Quick switcher…", systemImage: "magnifyingglass") { library.action = .quick }
-      Button("Open today’s note", systemImage: "calendar") { library.openToday() }
+      Menu("Go to", systemImage: "arrow.forward.circle") {
+        ExploreButtons(library: library, locked: library.locked)
+        Button("Browse tags…", systemImage: "tag") { library.action = .tags }
+        Button("Quick switcher…", systemImage: "magnifyingglass") { library.action = .quick }
+        Button("Open today’s note", systemImage: "calendar") { library.openToday() }
+      }
       Button("Capture and attachments…", systemImage: "calendar.badge.clock") {
         library.action = .capture
       }
@@ -1098,16 +1193,20 @@ struct Workspace: View {
       #endif
       Button("Private sync…", systemImage: "arrow.triangle.2.circlepath") { library.action = .sync }
         .disabled(library.dirty)
-      // No ProgressView here: menus draw it as a blank row. The sync poll puts the
-      // percentage in syncMessage instead (Library.progressMessage).
-      if let message = library.syncMessage { Text(message) }
+      // Keep changing progress text out of open submenus.
+      if library.syncNeedsAttention {
+        Label("Sync needs attention", systemImage: "exclamationmark.triangle")
+      }
       Button("New folder", systemImage: "folder.badge.plus") { library.action = .folder }
-      Button("Refresh", systemImage: "arrow.clockwise") {
-        library.open(root, select: library.selection)
-      }.keyboardShortcut("r")
-      Button("Trash", systemImage: "trash") { library.action = .trash }
-      Button("Vault report", systemImage: "info.circle") { library.action = .report }
+      Menu("Maintenance", systemImage: "wrench.and.screwdriver") {
+        Button("Refresh", systemImage: "arrow.clockwise") {
+          library.open(root, select: library.selection)
+        }.keyboardShortcut("r")
+        Button("Trash", systemImage: "trash") { library.action = .trash }
+        Button("Vault report", systemImage: "info.circle") { library.action = .report }
+      }
     }
+
   }
 
   private var newNoteButton: some View {
@@ -1296,7 +1395,19 @@ struct VaultSheet: View {
           }
           ForEach(library.index.trash) { entry in
             HStack {
-              Label(entry.path, systemImage: VaultIndex.icon(entry.path))
+              Label {
+                VStack(alignment: .leading) {
+                  Text((entry.path as NSString).lastPathComponent)
+                  let parent = (entry.path as NSString).deletingLastPathComponent
+                  if !parent.isEmpty { Text(parent).font(.caption).foregroundStyle(.secondary) }
+                  if let removed = entry.removed {
+                    Text(removed.formatted(date: .abbreviated, time: .shortened)).font(.caption)
+                      .foregroundStyle(.secondary)
+                  }
+                }
+              } icon: {
+                Image(systemName: VaultIndex.icon(entry.path))
+              }
               Spacer()
               Button("Restore") {
                 if VaultIndex.isInk(entry.path), let root = library.root {

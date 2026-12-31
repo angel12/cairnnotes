@@ -533,6 +533,13 @@ struct VaultIndex {
     return raw.isEmpty ? nil : nameKey(raw.removingPercentEncoding ?? raw)
   }
 
+  func ambiguousNotes(_ link: NoteLink, from path: String) -> [String] {
+    guard let name = Self.referenceName(link), !Self.isInk(name),
+      let pool = byName[name.hasSuffix(".md") ? name : name + ".md"], pool.count > 1
+    else { return [] }
+    return ambiguousTargets(notes: pool, source: path, link: link.target)
+  }
+
   func target(_ link: NoteLink, from path: String) -> String? {
     guard let name = Self.referenceName(link) else { return path }
     return target(link, named: name, from: path)
@@ -859,8 +866,12 @@ extension VaultIndex {
     func insert(_ nodes: inout [VaultNode], parent: String, parts: ArraySlice<Substring>) -> Bool {
       if let next = parts.first {
         let id = parent.isEmpty ? String(next) : parent + "/" + next
-        guard let i = nodes.firstIndex(where: { $0.id == id && $0.children != nil }) else { return false }
-        return insert(&nodes[i].children!, parent: id, parts: parts.dropFirst())
+        guard let i = nodes.firstIndex(where: { $0.id == id && $0.children != nil }),
+          var children = nodes[i].children
+        else { return false }
+        guard insert(&children, parent: id, parts: parts.dropFirst()) else { return false }
+        nodes[i].children = children
+        return true
       }
       let at = insertionIndex(in: nodes) { node in
         if (node.children != nil) != folder { return node.children != nil }

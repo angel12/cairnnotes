@@ -151,40 +151,67 @@ struct NoteFindBar: View {
     }
   }
 
+  @ViewBuilder private func controls(_ count: Int) -> some View {
+    if matches != nil {
+      Text(current.map { "\($0 + 1)/\(count)" } ?? "\(count) matches")
+        .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+    }
+    Button {
+      matchCase.toggle()
+    } label: {
+      Label("Match case", systemImage: "textformat").touchTarget()
+    }
+    .foregroundStyle(matchCase ? Color.accentColor : .secondary)
+    .accessibilityValue(matchCase ? "On" : "Off")
+    Group {
+      Button {
+        move(backwards: true)
+      } label: {
+        Label("Previous match", systemImage: "chevron.up").touchTarget()
+      }
+      .keyboardShortcut("g", modifiers: [.command, .shift])
+      Button {
+        move()
+      } label: {
+        Label("Next match", systemImage: "chevron.down").touchTarget()
+      }
+      .keyboardShortcut("g")
+    }.disabled(count == 0)
+    Button {
+      close()
+      #if os(macOS)
+        editor.view.window?.makeFirstResponder(editor.view)
+      #else
+        editor.view.becomeFirstResponder()
+      #endif
+    } label: {
+      Label("Close find", systemImage: "xmark").touchTarget()
+    }
+    .keyboardShortcut(.cancelAction)
+  }
+
+  #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var width
+  #endif
   var body: some View {
+    #if os(iOS)
+      let compact = width == .compact
+    #else
+      let compact = false
+    #endif
     let count = matches?.ranges.count ?? 0
     VStack(spacing: 6) {
       HStack {
         Button {
           replacing.toggle()
         } label: {
-          Image(systemName: replacing ? "chevron.down" : "chevron.right")
+          Image(systemName: replacing ? "chevron.down" : "chevron.right").touchTarget()
         }.accessibilityLabel("Show replacement field")
         TextField("Find in note", text: $query)
           .focused($focused).onSubmit { move() }
-        if matches != nil {
-          Text(current.map { "\($0 + 1)/\(count)" } ?? "\(count) matches")
-            .font(.caption).monospacedDigit().foregroundStyle(.secondary)
-        }
-        Button("Match case", systemImage: "textformat") { matchCase.toggle() }
-          .foregroundStyle(matchCase ? Color.accentColor : .secondary)
-          .accessibilityValue(matchCase ? "On" : "Off")
-        Group {
-          Button("Previous match", systemImage: "chevron.up") { move(backwards: true) }
-            .keyboardShortcut("g", modifiers: [.command, .shift])
-          Button("Next match", systemImage: "chevron.down") { move() }
-            .keyboardShortcut("g")
-        }.disabled(count == 0)
-        Button("Close find", systemImage: "xmark") {
-          close()
-          #if os(macOS)
-            editor.view.window?.makeFirstResponder(editor.view)
-          #else
-            editor.view.becomeFirstResponder()
-          #endif
-        }
-        .keyboardShortcut(.cancelAction)
+        if !compact { controls(count) }
       }.labelStyle(.iconOnly)
+      if compact { HStack(spacing: 4) { controls(count) }.labelStyle(.iconOnly) }
       if replacing {
         HStack {
           TextField("Replace with", text: $replacement)

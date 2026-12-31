@@ -387,16 +387,34 @@ fn to_utf16(source: &str, mut found: Vec<FoundLink>) -> Vec<NoteLink> {
 /// Resolve relative or vault paths and unique basenames. Never leave the vault.
 #[uniffi::export]
 pub fn resolve(notes: &[String], source: &str, link: &str) -> Option<String> {
-    resolve_path(notes, source, link, true)
+    resolve_path(notes, source, link, true, None)
 }
 
 /// Resolve attachments without adding a Markdown extension.
 #[uniffi::export]
 pub fn resolve_asset(paths: &[String], source: &str, link: &str) -> Option<String> {
-    resolve_path(paths, source, link, false)
+    resolve_path(paths, source, link, false, None)
 }
 
-fn resolve_path(notes: &[String], source: &str, link: &str, note: bool) -> Option<String> {
+/// Only offer notes tied for first place under the normal resolution rules.
+#[uniffi::export]
+pub fn ambiguous_targets(notes: &[String], source: &str, link: &str) -> Vec<String> {
+    let mut matches = Vec::new();
+    resolve_path(notes, source, link, true, Some(&mut matches));
+    if matches.len() > 1 {
+        matches
+    } else {
+        Vec::new()
+    }
+}
+
+fn resolve_path(
+    notes: &[String],
+    source: &str,
+    link: &str,
+    note: bool,
+    mut matches: Option<&mut Vec<String>>,
+) -> Option<String> {
     let target = link.split(['#', '|']).next()?.trim();
     if target.is_empty() {
         return notes.iter().find(|p| p.as_str() == source).cloned();
@@ -448,6 +466,14 @@ fn resolve_path(notes: &[String], source: &str, link: &str, note: bool) -> Optio
         } else {
             continue;
         };
+        if rank >= best
+            && let Some(paths) = &mut matches
+        {
+            if rank > best {
+                paths.clear();
+            }
+            paths.push(path.clone());
+        }
         if rank > best {
             best = rank;
             found = Some(path)

@@ -40,6 +40,8 @@ enum EditorMode: String {
     .monospacedSystemFont(ofSize: body.pointSize * 0.93, weight: .regular)
   }
 
+  func invalidateFonts() { mode = nil }
+
   func hasPendingEdit(_ text: String) -> Bool {
     mode == .formatted && previous?.utf8.elementsEqual(text.utf8) == false
   }
@@ -188,7 +190,7 @@ enum EditorMode: String {
   }
 
   private func style(_ style: MarkdownStyle, in storage: NSTextStorage, range: NSRange) {
-    let ink = EditorColor.systemTeal
+    let ink = EditorColor.cairn
     switch style {
     case .heading(let level):
       let scale: [CGFloat] = [1.9, 1.55, 1.32, 1.18, 1.08, 1]

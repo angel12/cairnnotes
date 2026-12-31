@@ -279,6 +279,7 @@ struct SyncSettings: View {
   @State private var error: String?
   @State private var confirm = false
   @State private var confirmCheckpoint = false
+  @State private var historyOpen = false
   @State private var canReset = false
   @State private var reset = false
   @State private var disconnect = false
@@ -290,327 +291,356 @@ struct SyncSettings: View {
   private var configuration: SyncPair? { saved?.pair ?? (try? SyncPair(code: code)) }
   var body: some View {
     NavigationStack {
-      Form {
-        if !stale.isEmpty {
-          Section("Previous connection") {
-            Text(
-              "This folder was connected under a different identity, usually because it was restored from a backup, migrated or copied back. Its old connection blocks pairing here."
-            )
-            .font(.caption)
-            ForEach(Array(Set(stale.map(\.account))).sorted(), id: \.self) { account in
-              let shares = stale.filter { $0.account == account }.map { String($0.share.prefix(8)) }
-              LabeledContent("Share", value: shares.joined(separator: ", "))
-              HStack {
-                Button("Use with this folder…") { adopting = account }
-                Spacer()
-                Button("Forget…", role: .destructive) { forgetting = account }
-              }.buttonStyle(.borderless)
+      ScrollViewReader { proxy in
+        Form {
+          Section("Status") {
+            if let live = library.syncMessage, live != message {
+              Text(live).textSelection(.enabled)
             }
-          }
-          .confirmationDialog(
-            "Is this folder the same vault, restored or copied back?",
-            isPresented: Binding(get: { adopting != nil }, set: { if !$0 { adopting = nil } }),
-            titleVisibility: .visible, presenting: adopting
-          ) { account in
-            Button("Use connection with this folder") { resolveStale(account, adopt: true) }
-          } message: { _ in
-            Text(
-              "Its credentials move to this folder. If the vault was moved elsewhere instead, open it there. The first sync needs review and keeps both versions of any file that differs."
-            )
-          }
-          .confirmationDialog(
-            "Forget the previous connection?",
-            isPresented: Binding(get: { forgetting != nil }, set: { if !$0 { forgetting = nil } }),
-            titleVisibility: .visible, presenting: forgetting
-          ) { account in
-            Button("Forget connection", role: .destructive) { resolveStale(account, adopt: false) }
-          } message: { _ in
-            Text(
-              "Removes its saved credentials from this device. Files and encrypted history stay. If the vault was moved elsewhere, pair it again there."
-            )
-          }
-        }
-        if !connections.isEmpty {
-          Section("Connections") {
-            Picker(
-              "Folder",
-              selection: Binding(
-                get: { saved?.pair.share ?? "" },
-                set: { id in
-                  select(connections.first { $0.pair.share == id })
-                })
-            ) {
-              ForEach(connections, id: \.pair.share) { connection in
-                Text(connection.folder.isEmpty ? "Entire vault" : connection.folder).tag(
-                  connection.pair.share)
-              }
-              Text("Add connection…").tag("")
+            if deletes {
+              Label(
+                "Missing local files will be proposed for deletion.",
+                systemImage: "exclamationmark.triangle")
             }
-          }
-        }
-        Section("Account") {
-          NavigationLink("Cairn account") {
-            AccountView(server: saved?.pair.server ?? configuration?.server, connections: connections)
-          }
-        }
-        Section("Connection") {
-          if saved == nil {
-            SecureField("Paste pairing or invitation code", text: $code)
-              .autocorrectionDisabled()
-            PairingQRImport(code: $code)
-            if configuration != nil {
-              DisclosureGroup("Show pairing QR code") {
-                Text("Anyone who scans this code can use its credentials.").font(.caption)
-                PairingQR(code: code)
+            Button(saved == nil ? "Pair and preview" : "Preview changes") { inspect() }
+              .disabled(
+                configuration == nil || !ready
+                  || (configuration?.folderOnly == true && scope.isEmpty)
+              )
+            if library.busy { ProgressView(message) } else { Text(message).textSelection(.enabled) }
+            if let error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+            if selected != nil {
+              Button("Review changes") { proxy.scrollTo("syncReview", anchor: .top) }
+            }
+          }.id("syncStatus")
+          if !stale.isEmpty {
+            Section("Previous connection") {
+              Text(
+                "This folder was connected under a different identity, usually because it was restored from a backup, migrated or copied back. Its old connection blocks pairing here."
+              )
+              .font(.caption)
+              ForEach(Array(Set(stale.map(\.account))).sorted(), id: \.self) { account in
+                let shares = stale.filter { $0.account == account }.map {
+                  String($0.share.prefix(8))
+                }
+                LabeledContent("Share", value: shares.joined(separator: ", "))
+                HStack {
+                  Button("Use with this folder…") { adopting = account }
+                  Spacer()
+                  Button("Forget…", role: .destructive) { forgetting = account }
+                }.buttonStyle(.borderless)
               }
             }
-            Picker("Share", selection: $scope) {
-              Text(configuration?.folderOnly == true ? "Choose a folder" : "Entire vault").tag("")
-              ForEach(library.index.folders.sorted(), id: \.self) { Text($0).tag($0) }
+            .confirmationDialog(
+              "Is this folder the same vault, restored or copied back?",
+              isPresented: Binding(get: { adopting != nil }, set: { if !$0 { adopting = nil } }),
+              titleVisibility: .visible, presenting: adopting
+            ) { account in
+              Button("Use connection with this folder") { resolveStale(account, adopt: true) }
+            } message: { _ in
+              Text(
+                "Its credentials move to this folder. If the vault was moved elsewhere instead, open it there. The first sync needs review and keeps both versions of any file that differs."
+              )
             }
-            Text(
-              "Use one sync service per folder. Keep the recovery key offline. A pairing code grants access to the share."
-            )
-            .font(.caption)
-          } else {
-            LabeledContent("Folder", value: scope.isEmpty ? "Entire vault" : scope)
-            if saved?.pendingToken != nil {
-              Text("Invitation pending. Choose Preview changes to finish connecting.")
-            } else if let saved {
-              if saved.pair.owner == true {
-                NavigationLink("Members and invitations") { MembersView(pair: saved.pair) }
+            .confirmationDialog(
+              "Forget the previous connection?",
+              isPresented: Binding(
+                get: { forgetting != nil }, set: { if !$0 { forgetting = nil } }),
+              titleVisibility: .visible, presenting: forgetting
+            ) { account in
+              Button("Forget connection", role: .destructive) {
+                resolveStale(account, adopt: false)
               }
-              if saved.folder.isEmpty && saved.pair.folderOnly != true
-                && UserDefaults.standard.string(forKey: saved.pair.roleKey) != "viewer" {
-                NavigationLink("Pair another device") { PrivateDevicePairing(pair: saved.pair) }
-              }
-              Toggle(
-                "Automatic sync",
-                isOn: Binding(
-                  get: { saved.live == true },
-                  set: { on in
-                    if on { enableLive = true } else { setLive(false) }
+            } message: { _ in
+              Text(
+                "Removes its saved credentials from this device. Files and encrypted history stay. If the vault was moved elsewhere, pair it again there."
+              )
+            }
+          }
+          if !connections.isEmpty {
+            Section("Connections") {
+              Picker(
+                "Folder",
+                selection: Binding(
+                  get: { saved?.pair.share ?? "" },
+                  set: { id in
+                    select(connections.first { $0.pair.share == id })
                   })
-              ).confirmationDialog(
-                "Automatically exchange saved files in this connection?",
-                isPresented: $enableLive, titleVisibility: .visible
               ) {
-                Button("Enable automatic sync") { setLive(true) }
-              } message: {
-                Text(
-                  "Includes attachments, moves and notes you send to Trash in Cairn. First sync, conflicts, unexpected missing files and large removals require review."
-                )
+                ForEach(connections, id: \.pair.share) { connection in
+                  Text(connection.folder.isEmpty ? "Entire vault" : connection.folder).tag(
+                    connection.pair.share)
+                }
+                Text("Add connection…").tag("")
               }
-              if saved.live == true {
+            }
+          }
+          Section("Account") {
+            NavigationLink("Cairn account") {
+              AccountView(
+                server: saved?.pair.server ?? configuration?.server, connections: connections)
+            }
+          }
+          Section("Connection") {
+            if saved == nil {
+              SecureField("Paste pairing or invitation code", text: $code)
+                .autocorrectionDisabled()
+              PairingQRImport(code: $code)
+              if configuration != nil {
+                DisclosureGroup("Show pairing QR code") {
+                  Text("Anyone who scans this code can use its credentials.").font(.caption)
+                  PairingQR(code: code)
+                }
+              }
+              Picker("Share", selection: $scope) {
+                Text(configuration?.folderOnly == true ? "Choose a folder" : "Entire vault").tag("")
+                ForEach(library.index.folders.sorted(), id: \.self) { Text($0).tag($0) }
+              }
+              Text(
+                "Use one sync service per folder. Keep the recovery key offline. A pairing code grants access to the share."
+              )
+              .font(.caption)
+            } else {
+              LabeledContent("Folder", value: scope.isEmpty ? "Entire vault" : scope)
+              if saved?.pendingToken != nil {
+                Text("Invitation pending. Choose Preview changes to finish connecting.")
+              } else if let saved {
+                if saved.pair.owner == true {
+                  NavigationLink("Members and invitations") { MembersView(pair: saved.pair) }
+                }
+                if saved.folder.isEmpty && saved.pair.folderOnly != true
+                  && UserDefaults.standard.string(forKey: saved.pair.roleKey) != "viewer"
+                {
+                  NavigationLink("Pair another device") { PrivateDevicePairing(pair: saved.pair) }
+                }
                 Toggle(
-                  "Coedit open notes",
+                  "Automatic sync",
                   isOn: Binding(
-                    get: { saved.coedit == true },
-                    set: { setLive(true, coedit: $0) }))
-                if saved.pair.folderOnly != true {
-                  Toggle("Live drawing previews", isOn: Binding(
-                    get: { saved.inkPreview == true },
-                    set: { if $0 { enableInk = true } else { setLive(true, ink: false) } }
-                  )).confirmationDialog("Share unsaved drawing strokes?", isPresented: $enableInk,
-                    titleVisibility: .visible) {
-                    Button("Enable live drawing previews") { setLive(true, ink: true) }
-                  } message: {
-                    Text("Authorized devices can see strokes you later undo or discard. The server sees timing and sizes. Enable this on each device to view previews. Viewers can only receive.")
+                    get: { saved.live == true },
+                    set: { on in
+                      if on { enableLive = true } else { setLive(false) }
+                    })
+                ).confirmationDialog(
+                  "Automatically exchange saved files in this connection?",
+                  isPresented: $enableLive, titleVisibility: .visible
+                ) {
+                  Button("Enable automatic sync") { setLive(true) }
+                } message: {
+                  Text(
+                    "Includes attachments, moves and notes you send to Trash in Cairn. First sync, conflicts, unexpected missing files and large removals require review."
+                  )
+                }
+                if saved.live == true {
+                  Toggle(
+                    "Coedit open notes",
+                    isOn: Binding(
+                      get: { saved.coedit == true },
+                      set: { setLive(true, coedit: $0) }))
+                  if saved.pair.folderOnly != true {
+                    Toggle(
+                      "Live drawing previews",
+                      isOn: Binding(
+                        get: { saved.inkPreview == true },
+                        set: { if $0 { enableInk = true } else { setLive(true, ink: false) } }
+                      )
+                    ).confirmationDialog(
+                      "Share unsaved drawing strokes?", isPresented: $enableInk,
+                      titleVisibility: .visible
+                    ) {
+                      Button("Enable live drawing previews") { setLive(true, ink: true) }
+                    } message: {
+                      Text(
+                        "Authorized devices can see strokes you later undo or discard. The server sees timing and sizes. Enable this on each device to view previews. Viewers can only receive."
+                      )
+                    }
+                  }
+                  if saved.coedit == true || saved.pair.folderOnly != true {
+                    TextField("Your cursor name", text: $collaborationName)
+                  }
+                  Text(
+                    "Editors share unsaved text and cursor positions with other connected devices while a note is open. Viewers only receive changes."
+                  )
+                  .font(.caption)
+                }
+              }
+              Button("Disconnect device", role: .destructive) { disconnect = true }
+            }
+            if let configuration {
+              if configuration.folderOnly == true {
+                Label("Shared folder", systemImage: "person.2")
+                Text(
+                  "Choose a dedicated folder. Editors can publish all visible files in it. Members can read its full history."
+                ).font(.caption)
+              }
+              if let access = preview?.access {
+                LabeledContent("Access at preview", value: access == .viewer ? "Viewer" : "Editor")
+              }
+              LabeledContent("Server", value: configuration.server.absoluteString)
+              LabeledContent("Share ID", value: configuration.share).font(.caption)
+            }
+          }
+          if saved?.live == true {
+            NavigationLink("Automatic sync schedule") { schedule }
+          }
+          Section {
+            if preview?.access == .viewer {
+              Text("Viewers can download changes. Local edits stay on this device.").font(.caption)
+            } else {
+              Toggle(
+                "Publish locally missing files as deletions",
+                isOn: Binding(
+                  get: { deletes },
+                  set: { value in
+                    deletes = value
+                    preview = nil
+                    selected = nil
+                  }))
+            }
+          } header: {
+            Text("Manual sync")
+          } footer: {
+            if preview?.access != .viewer {
+              Text(
+                deletes
+                  ? "Review every deletion. Unavailable files can look deleted."
+                  : "Missing local files will be downloaded again."
+              )
+              .font(.caption)
+            }
+          }
+          if canReset {
+            Section {
+              Button("Discard pending sync…", role: .destructive) { reset = true }
+                .confirmationDialog(
+                  "Keep local files and server history, clear pending transfers and restart from the last installed revision?",
+                  isPresented: $reset, titleVisibility: .visible
+                ) {
+                  Button("Discard pending sync", role: .destructive) {
+                    guard let engine else { return }
+                    perform("Clearing pending sync…") {
+                      try await engine.discardPendingWork()
+                      preview = nil
+                      selected = nil
+                      canReset = false
+                      message = "Pending sync cleared · preview again"
+                    }
                   }
                 }
-                if saved.coedit == true || saved.pair.folderOnly != true {
-                  TextField("Your cursor name", text: $collaborationName)
+            }
+          }
+          if let selected {
+            Text("Review changes").font(.headline).id("syncReview")
+            if let plan = preview?.plan, let conflicts = plan.conflicts,
+              selected.target == plan.target, preview?.access != .viewer
+            {
+              Section("Resolve conflicts") {
+                ForEach(conflicts.keys.sorted(), id: \.self) { path in
+                  if let copy = conflicts[path] {
+                    DisclosureGroup(path) {
+                      Text("The other version will be kept as " + copy).font(.caption)
+                      ForEach([false, true], id: \.self) { local in
+                        let bytes = local ? plan.local[path] : plan.output[path]
+                        Button {
+                          if local { localChoices.insert(path) } else { localChoices.remove(path) }
+                          self.selected = plan.choosingLocal(localChoices)
+                        } label: {
+                          Label(
+                            local ? "Use local at original path" : "Use server at original path",
+                            systemImage: localChoices.contains(path) == local
+                              ? "checkmark.circle.fill" : "circle")
+                        }
+                        if let bytes {
+                          if path.lowercased().hasSuffix(".md") {
+                            Text(String(decoding: bytes.prefix(2048), as: UTF8.self))
+                              .font(.caption.monospaced()).textSelection(.enabled)
+                          }
+                          Text("\(bytes.count) bytes").font(.caption).foregroundStyle(.secondary)
+                        }
+                      }
+                    }
+                  }
                 }
+              }
+            }
+            Section("Pending changes") {
+              ForEach(Array(reviewNotes(selected).enumerated()), id: \.offset) {
+                Text($0.element).foregroundStyle(.orange)
+              }
+              ForEach(Array(selected.changes.enumerated()), id: \.offset) { Text($0.element) }
+              if preview?.canApply == false {
                 Text(
-                  "Editors share unsaved text and cursor positions with other connected devices while a note is open. Viewers only receive changes."
+                  preview?.history.isEmpty == true
+                    ? "Waiting for an editor to publish the first snapshot."
+                    : "This preview would upload local changes. Back up those edits outside the folder and restore the last synced files, or ask for editor access."
+                ).foregroundStyle(.orange)
+              } else {
+                Button("Apply reviewed changes") { confirm = true }.buttonStyle(.borderedProminent)
+                  .tint(Color(EditorColor.cairnFill)).foregroundStyle(.white)
+              }
+            }
+          }
+          if let preview, preview.access != .viewer, !preview.history.isEmpty {
+            Button("Revision history") { historyOpen = true }
+          }
+        }
+        .formStyle(.grouped)
+        .onChange(of: error) { _, value in
+          if value != nil { proxy.scrollTo("syncStatus", anchor: .top) }
+        }
+        .onChange(of: library.busy) { _, busy in
+          if !busy { proxy.scrollTo("syncStatus", anchor: .top) }
+        }
+      }
+      .navigationDestination(isPresented: $historyOpen) {
+        if let preview, preview.access != .viewer {
+          Form {
+            Section("Revision history") {
+              if preview.plan.changes.isEmpty, !preview.needsBaseline, let engine, let saved,
+                saved.pair.folderOnly != true || saved.pair.owner == true
+              {
+                Button("Create retention checkpoint…") { confirmCheckpoint = true }
+                  .confirmationDialog(
+                    "Have all writers upgraded?", isPresented: $confirmCheckpoint,
+                    titleVisibility: .visible
+                  ) {
+                    Button("Create checkpoint and require updated clients") {
+                      historyOpen = false
+                      perform("Re-encrypting a complete snapshot…") {
+                        guard try SavedPair.read(root).contains(saved) else {
+                          throw SyncFault.historyChanged
+                        }
+                        let ids = try await engine.checkpoint()
+                        self.preview = nil
+                        selected = nil
+                        message =
+                          "Checkpoint created. Share, base and snapshot IDs for the administrator\n"
+                          + saved.pair.share + " " + ids.base + " " + ids.snapshot
+                      }
+                    }
+                  }
+                Text(
+                  "Uploads every file again and blocks older writers. Upgrade all devices first. An administrator must approve pruning separately."
                 )
                 .font(.caption)
               }
-            }
-            Button("Disconnect device", role: .destructive) { disconnect = true }
-          }
-          if let configuration {
-            if configuration.folderOnly == true {
-              Label("Shared folder", systemImage: "person.2")
-              Text(
-                "Choose a dedicated folder. Editors can publish all visible files in it. Members can read its full history."
-              ).font(.caption)
-            }
-            if let access = preview?.access {
-              LabeledContent("Access at preview", value: access == .viewer ? "Viewer" : "Editor")
-            }
-            LabeledContent("Server", value: configuration.server.absoluteString)
-            LabeledContent("Share ID", value: configuration.share).font(.caption)
-          }
-        }
-        if saved?.live == true {
-          Section("Schedule for all automatic connections") {
-            Picker("Check for changes", selection: $syncInterval) {
-              ForEach([5, 15, 30, 60, 300], id: \.self) { seconds in
-                Text(seconds < 60 ? "\(seconds) seconds" : "\(seconds / 60) min").tag(seconds)
-              }
-            }
-            Toggle("Background sync", isOn: $backgroundSync)
-            #if os(iOS)
-              Button("Refresh background access") {
-                do {
-                  try BackgroundSync.register(root, entries: connections)
-                  BackgroundSync.schedule()
-                  message = BackgroundSync.warning ?? "Background access updated"
-                } catch { self.error = error.localizedDescription }
-              }
-              Text(
-                "iOS decides when to refresh paired vaults in the background. The interval applies while active."
-              )
-              .font(.caption)
-              if let warning = BackgroundSync.warning { Text(warning).foregroundStyle(.orange) }
-            #else
-              Text("Continue checking open vaults while Cairn is in the background.").font(.caption)
-            #endif
-            if let message = library.syncMessage {
-              Text(message).font(.caption).textSelection(.enabled)
-            }
-          }
-        }
-        Section("Manual sync") {
-          if preview?.access == .viewer {
-            Text("Viewers can download changes. Local edits stay on this device.").font(.caption)
-          } else {
-            Toggle(
-              "Publish locally missing files as deletions",
-              isOn: Binding(
-                get: { deletes },
-                set: { value in
-                  deletes = value
-                  preview = nil
-                  selected = nil
-                }))
-            Text(
-              deletes
-                ? "Review every deletion. Unavailable files can look deleted."
-                : "Missing local files will be downloaded again."
-            )
-            .font(.caption)
-          }
-          Button(saved == nil ? "Pair and preview" : "Preview changes") { inspect() }
-            .disabled(
-              configuration == nil || !ready || (configuration?.folderOnly == true && scope.isEmpty)
-            )
-          if library.busy { ProgressView(message) } else { Text(message).textSelection(.enabled) }
-          if let error { Text(error).foregroundStyle(.red) }
-          if canReset {
-            Button("Discard pending sync…", role: .destructive) { reset = true }
-              .confirmationDialog(
-                "Keep local files and server history, clear pending transfers and restart from the last installed revision?",
-                isPresented: $reset, titleVisibility: .visible
-              ) {
-                Button("Discard pending sync", role: .destructive) {
-                  guard let engine else { return }
-                  perform("Clearing pending sync…") {
-                    try await engine.discardPendingWork()
-                    preview = nil
-                    selected = nil
-                    canReset = false
-                    message = "Pending sync cleared · preview again"
-                  }
-                }
-              }
-          }
-        }
-        if let selected {
-          if let plan = preview?.plan, let conflicts = plan.conflicts,
-            selected.target == plan.target, preview?.access != .viewer
-          {
-            Section("Resolve conflicts") {
-              ForEach(conflicts.keys.sorted(), id: \.self) { path in
-                if let copy = conflicts[path] {
-                  DisclosureGroup(path) {
-                    Text("The other version will be kept as " + copy).font(.caption)
-                    ForEach([false, true], id: \.self) { local in
-                      let bytes = local ? plan.local[path] : plan.output[path]
-                      Button {
-                        if local { localChoices.insert(path) } else { localChoices.remove(path) }
-                        self.selected = plan.choosingLocal(localChoices)
-                      } label: {
-                        Label(
-                          local ? "Use local at original path" : "Use server at original path",
-                          systemImage: localChoices.contains(path) == local
-                            ? "checkmark.circle.fill" : "circle")
-                      }
-                      if let bytes {
-                        if path.lowercased().hasSuffix(".md") {
-                          Text(String(decoding: bytes.prefix(2048), as: UTF8.self))
-                            .font(.caption.monospaced()).textSelection(.enabled)
-                        }
-                        Text("\(bytes.count) bytes").font(.caption).foregroundStyle(.secondary)
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-          Section("Pending changes") {
-            ForEach(Array(reviewNotes(selected).enumerated()), id: \.offset) {
-              Text($0.element).foregroundStyle(.orange)
-            }
-            ForEach(Array(selected.changes.enumerated()), id: \.offset) { Text($0.element) }
-            if preview?.canApply == false {
-              Text(
-                preview?.history.isEmpty == true
-                  ? "Waiting for an editor to publish the first snapshot."
-                  : "This preview would upload local changes. Back up those edits outside the folder and restore the last synced files, or ask for editor access."
-              ).foregroundStyle(.orange)
-            } else {
-              Button("Apply reviewed changes") { confirm = true }.buttonStyle(.borderedProminent)
-            }
-          }
-        }
-        if let preview, preview.access != .viewer, !preview.history.isEmpty {
-          Section("Revision history") {
-            if preview.plan.changes.isEmpty, !preview.needsBaseline, let engine, let saved,
-              saved.pair.folderOnly != true || saved.pair.owner == true
-            {
-              Button("Create retention checkpoint…") { confirmCheckpoint = true }
-                .confirmationDialog(
-                  "Have all writers upgraded?", isPresented: $confirmCheckpoint,
-                  titleVisibility: .visible
+              Text("Restore the whole shared folder as a new version. Sync local edits first.")
+                .font(
+                  .caption)
+              ForEach(preview.history.reversed()) { version in
+                Button(
+                  "Review restore · " + version.date.formatted(date: .abbreviated, time: .standard)
                 ) {
-                  Button("Create checkpoint and require updated clients") {
-                    perform("Re-encrypting a complete snapshot…") {
-                      guard try SavedPair.read(root).contains(saved) else {
-                        throw SyncFault.historyChanged
-                      }
-                      let ids = try await engine.checkpoint()
-                      self.preview = nil
-                      selected = nil
-                      message =
-                        "Checkpoint created. Share, base and snapshot IDs for the administrator\n"
-                        + saved.pair.share + " " + ids.base + " " + ids.snapshot
-                    }
-                  }
-                }
-              Text(
-                "Uploads every file again and blocks older writers. Upgrade all devices first. An administrator must approve pruning separately."
-              )
-              .font(.caption)
+                  historyOpen = false
+                  reviewRestore(version.id)
+                }.disabled(!preview.plan.changes.isEmpty)
+              }
             }
-            Text("Restore the whole shared folder as a new version. Sync local edits first.").font(
-              .caption)
-            ForEach(preview.history.reversed()) { version in
-              Button(
-                "Review restore · " + version.date.formatted(date: .abbreviated, time: .standard)
-              ) {
-                reviewRestore(version.id)
-              }.disabled(!preview.plan.changes.isEmpty)
-            }
-          }
+          }.formStyle(.grouped).navigationTitle("Revision history")
         }
       }
-      .formStyle(.grouped)
       .navigationTitle("Private sync")
       .toolbar {
-        ToolbarItem(placement: .cancellationAction) {
+        ToolbarItem(placement: .confirmationAction) {
           Button("Done") { library.action = nil }.disabled(library.busy)
         }
       }
@@ -631,7 +661,7 @@ struct SyncSettings: View {
             try SavedPair.store(
               root, replacing: connections, with: connections.filter { $0 != saved })
             library.automaticSyncResults[saved.folder] = nil
-            library.syncMessage = nil
+            library.clearSyncWarning(for: saved.folder)
             library.action = nil
           } catch { self.error = error.localizedDescription }
         }
@@ -653,6 +683,46 @@ struct SyncSettings: View {
       } catch { self.error = error.localizedDescription }
     }
   }
+
+  private var schedule: some View {
+    Form {
+      Section {
+        Picker("Check for changes", selection: $syncInterval) {
+          ForEach([5, 15, 30, 60, 300], id: \.self) { seconds in
+            Text(seconds < 60 ? "\(seconds) seconds" : "\(seconds / 60) min").tag(seconds)
+          }
+        }
+        Toggle("Background sync", isOn: $backgroundSync)
+        #if os(iOS)
+          Button("Refresh background access") {
+            error = nil
+            do {
+              try BackgroundSync.register(root, entries: connections)
+              BackgroundSync.schedule()
+              message = BackgroundSync.warning ?? "Background access updated"
+            } catch { self.error = error.localizedDescription }
+            scheduleResult = self.error ?? message
+          }
+          if let warning = BackgroundSync.warning { Text(warning).foregroundStyle(.orange) }
+        #endif
+        if let scheduleResult { Text(scheduleResult) }
+        if let message = library.syncMessage { Text(message).textSelection(.enabled) }
+      } header: {
+        Text("All automatic connections")
+      } footer: {
+        #if os(iOS)
+          Text(
+            "iOS decides when to refresh paired vaults in the background. The interval applies while active."
+          )
+
+        #else
+          Text("Continue checking open vaults while Cairn is in the background.").font(.caption)
+        #endif
+
+      }
+    }.formStyle(.grouped).navigationTitle("Sync schedule")
+  }
+  @State private var scheduleResult: String?
 
   private func reviewNotes(_ plan: SyncPlan) -> [String] {
     var notes = plan.warnings + (preview?.notices ?? [])
@@ -705,9 +775,8 @@ struct SyncSettings: View {
       connections = updated
       saved = entry
       library.syncGeneration = UUID()
-      library.syncNeedsAttention = false
       library.automaticSyncResults[entry.folder] = on ? "Awaiting sync" : nil
-      library.syncMessage = on ? "Live sync enabled" : "Live sync paused"
+      library.clearSyncWarning(for: entry.folder, fallback: on ? "Live sync enabled" : "Live sync paused")
     } catch { self.error = error.localizedDescription }
   }
 
@@ -840,10 +909,9 @@ struct SyncSettings: View {
       library.didInstallSync(root, folder: saved.folder, preview: preview, applied: selected)
       library.busy = false
       library.action = nil
-      library.syncNeedsAttention = false
       let message = "Sync completed · " + Date().formatted(date: .omitted, time: .shortened)
       if saved.live == true { library.automaticSyncResults[saved.folder] = message }
-      library.syncMessage = message
+      library.clearSyncWarning(for: saved.folder, fallback: message)
       library.open(root, select: library.selection)
     }
   }

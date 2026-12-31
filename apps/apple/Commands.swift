@@ -23,7 +23,8 @@ enum NoteCommand: String, CaseIterable {
   case highlight = "Highlight selection"
   case code = "Inline code"
   case move = "Rename or move note"
-  case settings = "Daily notes and templates"
+  case settings = "Capture and attachments"
+  case preferences = "Settings"
   case sync = "Private sync"
 
   var shortcut: String {
@@ -37,7 +38,25 @@ enum NoteCommand: String, CaseIterable {
     case .italic: "⌘I"
     case .properties: "⇧⌘P"
     case .split: "⌘\\"
+    #if os(macOS)
+      case .preferences: "⌘,"
+    #endif
     default: ""
+    }
+  }
+
+  /// Icons for the actions the mobile editing toolbar offers.
+  var symbol: String {
+    switch self {
+    case .bold: "bold"
+    case .italic: "italic"
+    case .highlight: "highlighter"
+    case .code: "chevron.left.forwardslash.chevron.right"
+    case .find: "magnifyingglass"
+    case .outline: "list.bullet.indent"
+    case .properties: "list.bullet.rectangle"
+    case .save: "square.and.arrow.down"
+    default: "command"
     }
   }
 }
@@ -86,7 +105,7 @@ struct CommandPalette: View {
                     Text(keys[command].map { "⌃⌘" + $0.uppercased() } ?? command.shortcut)
                       .foregroundStyle(.secondary)
                   }.padding(10).background(
-                    row == i ? Color.teal.opacity(0.16) : .clear,
+                    row == i ? Color.cairn.opacity(0.16) : .clear,
                     in: RoundedRectangle(cornerRadius: 8)
                   )
                   .contentShape(Rectangle())
@@ -124,10 +143,14 @@ extension EditorSession {
 }
 
 struct ExploreButtons: View {
-  @ObservedObject var library: Library
+  let library: Library
+  /// Passed in, because observing the library here would close an open submenu on every refresh.
+  let locked: Bool
+  /// The note menu lists Reading view on its own, beside the other note views.
+  var reading = true
   var body: some View {
     Group {
-      if let path = library.selection, !VaultIndex.isInk(path) {
+      if reading, let path = library.selection, !VaultIndex.isInk(path) {
         Button("Reading view…", systemImage: "book") { library.action = .reader }
       }
       Button("To-dos…", systemImage: "checklist") { library.action = .todos }
@@ -138,6 +161,6 @@ struct ExploreButtons: View {
         library.action = .collections
       }
       Button("Bookmarks and workspaces…", systemImage: "bookmark") { library.action = .layouts }
-    }.disabled(library.locked)
+    }.disabled(locked)
   }
 }

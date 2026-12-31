@@ -118,6 +118,18 @@ struct MembersView: View {
 }
 
 extension Library {
+  func publishSyncStatus(_ fallback: String?, paused: Bool = false) {
+    var issues = automaticSyncWarnings.values.sorted()
+    if paused { issues.append("Sync paused") }
+    syncNeedsAttention = !issues.isEmpty
+    syncMessage = issues.isEmpty ? fallback : issues.joined(separator: " · ")
+  }
+
+  func clearSyncWarning(for folder: String, fallback: String? = nil) {
+    automaticSyncWarnings[folder] = nil
+    publishSyncStatus(fallback)
+  }
+
   /// Only explicit in-scope operations are eligible for automatic publication.
   /// A failed journal write falls back to manual review on the next scan.
   func syncAction(from: String, to: String? = nil) -> @Sendable () -> Void {
@@ -176,13 +188,18 @@ extension Library {
         engines = engines.filter { entries.contains($0.value.0) }
         let folders = Set(entries.map(\.folder))
         automaticSyncResults = automaticSyncResults.filter { folders.contains($0.key) }
-        guard !entries.isEmpty else { continue }
+        let hadWarnings = !automaticSyncWarnings.isEmpty
+        automaticSyncWarnings = automaticSyncWarnings.filter { folders.contains($0.key) }
+        guard !entries.isEmpty else {
+          if hadWarnings { publishSyncStatus(nil) }
+          continue
+        }
         defer { if root == vault { syncProgress = nil } }
-        var issues: [String] = []
+        var paused = false
         var awaitingSync = false
         for (index, entry) in entries.enumerated() {
           guard allowed(), canSync(vault), snapshot == SavedPair.generation else {
-            issues.append("Sync paused")
+            paused = true
             break
           }
           let generation = syncGeneration
@@ -207,19 +224,19 @@ extension Library {
             guard allowed(), canSync(vault), current == revision, generation == syncGeneration,
               connections.contains(entry)
             else {
-              issues.append("Sync paused")
+              paused = true
               break
             }
             guard preview.liveSafe else {
               let detail = preview.plan.warnings.first ?? preview.notices.first
               let message = ["Review changes", label, detail].compactMap { $0 }.joined(separator: " · ")
               automaticSyncResults[entry.folder] = message
-              issues.append(message)
+              automaticSyncWarnings[entry.folder] = message
               continue
             }
             // Report unsyncable names without holding back everything else.
             let skipped = preview.skippedNotice
-            if let skipped { issues.append(label + " · " + skipped) }
+            automaticSyncWarnings[entry.folder] = skipped.map { label + " · " + $0 }
             if preview.plan.changes.isEmpty && !preview.needsBaseline {
               automaticSyncResults[entry.folder] = [syncedMessage, skipped].compactMap { $0 }
                 .joined(separator: " · ")
@@ -333,14 +350,11 @@ extension Library {
             guard root == vault, !Task.isCancelled else { return }
             let message = label + " · " + error.localizedDescription
             automaticSyncResults[entry.folder] = message
-            issues.append(message)
+            automaticSyncWarnings[entry.folder] = message
           }
         }
         if root == vault && !Task.isCancelled && snapshot == SavedPair.generation {
-          syncNeedsAttention = !issues.isEmpty
-          syncMessage = issues.isEmpty
-            ? (awaitingSync ? "Awaiting sync" : syncedMessage)
-            : issues.joined(separator: " · ")
+          publishSyncStatus(awaitingSync ? "Awaiting sync" : syncedMessage, paused: paused)
         }
       } catch {
         if root == vault && !Task.isCancelled && snapshot == SavedPair.generation {

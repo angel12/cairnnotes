@@ -2,7 +2,7 @@
 
 ## Current status
 
-The [Obsidian compatibility audit](obsidian-parity.md) compares all 29 core plugin workflows and separates preservation, display and editing. Phase 8E automated checks passed. [Physical devices, authenticated production sync, off-host recovery and the week of daily use](phase-8e.md#remaining-device-checks) remain open. [Phase 9A](phase-9a.md) adds find and replace, outline navigation, folding, comments and footnotes. [Phase 9B](phase-9b.md) adds Markdown table editing, block lists, template property merging and richer Reading view output. [Phase 9C](phase-9c.md) adds alias-aware navigation, link previews, mentions, tag browsing, grouped and embedded searches, location bookmarks and move warnings.
+The [Obsidian compatibility audit](obsidian-parity.md) compares all 29 core plugin workflows and separates preservation, display and editing. Phase 8E automated checks passed. [Physical devices, authenticated production sync, off-host recovery and the week of daily use](phase-8e.md#remaining-device-checks) remain open. [Phase 9A](phase-9a.md) adds find and replace, outline navigation, folding, comments and footnotes. [Phase 9B](phase-9b.md) adds Markdown table editing, block lists, template property merging and richer Reading view output. [Phase 9C](phase-9c.md) adds alias-aware navigation, link previews, mentions, tag browsing, grouped and embedded searches, location bookmarks and move warnings. [Phase 9D](phase-9d.md) adds migration checks and attachment capture. [Phase 9E](phase-9e.md) adds selection counts, configurable controls and copy-based note composition. [Phase 10A](phase-10a.md) covers Apple usability, visual changes and the remaining manual checks.
 
 Phase 1 is complete for the local alpha on macOS and the iPhone and iPad simulators. The [user guide](../README.md) lists supported operations and limits. The local recovery probe kills a writer after checkpointing, recovers its draft, moves and restores a linked note, and verifies the pasted image hash. Obsidian 1.13.7 indexed the updated links and preserved all nine content files. The paired tests separately verify the sample sync experiment.
 
@@ -59,6 +59,21 @@ These are priorities from the [audit and acceptance plan](obsidian-parity.md#pro
 | [9E · Advanced workflows](phase-9e.md) | Shortcut and mobile controls, selection counts, note composition, multi-cursor and Vim evaluation | Check keyboard, touch, assistive technology, undo, interruption, offline and live edits |
 
 Run the shared core tests on Windows and Linux and build a Kotlin binding smoke test before selecting additional client shells. Measure editor portability separately. Keep community plugin execution, publishing, slides and embedded browsing as separate decisions. Preserve plugin files without running vault code.
+
+## Phase 10A · Apple usability and visual review
+
+Start with a disposable vault on Mac, iPhone and iPad. Follow the same tasks on each platform so the review can distinguish shared problems from layout issues specific to one device.
+
+| Workflow | What to verify |
+| --- | --- |
+| Open a vault and find a note | First launch, an empty vault, search with no results and returning from a note all offer a clear next action. |
+| Write and save | The keyboard leaves the caret visible. Formatting, switching modes and undo preserve the selection where appropriate. Save and sync states stay distinguishable on a narrow screen. |
+| Navigate and change settings | The same actions use consistent names in menus, the command palette and settings. Keyboard focus returns to the editor after dismissing a sheet. |
+| Recover from an interruption | Offline changes, conflicts and draft recovery explain what was saved locally and what still needs attention. |
+
+Prioritize anything that hides unsaved work, blocks editing or makes the next action inaccessible. Record the platform, window size, input method and reproduction steps for each finding. Separate observations on running builds from code inspection. Recheck affected screens with large text, VoiceOver, keyboard navigation and touch. Use light and dark appearance and include iPad split view.
+
+Keep the [production readiness checks](phase-8e.md#remaining-device-checks) open until there is physical-device and recovery evidence.
 
 ## Original engineering baseline
 

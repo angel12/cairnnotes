@@ -9,6 +9,7 @@ enum ReadingBlock: Equatable {
   case callout(String, String, Bool?)
   case diagram([FlowStep])
   case formula(String)
+  case image(String)
   case embed(String, String?)
   case notice(String)
 
@@ -113,7 +114,9 @@ enum ReadingBlock: Equatable {
       } else if trimmed.hasPrefix("!"), let link = noteLinks(source: trimmed).first,
         link.embed, link.start == 0, link.length == trimmed.utf16.count
       {
-        if let destination = index.target(link, from: path), VaultIndex.isInk(destination) {
+        if let destination = index.target(link, from: path), VaultIndex.isImage(destination) {
+          blocks.append(.image(destination))
+        } else if let destination = index.target(link, from: path), VaultIndex.isInk(destination) {
           blocks.append(.prose(line))
         } else if let destination = index.target(link, from: path), index.text[destination] != nil {
           blocks.append(.embed(destination, link.fragment))
@@ -271,7 +274,8 @@ struct ReadingView: View {
     NavigationStack {
       ScrollView {
         ReadingContent(
-          index: library.index, path: path, anchor: nil, parents: [], draft: library.draftText
+          root: library.root, index: library.index, path: path, anchor: nil, parents: [],
+          draft: library.draftText
         ) {
           target, fragment in
           library.action = nil
@@ -295,6 +299,8 @@ struct ReadingTarget: Equatable {
 }
 
 private struct ReadingContent: View {
+  let root: URL?
+  @State private var choice: ReadingLine.Choice?
   let index: VaultIndex
   let path: String
   let anchor: String?
@@ -309,6 +315,15 @@ private struct ReadingContent: View {
       ForEach(ReadingBlock.visible(blocks, folded: folded), id: \.self) { i in
         blockView(i)
       }
+    }.confirmationDialog(
+      "Choose a note",
+      isPresented: Binding(
+        get: { choice != nil }, set: { if !$0 { choice = nil } }
+      ), titleVisibility: .visible, presenting: choice
+    ) { item in
+      ForEach(item.paths, id: \.self) { candidate in
+        Button(candidate) { openDrawing(candidate, item.fragment) }
+      }
     }.task {
       guard let text = draft ?? index.text[path] else {
         blocks = [.notice("Note unavailable")]
@@ -320,10 +335,11 @@ private struct ReadingContent: View {
     }
   }
   private func prose(_ value: String) -> some View {
-    let line = ReadingLine(value, index: index, path: path)
+    let line = ReadingLine(value, index: index, path: path, includeNotes: true)
     return Text(line.text).environment(
       \.openURL,
       OpenURLAction { url in
+        if let item = line.choices[url] { choice = item; return .handled }
         guard let destination = line.drawings[url] else { return .discarded }
         openDrawing(destination.path, destination.fragment)
         return .handled
@@ -368,7 +384,7 @@ private struct ReadingContent: View {
             prose(title)
           } icon: {
             Image(systemName: "info.circle.fill")
-          }.bold().foregroundStyle(.teal)
+          }.bold().foregroundStyle(Color.cairn)
           prose(text)
         }
       }.padding().frame(maxWidth: .infinity, alignment: .leading).background(
@@ -390,6 +406,12 @@ private struct ReadingContent: View {
             .teal.opacity(0.15), in: RoundedRectangle(cornerRadius: 7))
         }.frame(maxWidth: .infinity)
       }
+    case .image(let target):
+      if let root {
+        InkPhoto(disk: VaultDisk(root: root), path: target).frame(maxHeight: 460)
+      } else {
+        Text(target)
+      }
     case .embed(let target, let fragment):
       let trail = parents + [ReadingTarget(path, anchor)]
       if trail.contains(ReadingTarget(target, fragment)) || parents.count >= 4 {
@@ -398,7 +420,8 @@ private struct ReadingContent: View {
         DisclosureGroup(target) {
           AnyView(
             ReadingContent(
-              index: index, path: target, anchor: fragment, parents: trail, openDrawing: openDrawing
+              root: root, index: index, path: target, anchor: fragment, parents: trail,
+              openDrawing: openDrawing
             ))
         }.padding().background(.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
       }
@@ -408,21 +431,45 @@ private struct ReadingContent: View {
 
 // Only links resolved inside this vault can leave the reading sheet.
 struct ReadingLine {
+  struct Choice {
+    let paths: [String]
+    let fragment: String?
+  }
+  var choices: [URL: Choice] = [:]
   var text = AttributedString()
   var drawings: [URL: (path: String, fragment: String?)] = [:]
 
   init(_ value: String, index: VaultIndex, path: String, includeNotes: Bool = false) {
-    func inline(_ source: String) -> AttributedString {
-      if source.contains("`") { return AttributedString(source) }
-      if source.contains("$") { return AttributedString(ReadingMath.inline(source)) }
+    func inline(_ source: String, label: Bool = false) -> AttributedString {
+      if !label && source.contains("`") { return AttributedString(source) }
+      if !label && source.contains("$") { return AttributedString(ReadingMath.inline(source)) }
       var parsed =
         (try? AttributedString(
           markdown: source, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
         ?? AttributedString(source)
-      guard source.contains("=="), !source.contains("\\="), !source.contains("===") else {
-        return parsed
+      guard source.contains("==") else { return parsed }
+      // Foundation removes Markdown escapes, so inspect the original source
+      // for escaped equals signs outside code before matching visible text.
+      if source.contains("\\=") {
+        // Keep the isolated line in paragraph context. A label can start
+        // with four spaces or a fence without opening a code block.
+        let paragraph = "x " + source
+        let prose = NSMutableString(string: paragraph)
+        for span in markdownSpans(source: paragraph) where span.style == .code {
+          let range = NSRange(location: Int(span.start), length: Int(span.length))
+          prose.replaceCharacters(in: range, with: String(repeating: " ", count: range.length))
+        }
+        if prose.contains("\\=") { return parsed }
       }
-      let visible = String(parsed.characters)
+      // Hide delimiters inside code without breaking highlights around it.
+      // Keep UTF-16 offsets aligned with the attributed text.
+      var visible = ""
+      for run in parsed.runs {
+        let part = String(parsed[run.range].characters)
+        visible += run.inlinePresentationIntent?.contains(.code) == true
+          ? String(repeating: "\u{fffc}", count: part.utf16.count) : part
+      }
+      guard !visible.contains("===") else { return parsed }
       for match in visible.matches(of: #/==([^=\r\n]+)==(?!=)/#).reversed() {
         guard !match.1.allSatisfy(\.isWhitespace),
           let range = Range(NSRange(match.range, in: visible), in: parsed)
@@ -443,7 +490,11 @@ struct ReadingLine {
     var labels: [(marker: String, title: AttributedString)] = []
     if includeNotes || value.contains("![") || value.lowercased().contains(".cairnink") {
       for link in noteLinks(source: value) {
-        guard let target = index.target(link, from: path),
+        let resolved = index.target(link, from: path)
+        let matches =
+          resolved == nil && includeNotes && !link.embed
+          ? index.ambiguousNotes(link, from: path) : []
+        guard let target = resolved ?? matches.first,
           VaultIndex.isInk(target) || (!link.embed && index.text[target] != nil),
           let url = URL(string: "cairn-reading://drawing/\(UUID().uuidString)")
         else { continue }
@@ -452,28 +503,42 @@ struct ReadingLine {
         let markup = String(raw.substring(with: range).dropFirst(link.embed ? 1 : 0))
         // The destination and optional title can themselves contain “![”.
         // Use the parser's UTF-16 boundary, even for nested image labels.
-        let imageLabel =
-          !link.wiki && !link.embed
-          && (markup as NSString).substring(to: Int(link.destination - link.start)).contains("![")
+        let prefix = raw.substring(
+          with: NSRange(
+            location: range.location, length: Int(link.destination - link.start)))
+        let imageLabel = !link.wiki && !link.embed && prefix.contains("![")
         guard includeNotes || VaultIndex.isInk(target) || imageLabel else { continue }
-        source += raw.substring(with: NSRange(location: cursor, length: range.location - cursor))
-        let label: String
+        var title: AttributedString
         if link.wiki {
-          label = String(
-            markup.dropFirst(2).dropLast(2).split(separator: "|", maxSplits: 1).last ?? "")
-        } else if imageLabel, let parsed = try? AttributedString(markdown: markup) {
-          // Keep surrounding text and image alt text, without carrying over
-          // the inner URL. An empty image contributes a placeholder only.
-          label = String(parsed.characters).replacingOccurrences(of: "\u{fffc}", with: "")
+          title = AttributedString(
+            String(
+              markup.dropFirst(2).dropLast(2).split(separator: "|", maxSplits: 1).last ?? ""))
         } else {
-          label = String(markup.dropFirst().components(separatedBy: "](").first ?? "")
+          // Foundation drops emphasis inside links. Parse only the label,
+          // whose last ]( before the destination excludes escaped lookalikes.
+          guard let close = prefix.range(of: "](", options: .backwards) else { continue }
+          let label = String(prefix[..<close.lowerBound].dropFirst(link.embed ? 2 : 1))
+          let parsed = inline(label, label: true)
+          title = AttributedString()
+          for run in parsed.runs {
+            let part = parsed[run.range]
+            if run.imageURL != nil && part.characters.elementsEqual("\u{fffc}") { continue }
+            title += part
+          }
+          title.imageURL = nil
         }
-        var title = AttributedString(label.isEmpty ? target : label)
+        if title.characters.isEmpty { title = AttributedString(resolved ?? link.target) }
+        if !matches.isEmpty { title = AttributedString("⚠ ") + title }
+        source += raw.substring(with: NSRange(location: cursor, length: range.location - cursor))
         title.link = url
         let marker = UUID().uuidString
         labels.append((marker, title))
         source += marker
-        drawings[url] = (target, link.fragment)
+        if matches.isEmpty {
+          drawings[url] = (target, link.fragment)
+        } else {
+          choices[url] = Choice(paths: matches, fragment: link.fragment)
+        }
         cursor = NSMaxRange(range)
       }
     }
@@ -498,8 +563,13 @@ struct ReadingLine {
       guard let range = parsed[start...].range(of: marker) else { continue }
       text += parsed[start..<range.lowerBound]
       var styled = title
-      styled.backgroundColor = parsed[range].backgroundColor
-      styled.inlinePresentationIntent = parsed[range].inlinePresentationIntent
+      if let color = parsed[range].backgroundColor { styled.backgroundColor = color }
+      if let outer = parsed[range].inlinePresentationIntent {
+        for run in title.runs {
+          styled[run.range].inlinePresentationIntent = outer.union(
+            run.inlinePresentationIntent ?? [])
+        }
+      }
       text += styled
       start = range.upperBound
     }
