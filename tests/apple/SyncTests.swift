@@ -4,6 +4,19 @@ import XCTest
 @testable import Cairn
 
 final class SyncTests: XCTestCase {
+  @MainActor func testDisconnectKeepsOtherFolderWarnings() {
+    let library = Library()
+    library.automaticSyncWarnings = ["A": "A · unavailable", "B": "Review changes · B"]
+    library.clearSyncWarning(for: "C")
+    XCTAssertTrue(library.syncNeedsAttention)
+    XCTAssertEqual(library.syncMessage, "A · unavailable · Review changes · B")
+    library.clearSyncWarning(for: "B", fallback: "Sync completed")
+    XCTAssertEqual(library.syncMessage, "A · unavailable")
+    library.clearSyncWarning(for: "A")
+    XCTAssertFalse(library.syncNeedsAttention)
+    XCTAssertNil(library.syncMessage)
+  }
+
   func testVaultSync() async throws {
     let config = (ProcessInfo.processInfo.environment["CAIRN_TEST_PAIR"] ?? "").components(
       separatedBy: ":")

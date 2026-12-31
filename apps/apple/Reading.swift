@@ -447,14 +447,19 @@ struct ReadingLine {
         (try? AttributedString(
           markdown: source, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
         ?? AttributedString(source)
-      guard source.contains("=="), !source.contains("\\="), !source.contains("===") else {
-        return parsed
+      guard source.contains("=="), !source.contains("\\=") else { return parsed }
+      // Code is a boundary before matching, so a literal delimiter cannot
+      // consume the opening marker of a later highlight. Keep UTF-16 offsets.
+      var visible = ""
+      for run in parsed.runs {
+        let part = String(parsed[run.range].characters)
+        visible += run.inlinePresentationIntent?.contains(.code) == true
+          ? String(repeating: "\n", count: part.utf16.count) : part
       }
-      let visible = String(parsed.characters)
+      guard !visible.contains("===") else { return parsed }
       for match in visible.matches(of: #/==([^=\r\n]+)==(?!=)/#).reversed() {
         guard !match.1.allSatisfy(\.isWhitespace),
-          let range = Range(NSRange(match.range, in: visible), in: parsed),
-          !parsed[range].runs.contains(where: { $0.inlinePresentationIntent?.contains(.code) == true })
+          let range = Range(NSRange(match.range, in: visible), in: parsed)
         else { continue }
         var marked = AttributedString(
           parsed[

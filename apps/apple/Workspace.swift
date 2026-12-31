@@ -418,6 +418,7 @@ enum VaultAction: String, Identifiable {
 
   // Completed checks belong to a connection. A different folder in the
   // same vault can still be local-only or waiting for its first check.
+  var automaticSyncWarnings: [String: String] = [:]
   @Published var automaticSyncResults: [String: String] = [:]
 
   func automaticSyncFolder(for path: String) -> String? {
@@ -491,6 +492,7 @@ enum VaultAction: String, Identifiable {
           incomingNote = nil
           renamedNote = nil
           automaticSyncResults.removeAll()
+          automaticSyncWarnings.removeAll()
           syncProgress = nil
           syncMessage = nil
           syncNeedsAttention = false

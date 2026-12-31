@@ -661,8 +661,7 @@ struct SyncSettings: View {
             try SavedPair.store(
               root, replacing: connections, with: connections.filter { $0 != saved })
             library.automaticSyncResults[saved.folder] = nil
-            library.syncNeedsAttention = false
-            library.syncMessage = nil
+            library.clearSyncWarning(for: saved.folder)
             library.action = nil
           } catch { self.error = error.localizedDescription }
         }
@@ -776,9 +775,8 @@ struct SyncSettings: View {
       connections = updated
       saved = entry
       library.syncGeneration = UUID()
-      library.syncNeedsAttention = false
       library.automaticSyncResults[entry.folder] = on ? "Awaiting sync" : nil
-      library.syncMessage = on ? "Live sync enabled" : "Live sync paused"
+      library.clearSyncWarning(for: entry.folder, fallback: on ? "Live sync enabled" : "Live sync paused")
     } catch { self.error = error.localizedDescription }
   }
 
@@ -911,10 +909,9 @@ struct SyncSettings: View {
       library.didInstallSync(root, folder: saved.folder, preview: preview, applied: selected)
       library.busy = false
       library.action = nil
-      library.syncNeedsAttention = false
       let message = "Sync completed · " + Date().formatted(date: .omitted, time: .shortened)
       if saved.live == true { library.automaticSyncResults[saved.folder] = message }
-      library.syncMessage = message
+      library.clearSyncWarning(for: saved.folder, fallback: message)
       library.open(root, select: library.selection)
     }
   }

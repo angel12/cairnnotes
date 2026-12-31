@@ -96,6 +96,8 @@ The paired check (`scripts/roundtrip.sh`) runs the Mac and iPhone simulator suit
 | 7 | First council fixes | New nested emphasis check failed | Same failure |
 | 8 | Parse link labels separately and preserve outer emphasis | 278 passed, restore passed | 279 passed, dictation skipped, restore passed |
 | 9 | Styled image labels and sync attention indicator | 279 passed, restore passed | 280 passed, dictation skipped, restore passed |
+| 10 | Literal code in link labels and disconnect warning reset | 279 passed, restore passed | 280 passed, dictation skipped, restore passed |
+| 11 | Highlights after code and per-folder sync warnings | 280 passed, restore passed | 281 passed, dictation skipped, restore passed |
 
 Load averages were 50 to 160 on a 10-core Mac, and swap was nearly full when checked after run 4. The cause of those timeouts is unconfirmed. `testVaultSync` also failed on Mac in run 4 with the source that passed in run 2.
 
