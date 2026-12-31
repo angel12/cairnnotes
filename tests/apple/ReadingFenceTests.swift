@@ -44,6 +44,11 @@ final class ReadingFenceTests: XCTestCase {
       XCTAssertNotNil(line.text[try XCTUnwrap(line.text.range(of: word))].backgroundColor)
     }
     XCTAssertNil(line.text[try XCTUnwrap(line.text.range(of: "and"))].backgroundColor)
+    let indented = ReadingLine(
+      #"[    \==literal==](Camp.md) [    `\==` ==Trail==](Camp.md)"#,
+      index: index, path: "A.md", includeNotes: true)
+    XCTAssertEqual(String(indented.text.characters), #"    ==literal==     \== Trail"#)
+    XCTAssertNotNil(indented.text[try XCTUnwrap(indented.text.range(of: "Trail"))].backgroundColor)
   }
 
   func testReadingOffersAmbiguousNotesAndResolvesLocalImages() throws {

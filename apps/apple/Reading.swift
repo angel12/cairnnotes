@@ -451,8 +451,11 @@ struct ReadingLine {
       // Foundation removes Markdown escapes, so inspect the original source
       // for escaped equals signs outside code before matching visible text.
       if source.contains("\\=") {
-        let prose = NSMutableString(string: source)
-        for span in markdownSpans(source: source) where span.style == .code {
+        // Keep the isolated line in paragraph context. A label can start
+        // with four spaces or a fence without opening a code block.
+        let paragraph = "x " + source
+        let prose = NSMutableString(string: paragraph)
+        for span in markdownSpans(source: paragraph) where span.style == .code {
           let range = NSRange(location: Int(span.start), length: Int(span.length))
           prose.replaceCharacters(in: range, with: String(repeating: " ", count: range.length))
         }
