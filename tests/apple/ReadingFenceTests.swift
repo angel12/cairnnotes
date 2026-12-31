@@ -4,6 +4,25 @@ import XCTest
 @testable import Cairn
 
 final class ReadingFenceTests: XCTestCase {
+  func testReadingOffersAmbiguousNotesAndResolvesLocalImages() throws {
+    var index = VaultIndex()
+    index.addNote("North/Camp.md", body: "# Map")
+    index.addNote("South/Camp.md", body: "# Map")
+    index.addAsset("Flag.png")
+    let source = "[[Camp#Map|Camps]]"
+    let line = ReadingLine(source, index: index, path: "A.md", includeNotes: true)
+    let url = try XCTUnwrap(line.text.runs.compactMap { $0.link }.first)
+    XCTAssertEqual(line.choices[url]?.paths.sorted(), ["North/Camp.md", "South/Camp.md"])
+    XCTAssertEqual(line.choices[url]?.fragment, "Map")
+    XCTAssertTrue(line.drawings.isEmpty)
+    let local = ReadingLine(source, index: index, path: "North/A.md", includeNotes: true)
+    XCTAssertEqual(local.drawings.values.first?.path, "North/Camp.md")
+    XCTAssertTrue(local.choices.isEmpty)
+    XCTAssertEqual(
+      ReadingBlock.parse("![[Flag.png]]\n![[Missing.png]]", path: "A.md", index: index),
+      [.image("Flag.png"), .literal("![[Missing.png]]")])
+  }
+
   func testStructuredReadingAndSourceFallbacks() throws {
     let index = VaultIndex()
     let source = "- Parent\r\n    - [x] ==**Camp**==\r\n\r\n> [!tip]+ **Weather**\r\n> Windy"
@@ -61,6 +80,20 @@ final class ReadingFenceTests: XCTestCase {
     XCTAssertTrue(ordinary.drawings.isEmpty)
     let mixed = ReadingLine("**Bold** [map](badge.cairnink) then $x^2$", index: index, path: "A.md")
     XCTAssertEqual(String(mixed.text.characters), "Bold map then x²")
+  }
+
+  func testNoteLinksReadAsLabelsAndNavigate() {
+    var index = VaultIndex()
+    index.addNote("North/Camp.md", body: "# Map")
+    let line = ReadingLine(
+      "[[North/Camp#Map|North camp]] · [[Lost]] · `[[North/Camp]]`", index: index, path: "A.md",
+      includeNotes: true)
+    // Missing notes and code keep their source.
+    XCTAssertEqual(
+      String(line.text.characters), "North camp · [[Lost]] · `[[North/Camp]]`")
+    let links = line.text.runs.compactMap(\.link).compactMap { line.drawings[$0] }
+    XCTAssertEqual(links.map(\.path), ["North/Camp.md"])
+    XCTAssertEqual(links.map(\.fragment), ["Map"])
   }
 
   func testEmbedDistinguishesEmptyAndAbsentFragments() {

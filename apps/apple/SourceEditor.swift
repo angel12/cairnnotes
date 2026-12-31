@@ -216,6 +216,7 @@ import SwiftUI
     let mode: EditorMode
 
     final class Delegate: NSObject, UITextViewDelegate {
+      var lastSize: DynamicTypeSize?
       let text: Binding<String>
       let session: EditorSession
       init(_ text: Binding<String>, session: EditorSession) {
@@ -262,6 +263,11 @@ import SwiftUI
     }
 
     func updateUIView(_ view: UITextView, context: Context) {
+      let size = context.environment.dynamicTypeSize
+      if context.coordinator.lastSize != size {
+        context.coordinator.lastSize = size
+        session.presentation.invalidateFonts()
+      }
       session.mode = mode
       defer { session.refresh() }
       if view.isEditable != editable { view.isEditable = editable }

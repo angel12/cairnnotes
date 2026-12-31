@@ -1,6 +1,6 @@
 import SwiftUI
 
-struct RecentVault: Codable, Identifiable {
+struct RecentVault: Codable, Identifiable, Equatable {
   let id: String
   let bookmark: Data
 

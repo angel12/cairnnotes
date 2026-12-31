@@ -24,6 +24,7 @@ enum CollectionFile: String, CaseIterable {
 struct CollectionsView: View {
   @ObservedObject var library: Library
   let root: URL
+  @State private var creating = false
   @State private var kind = CollectionFile.canvas
   @State private var name = ""
   @State private var error: String?
@@ -40,23 +41,6 @@ struct CollectionsView: View {
   var body: some View {
     NavigationStack(path: $stack) {
       List {
-        Section("Create") {
-          Picker("Format", selection: $kind) {
-            ForEach(CollectionFile.allCases, id: \.self) { Text($0.title).tag($0) }
-          }.pickerStyle(.segmented)
-          TextField("Folder/Name", text: $name)
-          Button("Create " + kind.title) {
-            do {
-              let path = try kind.create(name, in: root)
-              if !library.index.assets.contains(path) { library.index.addAsset(path) }
-              library.syncGeneration = UUID()
-              name = ""
-              error = nil
-              show(path)
-            } catch { self.error = error.localizedDescription }
-          }.disabled(name.isEmpty)
-          if let error { Text(error).foregroundStyle(.red) }
-        }
         ForEach(CollectionFile.allCases, id: \.self) { type in
           Section(type.title) {
             let pending = Set(library.index.drafts.map(\.path))
@@ -72,6 +56,24 @@ struct CollectionsView: View {
               }
             }
           }
+        }
+        DisclosureGroup("Create a file", isExpanded: $creating) {
+          Picker("Format", selection: $kind) {
+            ForEach(CollectionFile.allCases, id: \.self) { Text($0.title).tag($0) }
+          }.pickerStyle(.segmented)
+          TextField("Folder/Name", text: $name)
+          Button("Create " + kind.title) {
+            do {
+              let path = try kind.create(name, in: root)
+              if !library.index.assets.contains(path) { library.index.addAsset(path) }
+              library.syncGeneration = UUID()
+              name = ""
+              error = nil
+              creating = false
+              show(path)
+            } catch { self.error = error.localizedDescription }
+          }.disabled(name.isEmpty)
+          if let error { Text(error).foregroundStyle(.red) }
         }
       }.navigationTitle("Canvas and Bases")
         .toolbar { Button("Done") { library.action = nil } }

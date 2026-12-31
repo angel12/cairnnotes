@@ -64,7 +64,7 @@ struct InkEditor: View {
           VStack(alignment: .leading) {
             Text(session.status).font(.caption).foregroundStyle(.secondary)
             if !session.previewStatus.isEmpty {
-              Text(session.previewStatus).font(.caption).foregroundStyle(.teal)
+              Text(session.previewStatus).font(.caption).foregroundStyle(Color.cairn)
             }
           }
           Spacer()

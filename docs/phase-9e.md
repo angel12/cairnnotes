@@ -10,13 +10,13 @@ To check a live edit, select `red fox` and have a peer replace it with `red-fox`
 
 ## Keyboard and touch controls
 
-Open **Bookmarks and workspaces → Keyboard shortcuts**. Assign Control–Command letters to Graph, Workspaces, Canvas and Bases, To-dos, Highlight, Inline code and Outline. Pick None to release a key before assigning it elsewhere. The command palette shows current bindings. Existing Graph, Workspaces and Canvas choices carry over. Reset restores G, L, B and T and clears the three optional bindings. Standard shortcuts such as Save remain fixed.
+Open **Vault options → Settings → Keyboard shortcuts**. Assign Control–Command letters to Graph, Workspaces, Canvas and Bases, To-dos, Highlight, Inline code and Outline. Pick None to release a key before assigning it elsewhere. The command palette shows current bindings. Existing Graph, Workspaces and Canvas choices carry over. Reset restores G, L, B and T and clears the three optional bindings. Standard shortcuts such as Save remain fixed.
 
 On iPhone and iPad, **Mobile editing toolbar** in the same sheet lets you choose formatting, find, outline, properties and save actions. Turn actions on in display order. Turn one off and back on to move it to the end. Clear all to hide the bar. Reset restores bold, italic, highlight and code. Settings are local to this installation across vaults.
 
 ## Extract and merge copies
 
-Save the active note. To extract, select text. Open **Extract or merge a copy** in the note menu. Choose the selection or append another saved Markdown note from the same folder. Enter a new name, check the preview (first 2,000 characters) and choose Create. A merge adds two line endings between sources, following the first note. The second note must have no leading YAML fence or byte order mark. An initial horizontal rule can trigger the same restriction.
+Save the active note. To extract, select text. Open **Note options → Manage note → Extract or merge a copy**. Choose the selection or append another saved Markdown note from the same folder. Enter a new name, check the preview (first 2,000 characters) and choose Create. A merge adds two line endings between sources, following the first note. The second note must have no leading YAML fence or byte order mark. An initial horizontal rule can trigger the same restriction.
 
 The result is a new sibling file. The original files stay unchanged. Reusing an existing name can redirect links or make them ambiguous. For example, creating `Trips/Map.md` can make `[[Map]]` in `Trips/A.md` open the new copy instead of `Reference/Map.md`. Copied markup stays literal, including heading references, block IDs and relative links. Check self-links, duplicate headings and open fences. The operation does not insert a backlink, rewrite the vault or remove source content. Unsaved changes in other windows are excluded.
 

@@ -32,13 +32,27 @@ extension Library {
 
 struct NoteTabs: View {
   @ObservedObject var library: Library
+  #if os(macOS)
+    private static let spacing: CGFloat = 6
+  #else
+    // Adjacent touch targets must not overlap, and their frames already add space.
+    private static let spacing: CGFloat = 4
+  #endif
   var body: some View {
     ScrollViewReader { proxy in
       ScrollView(.horizontal, showsIndicators: false) {
-        HStack(spacing: 6) {
-          Button("Back", systemImage: "chevron.backward") { library.travel(forward: false) }
+        HStack(spacing: Self.spacing) {
+          Button {
+            library.travel(forward: false)
+          } label: {
+            Label("Back", systemImage: "chevron.backward").touchTarget()
+          }
             .labelStyle(.iconOnly).disabled(library.trail.back.isEmpty || library.locked)
-          Button("Forward", systemImage: "chevron.forward") { library.travel(forward: true) }
+          Button {
+            library.travel(forward: true)
+          } label: {
+            Label("Forward", systemImage: "chevron.forward").touchTarget()
+          }
             .labelStyle(.iconOnly).disabled(library.trail.forward.isEmpty || library.locked)
           ForEach(library.tabs, id: \.self) { path in
             let selected = path == library.selection
@@ -48,17 +62,18 @@ struct NoteTabs: View {
                 library.navigate(path)
               } label: {
                 if VaultIndex.isInk(path) { Image(systemName: VaultIndex.icon(path)) }
-                Text(title).lineLimit(1).truncationMode(.middle).frame(maxWidth: 210)
+                Text(title).lineLimit(1).truncationMode(.middle).frame(maxWidth: 210).touchTarget()
               }.help(path)
               Button {
                 library.closeTab(path)
               } label: {
-                Image(systemName: "xmark").imageScale(.small).padding(4)
+                Image(systemName: "xmark").imageScale(.small).padding(4).touchTarget()
               }.accessibilityLabel("Close " + title)
             }
-            .buttonStyle(.plain).font(.callout).padding(.leading, 10).padding(.trailing, 4).padding(
-              .vertical, 4
-            )
+            .buttonStyle(.plain).font(.callout).padding(.leading, 10)
+            #if os(macOS)
+              .padding(.trailing, 4).padding(.vertical, 4)
+            #endif
             .background(
               selected ? Color.teal.opacity(0.16) : Color.secondary.opacity(0.07),
               in: RoundedRectangle(cornerRadius: 9)
@@ -66,7 +81,12 @@ struct NoteTabs: View {
             .accessibilityAddTraits(selected ? .isSelected : [])
             .id(path)
           }
-        }.padding(8)
+        }
+        #if os(macOS)
+          .padding(8)
+        #else
+          .padding(.horizontal, 8).padding(.vertical, 4)
+        #endif
       }
       .onChange(of: library.selection, initial: true) { _, value in
         if let value { proxy.scrollTo(value) }
@@ -100,18 +120,18 @@ struct ReferencePane: View {
         Button {
           library.action = .reference
         } label: {
-          Label("Choose reference", systemImage: "magnifyingglass")
+          Label("Choose reference", systemImage: "magnifyingglass").touchTarget()
         }
         Button {
           library.swapPanes()
         } label: {
-          Label("Swap panes", systemImage: "arrow.left.arrow.right")
+          Label("Swap panes", systemImage: "arrow.left.arrow.right").touchTarget()
         }
         .disabled(library.locked || path == library.selection)
         Button {
           library.reference = nil
         } label: {
-          Label("Close reference", systemImage: "xmark")
+          Label("Close reference", systemImage: "xmark").touchTarget()
         }
       }.labelStyle(.iconOnly).font(.callout).buttonStyle(.borderless).padding(12)
       Divider()

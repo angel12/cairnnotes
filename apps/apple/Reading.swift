@@ -9,6 +9,7 @@ enum ReadingBlock: Equatable {
   case callout(String, String, Bool?)
   case diagram([FlowStep])
   case formula(String)
+  case image(String)
   case embed(String, String?)
   case notice(String)
 
@@ -113,7 +114,9 @@ enum ReadingBlock: Equatable {
       } else if trimmed.hasPrefix("!"), let link = noteLinks(source: trimmed).first,
         link.embed, link.start == 0, link.length == trimmed.utf16.count
       {
-        if let destination = index.target(link, from: path), VaultIndex.isInk(destination) {
+        if let destination = index.target(link, from: path), VaultIndex.isImage(destination) {
+          blocks.append(.image(destination))
+        } else if let destination = index.target(link, from: path), VaultIndex.isInk(destination) {
           blocks.append(.prose(line))
         } else if let destination = index.target(link, from: path), index.text[destination] != nil {
           blocks.append(.embed(destination, link.fragment))
@@ -271,7 +274,8 @@ struct ReadingView: View {
     NavigationStack {
       ScrollView {
         ReadingContent(
-          index: library.index, path: path, anchor: nil, parents: [], draft: library.draftText
+          root: library.root, index: library.index, path: path, anchor: nil, parents: [],
+          draft: library.draftText
         ) {
           target, fragment in
           library.action = nil
@@ -295,6 +299,8 @@ struct ReadingTarget: Equatable {
 }
 
 private struct ReadingContent: View {
+  let root: URL?
+  @State private var choice: ReadingLine.Choice?
   let index: VaultIndex
   let path: String
   let anchor: String?
@@ -309,6 +315,15 @@ private struct ReadingContent: View {
       ForEach(ReadingBlock.visible(blocks, folded: folded), id: \.self) { i in
         blockView(i)
       }
+    }.confirmationDialog(
+      "Choose a note",
+      isPresented: Binding(
+        get: { choice != nil }, set: { if !$0 { choice = nil } }
+      ), titleVisibility: .visible, presenting: choice
+    ) { item in
+      ForEach(item.paths, id: \.self) { candidate in
+        Button(candidate) { openDrawing(candidate, item.fragment) }
+      }
     }.task {
       guard let text = draft ?? index.text[path] else {
         blocks = [.notice("Note unavailable")]
@@ -320,10 +335,11 @@ private struct ReadingContent: View {
     }
   }
   private func prose(_ value: String) -> some View {
-    let line = ReadingLine(value, index: index, path: path)
+    let line = ReadingLine(value, index: index, path: path, includeNotes: true)
     return Text(line.text).environment(
       \.openURL,
       OpenURLAction { url in
+        if let item = line.choices[url] { choice = item; return .handled }
         guard let destination = line.drawings[url] else { return .discarded }
         openDrawing(destination.path, destination.fragment)
         return .handled
@@ -368,7 +384,7 @@ private struct ReadingContent: View {
             prose(title)
           } icon: {
             Image(systemName: "info.circle.fill")
-          }.bold().foregroundStyle(.teal)
+          }.bold().foregroundStyle(Color.cairn)
           prose(text)
         }
       }.padding().frame(maxWidth: .infinity, alignment: .leading).background(
@@ -390,6 +406,12 @@ private struct ReadingContent: View {
             .teal.opacity(0.15), in: RoundedRectangle(cornerRadius: 7))
         }.frame(maxWidth: .infinity)
       }
+    case .image(let target):
+      if let root {
+        InkPhoto(disk: VaultDisk(root: root), path: target).frame(maxHeight: 460)
+      } else {
+        Text(target)
+      }
     case .embed(let target, let fragment):
       let trail = parents + [ReadingTarget(path, anchor)]
       if trail.contains(ReadingTarget(target, fragment)) || parents.count >= 4 {
@@ -398,7 +420,8 @@ private struct ReadingContent: View {
         DisclosureGroup(target) {
           AnyView(
             ReadingContent(
-              index: index, path: target, anchor: fragment, parents: trail, openDrawing: openDrawing
+              root: root, index: index, path: target, anchor: fragment, parents: trail,
+              openDrawing: openDrawing
             ))
         }.padding().background(.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
       }
@@ -408,6 +431,11 @@ private struct ReadingContent: View {
 
 // Only links resolved inside this vault can leave the reading sheet.
 struct ReadingLine {
+  struct Choice {
+    let paths: [String]
+    let fragment: String?
+  }
+  var choices: [URL: Choice] = [:]
   var text = AttributedString()
   var drawings: [URL: (path: String, fragment: String?)] = [:]
 
@@ -443,7 +471,11 @@ struct ReadingLine {
     var labels: [(marker: String, title: AttributedString)] = []
     if includeNotes || value.contains("![") || value.lowercased().contains(".cairnink") {
       for link in noteLinks(source: value) {
-        guard let target = index.target(link, from: path),
+        let resolved = index.target(link, from: path)
+        let matches =
+          resolved == nil && includeNotes && !link.embed
+          ? index.ambiguousNotes(link, from: path) : []
+        guard let target = resolved ?? matches.first,
           VaultIndex.isInk(target) || (!link.embed && index.text[target] != nil),
           let url = URL(string: "cairn-reading://drawing/\(UUID().uuidString)")
         else { continue }
@@ -468,12 +500,17 @@ struct ReadingLine {
         } else {
           label = String(markup.dropFirst().components(separatedBy: "](").first ?? "")
         }
-        var title = AttributedString(label.isEmpty ? target : label)
+        var title = AttributedString(
+          (matches.isEmpty ? "" : "⚠ ") + (label.isEmpty ? (resolved ?? link.target) : label))
         title.link = url
         let marker = UUID().uuidString
         labels.append((marker, title))
         source += marker
-        drawings[url] = (target, link.fragment)
+        if matches.isEmpty {
+          drawings[url] = (target, link.fragment)
+        } else {
+          choices[url] = Choice(paths: matches, fragment: link.fragment)
+        }
         cursor = NSMaxRange(range)
       }
     }

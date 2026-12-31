@@ -27,6 +27,13 @@ final class EditorControlTests: XCTestCase {
       XCTAssertEqual(tools.toggling(0).toggling(3), empty)
       XCTAssertNil(MobileTools(rawValue: "99"))
     }
+
+    func testToolbarActionsHaveDistinctIcons() {
+      let symbols = MobileTools.choices.map(\.symbol)
+      XCTAssertEqual(Set(symbols).count, symbols.count)
+      XCTAssertFalse(symbols.contains("command"))
+      for symbol in symbols { XCTAssertNotNil(UIImage(systemName: symbol), symbol) }
+    }
   #endif
 
   func testComposeCopiesAndRollback() throws {

@@ -60,15 +60,18 @@ struct AccountView: View {
           LabeledContent("Server", value: server.absoluteString).font(.caption)
           Button("Sign out…", role: .destructive) { signingOut = true }
         }
-        Section("This device") {
+        Section {
           Button("Link \(local.count) connection\(local.count == 1 ? "" : "s") to this account") {
             linkAll(server)
           }.disabled(local.isEmpty)
+        } header: {
+          Text("This device")
+        } footer: {
           Text(
             "Linking lets you revoke this device’s sync access from another signed-in device or the web console. Encryption keys stay on this device."
           ).font(.caption)
         }
-        Section("Shares in your account") {
+        Section {
           if shares.isEmpty {
             Text("No linked shares yet.").foregroundStyle(.secondary)
           }
@@ -78,6 +81,9 @@ struct AccountView: View {
               Text(summary(share)).font(.caption).foregroundStyle(.secondary)
             }
           }
+        } header: {
+          Text("Shares in your account")
+        } footer: {
           Text(
             "To add a share on this device, pair it or accept an invitation. The server never holds folder keys."
           ).font(.caption)
@@ -104,7 +110,7 @@ struct AccountView: View {
           }
         }
       } else {
-        Section("Sign in") {
+        Section {
           TextField("Server", text: $serverText)
             .textContentType(.URL)
             .autocorrectionDisabled()
@@ -116,6 +122,9 @@ struct AccountView: View {
           TextField("Device name", text: $label)
           Button("Sign in") { signIn() }
             .disabled(server == nil || email.isEmpty || password.isEmpty || busy)
+        } header: {
+          Text("Sign in")
+        } footer: {
           Text(
             "Use the account an administrator created in the server console. Signing in does not grant sync access by itself."
           ).font(.caption)

@@ -6,7 +6,8 @@ struct EditorKeys: RawRepresentable, Equatable {
     .graph, .layouts, .collections, .todos, .highlight, .code, .outline,
   ]
   static let choices = Array("glbtkjuyerm")
-  static let standard = EditorKeys(rawValue: "glbt---")!
+  static let standard = EditorKeys()
+  private init() { rawValue = "glbt---" }
   let rawValue: String
 
   init?(rawValue: String) {
@@ -52,7 +53,8 @@ extension View {
     static let choices: [NoteCommand] = [
       .bold, .italic, .highlight, .code, .find, .outline, .properties, .save,
     ]
-    static let standard = MobileTools(rawValue: "0123")!
+    static let standard = MobileTools()
+    private init() { rawValue = "0123" }
     let rawValue: String
     init?(rawValue: String) {
       guard Set(rawValue).count == rawValue.count,
@@ -99,19 +101,24 @@ struct EditorControlSettings: View {
       Button("Reset shortcuts") { keys = .standard }
     }
     #if os(iOS)
-      Section("Mobile editing toolbar") {
-        Text("Turn on actions in the order you want them to appear. Turn all off to hide the bar.")
-          .font(.footnote).foregroundStyle(.secondary)
+      Section {
         ForEach(MobileTools.choices.indices, id: \.self) { index in
           Toggle(
-            MobileTools.choices[index].rawValue,
             isOn: Binding(
               get: { tools.rawValue.contains(String(index)) },
               set: {
                 if $0 != tools.rawValue.contains(String(index)) { tools = tools.toggling(index) }
-              }))
+              })
+          ) {
+            Label(
+              MobileTools.choices[index].rawValue, systemImage: MobileTools.choices[index].symbol)
+          }
         }
         Button("Reset toolbar") { tools = .standard }
+      } header: {
+        Text("Mobile editing toolbar")
+      } footer: {
+        Text("Turn on actions in the order you want them to appear. Turn all off to hide the bar.")
       }
     #endif
   }

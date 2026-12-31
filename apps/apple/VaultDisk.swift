@@ -11,6 +11,7 @@ struct VaultIssue: LocalizedError {
 }
 
 struct TrashEntry: Identifiable {
+  var removed: Date? = nil
   let id: String
   let path: String
 }
@@ -236,7 +237,11 @@ struct VaultDisk: Sendable {
     return try scanTrash(root: dir.path).compactMap { item in
       let pair = item.split(separator: "/", maxSplits: 1)
       guard pair.count == 2, UUID(uuidString: String(pair[0])) != nil else { return nil }
-      return TrashEntry(id: item, path: String(pair[1]))
+      // The UUID folder is created for this deletion. The file retains its original dates.
+      let removed = try? dir.appending(path: String(pair[0])).resourceValues(forKeys: [
+        .creationDateKey
+      ]).creationDate
+      return TrashEntry(removed: removed, id: item, path: String(pair[1]))
     }
   }
 
