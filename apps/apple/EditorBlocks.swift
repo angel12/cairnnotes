@@ -69,7 +69,9 @@ enum SlashBlock: String, CaseIterable {
     var start = 0
     var end = 0
     text.getLineStart(&start, end: nil, contentsEnd: &end, for: selection)
-    guard end == selection.location, end > start, end - start <= 10, text.character(at: start) == 47
+    guard start == 0 || [10, 13].contains(text.character(at: start - 1)),
+      end == text.length || [10, 13].contains(text.character(at: end)),
+      end == selection.location, end > start, end - start <= 10, text.character(at: start) == 47
     else { return nil }
     let range = NSRange(location: start, length: end - start)
     let query = text.substring(with: range).dropFirst().lowercased()
@@ -84,7 +86,24 @@ enum SlashBlock: String, CaseIterable {
   }
 
   func edit(_ source: String, range: NSRange) -> BlockEdit {
-    let newline = source.contains("\r\n") ? "\r\n" : "\n"
+    let text = source as NSString
+    let end = NSMaxRange(range)
+    let newline = ListContinuation.newline(text, start: range.location, end: end)
+    var template = self.template
+    if self == .table {
+      // Keep adjacent prose and list items out of the grid.
+      let width = newline.utf16.count
+      if range.location > 0 {
+        let previous = ListContinuation.newline(text, start: range.location, end: text.length)
+        let before = range.location - previous.utf16.count
+        if before > 0, ![10, 13].contains(text.character(at: before - 1)) {
+          template = "\n" + template
+        }
+      }
+      if end + width < text.length, ![10, 13].contains(text.character(at: end + width)) {
+        template += "\n"
+      }
+    }
     let parts = template.replacingOccurrences(of: "\n", with: newline).components(separatedBy: "¦")
     return BlockEdit(
       range: range, replacement: parts.joined(),
@@ -118,19 +137,31 @@ extension EditorSession {
     let source = liveText
     if keyboard {
       guard mode == .formatted else { return false }
-      if !outdent, let request = SlashBlock.request(source, selection: selection),
-        let block = request.matches.first, context.slash == request
+      if !outdent, !context.findOpen, !context.dismissed,
+        let request = SlashBlock.request(source, selection: selection),
+        let block = request.matches.first
       {
         applyBlock(block.edit(source, range: request.range))
         return true
       }
       if selection.length == 0 {
         let line = (source as NSString).lineRange(for: selection)
-        guard
-          markdownSpans(source: source).contains(where: {
-            $0.style == .listMarker && NSLocationInRange(Int($0.start), line)
-          })
-        else { return false }
+        let content = (source as NSString).substring(with: line).trimmingCharacters(in: .newlines)
+        guard ListContinuation.looksLikeItem(content) else { return false }
+        func isItem(_ text: String, in range: NSRange) -> Bool {
+          markdownSpans(source: text).contains {
+            $0.style == .listMarker && NSLocationInRange(Int($0.start), range)
+          }
+        }
+        guard isItem(source, in: line) else { return false }
+        // Consume Tab without making an item into indented code or continuation text.
+        if !outdent {
+          let next = (source as NSString).replacingCharacters(
+            in: NSRange(location: line.location, length: 0), with: "  ")
+          if !isItem(next, in: NSRange(location: line.location, length: line.length + 2)) {
+            return true
+          }
+        }
       }
     }
     guard let edit = BlockEdit.indent(source, selection: selection, outdent: outdent) else {
@@ -144,12 +175,15 @@ extension EditorSession {
 @MainActor final class EditorContext: ObservableObject {
   @Published var selection: NSRange?
   @Published var slash: SlashBlock.Request?
+  var findOpen = false
+  var dismissed = false
   private var pending: Task<Void, Never>?
   private var last: NSRange?
   private var revision = -1
 
   func update(_ range: NSRange?, revision: Int, session: EditorSession) {
     guard range != last || self.revision != revision else { return }
+    dismissed = false
     last = range
     self.revision = revision
     pending?.cancel()
@@ -186,8 +220,11 @@ struct BlockTools: View {
       if let request = context.slash {
         ScrollView(.horizontal, showsIndicators: false) {
           HStack {
-            Button("Dismiss", systemImage: "xmark") { context.slash = nil }
-              .labelStyle(.iconOnly).touchTarget()
+            Button("Dismiss", systemImage: "xmark") {
+              context.dismissed = true
+              context.slash = nil
+            }
+            .labelStyle(.iconOnly).touchTarget()
             ForEach(request.matches, id: \.self) { block in
               Button {
                 guard editor.liveText.utf8.elementsEqual(source.utf8),

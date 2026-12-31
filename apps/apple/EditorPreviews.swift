@@ -86,7 +86,8 @@ enum EditorPreview: Equatable {
 
     // On an empty line, show the block just finished or the one that follows.
     let current = Self.line(in: text, selection.location)
-    let candidates = current.blank ? [before(current), after(current)].compactMap { $0 } : [current]
+    let candidates =
+      current.blank ? [before(current), after(current)].compactMap { $0 } : [current]
     // Most caret moves are in prose, which needs no document parse.
     var spans: [MarkdownSpan]?
     func literal(_ location: Int) -> Bool {
@@ -109,16 +110,17 @@ enum EditorPreview: Equatable {
     for candidate in candidates where !candidate.blank {
       guard !Task.isCancelled else { return nil }
       let hasImage = candidate.text.contains("![")
-      guard hasImage || candidate.text.contains("|") || candidate.text.contains(">")
-      else { continue }
-      var above = [Line]()
-      while let next = before(above.last ?? candidate), !next.blank { above.append(next) }
-      var lines = Array(above.reversed()) + [candidate]
-      let caret = above.count
-      while let next = after(lines[lines.count - 1]), !next.blank { lines.append(next) }
-
-      if let table = findTable(lines, caret: caret, source: source, literal: literal) {
-        return .table(table)
+      if candidate.text.contains("|") {
+        let note = markdownTables(source: source)
+        for (range, cells) in zip(note.ranges, note.tables) {
+          let start = Int(range.start)
+          guard start < NSMaxRange(candidate.range), Int(range.end) > candidate.range.location
+          else { continue }
+          let prefix = text.substring(
+            with: NSRange(location: start, length: max(0, candidate.range.location - start)))
+          let row = prefix.filter { $0 == "\n" || $0 == "\r" || $0 == "\r\n" }.count
+          return .table(Table(cells, caretRow: max(0, row - 1)))
+        }
       }
       if hasImage,
         let image = findImage(
@@ -127,7 +129,18 @@ enum EditorPreview: Equatable {
       {
         return .image(image)
       }
-      if let callout = findCallout(lines, caret: caret, path: path, index: index, literal: literal) {
+      guard candidate.text.hasPrefix(">") else { continue }
+      var above = [Line]()
+      while let next = before(above.last ?? candidate), next.text.hasPrefix(">") {
+        above.append(next)
+      }
+      var lines = Array(above.reversed()) + [candidate]
+      let caret = above.count
+      while let next = after(lines[lines.count - 1]), next.text.hasPrefix(">") {
+        lines.append(next)
+      }
+      if let callout = findCallout(lines, caret: caret, path: path, index: index, literal: literal)
+      {
         return .callout(callout)
       }
     }
@@ -157,61 +170,16 @@ enum EditorPreview: Equatable {
     return best?.path
   }
 
-  private static func findTable(
-    _ lines: [Line], caret: Int, source: String, literal: (Int) -> Bool
-  ) -> Table? {
-    func separates(_ line: Line) -> Bool {
-      let row = line.text.drop { $0 == " " || $0 == "\t" || $0 == ">" }
-      return row.contains("|") && row.contains("-") && row.allSatisfy { "|:- \t".contains($0) }
-    }
-    let separators = lines.indices.dropFirst().lazy.filter { $0 - 1 <= caret }
-      .filter { separates(lines[$0]) }.prefix(8)
-    for separator in separators {
-      let header = separator - 1
-      let last = max(caret, separator)
-      // A table inside a list is indented. The literal check below still
-      // rejects one that is indented code.
-      for unindented in [false, true] {
-        func read(through end: Int) -> [[[String]]] {
-          markdownTables(
-            source: lines[header...end].map { line in
-              unindented ? String(line.text.drop { $0 == " " || $0 == "\t" }) : line.text
-            }.joined(separator: "\n")
-          ).tables
-        }
-        // Every line through the caret must be a row, except the separator.
-        let partial = read(through: last)
-        guard partial.count == 1, partial[0].count == last - header else { continue }
-        guard !literal(lines[header].content),
-          let cells = read(through: lines.count - 1).first, !Task.isCancelled
-        else { return nil }
-        // Confirm that the whole note has this table, for example outside an
-        // HTML block. Its cells also resolve reference links defined elsewhere.
-        let note = markdownTables(source: source)
-        let same = note.tables.filter {
-          $0.count == cells.count && $0.first?.count == cells.first?.count
-        }
-        if same.isEmpty && note.notices.isEmpty { return nil }
-        return Table(same.count == 1 ? same[0] : cells, caretRow: max(0, caret - separator))
-      }
-    }
-    return nil
-  }
-
   private static func findCallout(
     _ lines: [Line], caret: Int, path: String, index: VaultIndex, literal: (Int) -> Bool
   ) -> Callout? {
-    guard lines[caret].text.hasPrefix(">") else { return nil }
-    var first = caret
-    while first > 0, lines[first - 1].text.hasPrefix(">") { first -= 1 }
     let pattern = #/>\s*\[!([\w-]+)\][+-]?\s*(.*)/#
     guard
-      let start = (first...caret).first(where: {
+      let start = (0...caret).first(where: {
         lines[$0].text.wholeMatch(of: pattern) != nil
       }), !literal(lines[start].content)
     else { return nil }
-    let end = lines[start...].firstIndex { !$0.text.hasPrefix(">") } ?? lines.endIndex
-    var quote = lines[start..<end].map(\.text).joined(separator: "\n")
+    var quote = lines[start...].map(\.text).joined(separator: "\n")
     if quote.contains("%%") { quote = readingSource(source: quote) }
     let visible = quote.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
     guard let match = visible.first?.wholeMatch(of: pattern) else { return nil }
@@ -367,13 +335,13 @@ struct EditorPreviews: View {
             .fontWeight(id == 0 ? .semibold : .regular).lineLimit(3)
         }
         .padding(.horizontal, 10).padding(.vertical, 6)
-          // Fill the grid cell so the row background has no gaps.
-          .frame(minWidth: 44, maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-          .accessibilityElement(children: .ignore)
-          .accessibilityLabel(
-            id == 0
-              ? "Header, column \(column + 1), \(cells[column])"
-              : "Row \(id), column \(column + 1), \(cells[column])")
+        // Fill the grid cell so the row background has no gaps.
+        .frame(minWidth: 44, maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(
+          id == 0
+            ? "Header, column \(column + 1), \(cells[column])"
+            : "Row \(id), column \(column + 1), \(cells[column])")
       }
     }
     .background(

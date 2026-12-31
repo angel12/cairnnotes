@@ -2,6 +2,10 @@ import Foundation
 
 /// Plans what Return does inside a Markdown list. Nil means an ordinary newline.
 enum ListContinuation {
+  static func looksLikeItem(_ line: String) -> Bool {
+    ListLine(Array(line.utf16)) != nil
+  }
+
   /// `caret` and the returned range are UTF-16. After the edit the caret belongs
   /// at the end of the replacement. Callers handle selections and marked text.
   static func plan(_ text: String, caret: Int) -> (range: NSRange, replacement: String)? {
@@ -22,7 +26,17 @@ enum ListContinuation {
     let units = Array(note.substring(with: NSRange(location: start, length: end - start)).utf16)
     guard let line = ListLine(units), caret - start >= line.earliestCaret else { return nil }
 
-    // An empty item can parse as a heading underline or plain text. Ask the
+    // A single dash can underline a setext heading. Never turn that into a list.
+    if line.isEmpty, units[line.marker.lowerBound] == 45,
+      markdownSpans(source: text).contains(where: {
+        guard case .heading = $0.style else { return false }
+        let marker = UInt64(start + line.marker.lowerBound)
+        return $0.start <= marker && marker < $0.start + $0.length
+      })
+    {
+      return nil
+    }
+    // An empty item can parse as plain text. Ask the
     // parser about the item it would become once it has some content.
     var probe =
       line.isEmpty
@@ -74,7 +88,7 @@ enum ListContinuation {
   }
 
   /// The line's own ending, else the one before it.
-  private static func newline(_ note: NSString, start: Int, end: Int) -> String {
+  static func newline(_ note: NSString, start: Int, end: Int) -> String {
     if end < note.length {
       guard note.character(at: end) == Unit.cr else { return "\n" }
       return end + 1 < note.length && note.character(at: end + 1) == Unit.lf ? "\r\n" : "\r"

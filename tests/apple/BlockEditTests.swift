@@ -28,7 +28,8 @@ final class BlockEditTests: XCTestCase {
 
   func testSlashOnlyAtStandaloneProseLine() throws {
     for body in [
-      "text /task", "https://", "/unknown", "```\n/task", "%%\n/task\n%%", "---\n/task\n---",
+      "Intro\u{2028}/task", "/task\u{2028}extra", "text /task", "https://", "/unknown",
+      "```\n/task", "%%\n/task\n%%", "---\n/task\n---",
     ] {
       let range = (body as NSString).range(of: "/task")
       let caret = range.location == NSNotFound ? body.utf16.count : NSMaxRange(range)
@@ -45,5 +46,11 @@ final class BlockEditTests: XCTestCase {
     let row = try XCTUnwrap(result.range(of: "|   |   |"))
     XCTAssertEqual(edit.selection.location, NSRange(row, in: result).location + 2)
     XCTAssertNil(SlashBlock.request(body + "tail", selection: selection))
+    let adjacent = "- item\r\n/table\r\nNext"
+    let command = (adjacent as NSString).range(of: "/table")
+    let table = SlashBlock.table.edit(adjacent, range: command)
+    let inserted = (adjacent as NSString).replacingCharacters(in: command, with: table.replacement)
+    XCTAssertEqual(markdownTables(source: inserted).tables.first?.count, 2)
+    XCTAssertTrue(inserted.hasSuffix("\r\n\r\nNext"))
   }
 }

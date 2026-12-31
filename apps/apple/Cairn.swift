@@ -187,6 +187,7 @@ struct NoteView: View {
       if !recordings.isEmpty || (mode == .formatted && !images.isEmpty) { attachments }
       footer
     }
+    .onChange(of: findRequest) { _, request in editor.context.findOpen = request != nil }
     .onChange(of: recorder.active) { _, active in library.recording = active }
     .alert(
       "Recording",

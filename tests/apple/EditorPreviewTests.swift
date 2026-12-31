@@ -86,6 +86,7 @@ final class EditorPreviewTests: XCTestCase {
 
   func testPipesOutsideTables() throws {
     for text in [
+      "<pre>\n\n| A |\n| - |\n| x¦ |\n\n</pre>\n\n| B |\n| - |\n| y |",
       "one | two¦", "| A | B |¦\n| 1 | 2 |", "```\n| A |\n| - |\n| 1¦ |\n```",
       "    | A |\n    | - |\n    | 1¦ |", "%%\n| A |\n| - |\n| 1¦ |\n%%",
       "<!--\n\n| A |\n| - |\n| 1¦ |\n\n-->", "| A |\n| - |\n| 1 |\n\nAfter¦",
@@ -141,10 +142,5 @@ final class EditorPreviewTests: XCTestCase {
     XCTAssertNil(
       EditorPreview.find(
         in: "", selection: NSRange(location: 0, length: 0), path: "Note.md", index: VaultIndex()))
-  }
-
-  func testThumbnailRejectsOtherData() {
-    XCTAssertEqual(EditorPreview.thumbnail(Self.png)?.width, 1)
-    XCTAssertNil(EditorPreview.thumbnail(Data("text".utf8)))
   }
 }

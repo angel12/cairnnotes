@@ -69,9 +69,11 @@ final class ListContinuationTests: XCTestCase {
     check("1. a\r\n2. ¦\r\n", "1. a\r\n¦\r\n")
     check("- a\n- [ ] ¦", "- a\n¦")
     check("- a\n- [x]¦", "- a\n¦")
-    check("- a\n  - ¦", "- a\n¦")
+    check("- a\n  - ¦", nil)  // Setext underline inside the first item.
+    check("- a\n  - b\n  - ¦", "- a\n  - b\n¦")
     check("> - a\n> - ¦", "> - a\n> ¦")
-    check("Text\n- ¦", "Text\n¦")
+    check("Text\n- ¦", nil)
+    check("> Title\n> - ¦", nil)
     check("- a\n- ¦  ", "- a\n¦")
   }
 

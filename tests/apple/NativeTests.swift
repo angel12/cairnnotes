@@ -88,10 +88,14 @@ final class NativeTests: XCTestCase {
     #endif
     XCTAssertEqual(model, "  - Camp")
     XCTAssertEqual(session.liveCaret, 8)
+    XCTAssertTrue(session.indentLines(outdent: false, keyboard: true))
+    XCTAssertEqual(model, "  - Camp")
     XCTAssertTrue(session.indentLines(outdent: true, keyboard: true))
     XCTAssertEqual(model, "- Camp")
     session.insert("\n/task")
-    session.context.slash = SlashBlock.request(model, selection: session.liveSelection)
+    session.context.findOpen = true
+    XCTAssertFalse(session.indentLines(outdent: false, keyboard: true))
+    session.context.findOpen = false
     XCTAssertTrue(session.indentLines(outdent: false, keyboard: true))
     XCTAssertEqual(model, "- Camp\n- [ ] ")
     XCTAssertEqual(session.liveCaret, model.utf16.count)
