@@ -116,6 +116,8 @@ final class EditorPreviewTests: XCTestCase {
     XCTAssertEqual(String(first.title.characters), "Wind")
     XCTAssertEqual(String(first.text.characters), "Tie it down\nnow")
     XCTAssertFalse(first.literal)
+    let mixed = "> <pre>\n> [!note] Literal\n> </pre>\n>\n> [!tip] Real\n> body¦"
+    XCTAssertEqual(try callout(mixed)?.kind, "tip")
     XCTAssertEqual(try callout("> [!tip]¦").map { String($0.title.characters) }, "Tip")
     XCTAssertEqual(try callout("> [!tip]\n> Body\n¦")?.kind, "tip")
     XCTAssertEqual(try callout("> [!note]\n> > Inner¦")?.literal, true)

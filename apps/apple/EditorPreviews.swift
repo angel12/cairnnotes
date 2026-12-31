@@ -185,8 +185,8 @@ enum EditorPreview: Equatable {
     let pattern = #/>\s*\[!([\w-]+)\][+-]?\s*(.*)/#
     guard
       let start = (0...caret).first(where: {
-        lines[$0].text.wholeMatch(of: pattern) != nil
-      }), !literal(lines[start].content)
+        lines[$0].text.wholeMatch(of: pattern) != nil && !literal(lines[$0].content)
+      })
     else { return nil }
     var quote = lines[start...].map(\.text).joined(separator: "\n")
     if quote.contains("%%") { quote = readingSource(source: quote) }
