@@ -146,7 +146,9 @@ enum EditorPreview: Equatable {
       {
         lines.append(next)
       }
-      if let callout = findCallout(lines, caret: caret, path: path, index: index, literal: literal)
+      if let callout = findCallout(
+        lines, caret: caret, path: path, index: index,
+        literal: { literal($0) || !allowsMarkdownBlock(source, at: $0) })
       {
         return .callout(callout)
       }

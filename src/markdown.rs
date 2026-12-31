@@ -331,6 +331,28 @@ fn table_budget_prefix(source: &str) -> usize {
     source.len()
 }
 
+/// Test the original byte position without collecting cells or applying the
+/// viewer's table count limit. Suppress shortcuts beyond the safe parse prefix.
+#[uniffi::export]
+pub fn outside_table_and_html(source: &str, byte: u64) -> bool {
+    let Ok(at) = usize::try_from(byte) else {
+        return false;
+    };
+    let doc = crate::comments::Markdown::new(source);
+    let text = doc.text.as_ref();
+    let readable = table_budget_prefix(text);
+    if at >= doc.offset(readable, false) {
+        return false;
+    }
+    let options = Options::ENABLE_TABLES | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
+    !Parser::new_ext(&text[..readable], options)
+        .into_offset_iter()
+        .any(|(event, range)| {
+            matches!(event, Event::Start(Tag::Table(_) | Tag::HtmlBlock))
+                && doc.original(range).contains(&at)
+        })
+}
+
 /// Extract text cells for the table viewer, ignoring fenced examples.
 /// Shared folders can deliver hostile Markdown, so tables, cells per table,
 /// total cells read and cell length are all capped; a notice reports each cut.

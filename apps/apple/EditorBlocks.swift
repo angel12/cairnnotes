@@ -40,6 +40,14 @@ struct BlockEdit {
   }
 }
 
+/// Native selections count UTF-16 units. The parser checks original UTF-8 offsets.
+func allowsMarkdownBlock(_ source: String, at offset: Int) -> Bool {
+  guard source.contains("|") || source.contains("<") else { return true }
+  let position = String.Index(utf16Offset: offset, in: source)
+  let byte = source.utf8.distance(from: source.startIndex, to: position)
+  return outsideTableAndHtml(source: source, byte: UInt64(byte))
+}
+
 enum SlashBlock: String, CaseIterable {
   case heading, task, bullet, numbered, quote, callout, code, table, divider
   var template: String {
@@ -82,20 +90,7 @@ enum SlashBlock: String, CaseIterable {
           && $0.start <= start && start < $0.start + $0.length
       })
     else { return nil }
-    // A lone slash command can be the first cell of a pipe-free table row.
-    if source.contains("|"),
-      markdownTables(source: source).ranges.contains(where: { $0.start <= start && start < $0.end })
-    { return nil }
-    // Raw HTML blocks don't emit styling spans. Check whether a Markdown
-    // block can actually begin here without changing the native text.
-    if source.contains("<") {
-      let probe = text.replacingCharacters(in: range, with: "- x")
-      guard
-        markdownSpans(source: probe).contains(where: {
-          $0.style == .listMarker && $0.start == start
-        })
-      else { return nil }
-    }
+    guard allowsMarkdownBlock(source, at: start) else { return nil }
     return Request(range: range, matches: matches)
   }
 

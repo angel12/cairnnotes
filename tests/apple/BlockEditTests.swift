@@ -27,7 +27,9 @@ final class BlockEditTests: XCTestCase {
   }
 
   func testSlashOnlyAtStandaloneProseLine() throws {
+    let tables = String(repeating: "| 🌲 |\n| --- |\n| x |\n\n", count: 100)
     for body in [
+      tables + "| A |\n| --- |\n/task",
       "| A | B |\n| --- | --- |\n/task", "<pre>\n/task\n</pre>", "Intro\u{2028}/task",
       "/task\u{2028}extra", "text /task", "https://",
       "/unknown",
@@ -37,6 +39,9 @@ final class BlockEditTests: XCTestCase {
       let caret = range.location == NSNotFound ? body.utf16.count : NSMaxRange(range)
       XCTAssertNil(SlashBlock.request(body, selection: NSRange(location: caret, length: 0)), body)
     }
+    let prose = tables + "/task"
+    XCTAssertNotNil(
+      SlashBlock.request(prose, selection: NSRange(location: prose.utf16.count, length: 0)))
     let body = "🌲\r\n\r\n/tabl"
     let selection = NSRange(location: body.utf16.count, length: 0)
     let request = try XCTUnwrap(SlashBlock.request(body, selection: selection))

@@ -120,6 +120,7 @@ final class EditorPreviewTests: XCTestCase {
     XCTAssertEqual(try callout("> [!tip]\n> Body\n¦")?.kind, "tip")
     XCTAssertEqual(try callout("> [!note]\n> > Inner¦")?.literal, true)
     for text in [
+      "> <pre>\n> [!note] Literal\n> body¦\n> </pre>",
       "<pre>\n> [!note] Literal\n> body¦\n</pre>", "> Quote¦", "```\n> [!note]¦\n```",
       "> [!note]\nLazy¦", "[!note]¦",
     ] {
