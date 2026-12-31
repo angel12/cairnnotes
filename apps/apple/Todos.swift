@@ -284,6 +284,10 @@ extension [TodoGroup] {
     guard !window.shows(root.appending(path: todo.path)) else {
       throw VaultIssue("“" + todo.path + "” is open. Check the item there.")
     }
+    // The settings key identifies the folder itself, not its path.
+    guard WorkspaceSettings.key(root) == settings else {
+      throw VaultIssue("“" + root.lastPathComponent + "” was replaced. Reopen To-dos to list it again.")
+    }
     // A draft seen while listing may have been resolved since.
     if !VaultDisk(root: root).hasDraft(todo.path) {
       library.index.drafts.removeAll { $0.path == todo.path }

@@ -249,6 +249,12 @@ final class TodoTests: XCTestCase {
     XCTAssertEqual(try inner.file("Plan.md").read(), before)
     try vault.toggle(item, from: elsewhere)
     XCTAssertEqual(try inner.file("Plan.md").read(), Data("- [x] Draft\n".utf8))
+
+    // Another folder now at the same path is not the vault that was listed.
+    let checked = try XCTUnwrap(vault.groups?.first?.items.first)
+    try FileManager.default.moveItem(at: inner.root, to: disk.root.appending(path: "Moved"))
+    try FileManager.default.copyItem(at: disk.root.appending(path: "Moved"), to: inner.root)
+    XCTAssertThrowsError(try vault.toggle(checked, from: elsewhere), "Replaced folder")
   }
 
   @MainActor func testMissingVaultIsReported() async throws {
