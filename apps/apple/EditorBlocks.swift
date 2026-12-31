@@ -40,12 +40,18 @@ struct BlockEdit {
   }
 }
 
-/// Native selections count UTF-16 units. The parser checks original UTF-8 offsets.
-func allowsMarkdownBlock(_ source: String, at offset: Int) -> Bool {
-  guard source.contains("|") || source.contains("<") else { return true }
-  let position = String.Index(utf16Offset: offset, in: source)
-  let byte = source.utf8.distance(from: source.startIndex, to: position)
-  return outsideTableAndHtml(source: source, byte: UInt64(byte))
+/// Build once per lookup, even when a quote contains many literal markers.
+func literalOffsets(_ source: String, spans: [MarkdownSpan]) -> IndexSet {
+  var offsets = IndexSet()
+  for span in spans where span.style == .code || span.style == .metadata || span.style == .comment {
+    offsets.insert(integersIn: Int(span.start)..<Int(span.start + span.length))
+  }
+  if source.contains("|") || source.contains("<") {
+    for range in tableAndHtmlRanges(source: source) {
+      offsets.insert(integersIn: Int(range.start)..<Int(range.end))
+    }
+  }
+  return offsets
 }
 
 enum SlashBlock: String, CaseIterable {
@@ -85,12 +91,8 @@ enum SlashBlock: String, CaseIterable {
     let query = text.substring(with: range).dropFirst().lowercased()
     let matches = allCases.filter { $0.rawValue.hasPrefix(query) }
     guard !matches.isEmpty,
-      !markdownSpans(source: source).contains(where: {
-        ($0.style == .code || $0.style == .metadata || $0.style == .comment)
-          && $0.start <= start && start < $0.start + $0.length
-      })
+      !literalOffsets(source, spans: markdownSpans(source: source)).contains(start)
     else { return nil }
-    guard allowsMarkdownBlock(source, at: start) else { return nil }
     return Request(range: range, matches: matches)
   }
 

@@ -89,20 +89,8 @@ enum EditorPreview: Equatable {
     let candidates =
       current.blank ? [before(current), after(current)].compactMap { $0 } : [current]
     lazy var spans = markdownSpans(source: source)
-    func literal(_ location: Int) -> Bool {
-      spans.contains { span in
-        let range = NSRange(location: Int(span.start), length: Int(span.length))
-        guard NSLocationInRange(location, range), NSMaxRange(range) <= text.length else {
-          return false
-        }
-        switch span.style {
-        case .metadata, .comment: return true
-        // Inline code can begin a table row. Only a block spans lines here.
-        case .code: return text.rangeOfCharacter(from: .newlines, range: range).length > 0
-        default: return false
-        }
-      }
-    }
+    lazy var excluded = literalOffsets(source, spans: spans)
+    func literal(_ location: Int) -> Bool { excluded.contains(location) }
 
     for candidate in candidates where !candidate.blank {
       guard !Task.isCancelled else { return nil }
@@ -137,6 +125,7 @@ enum EditorPreview: Equatable {
       while let next = before(above.last ?? candidate), next.range.location >= quote.start,
         next.text.hasPrefix(">")
       {
+        guard !Task.isCancelled else { return nil }
         above.append(next)
       }
       var lines = Array(above.reversed()) + [candidate]
@@ -144,11 +133,12 @@ enum EditorPreview: Equatable {
       while let next = after(lines[lines.count - 1]),
         next.range.location < quote.start + quote.length, next.text.hasPrefix(">")
       {
+        guard !Task.isCancelled else { return nil }
         lines.append(next)
       }
       if let callout = findCallout(
         lines, caret: caret, path: path, index: index,
-        literal: { literal($0) || !allowsMarkdownBlock(source, at: $0) })
+        literal: literal)
       {
         return .callout(callout)
       }
@@ -183,11 +173,13 @@ enum EditorPreview: Equatable {
     _ lines: [Line], caret: Int, path: String, index: VaultIndex, literal: (Int) -> Bool
   ) -> Callout? {
     let pattern = #/>\s*\[!([\w-]+)\][+-]?\s*(.*)/#
-    guard
-      let start = (0...caret).first(where: {
-        lines[$0].text.wholeMatch(of: pattern) != nil && !literal(lines[$0].content)
-      })
-    else { return nil }
+    var start = 0
+    while start <= caret {
+      guard !Task.isCancelled else { return nil }
+      if !literal(lines[start].content), lines[start].text.wholeMatch(of: pattern) != nil { break }
+      start += 1
+    }
+    guard start <= caret else { return nil }
     var quote = lines[start...].map(\.text).joined(separator: "\n")
     if quote.contains("%%") { quote = readingSource(source: quote) }
     let visible = quote.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)

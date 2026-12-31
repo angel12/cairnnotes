@@ -226,13 +226,13 @@ pub(crate) fn task_marker(source: &str, range: Range<usize>) -> Range<usize> {
 pub struct MarkdownTables {
     pub tables: Vec<Vec<Vec<String>>>,
     /// Original UTF-16 source ranges, in the same order as the displayed tables.
-    pub ranges: Vec<TableRange>,
+    pub ranges: Vec<MarkdownRange>,
     pub notices: Vec<String>,
 }
 
-/// Half-open range including the header and body, even for nested tables.
+/// Half-open UTF-16 range in the original Markdown source.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct TableRange {
+pub struct MarkdownRange {
     pub start: u64,
     pub end: u64,
 }
@@ -331,26 +331,39 @@ fn table_budget_prefix(source: &str) -> usize {
     source.len()
 }
 
-/// Test the original byte position without collecting cells or applying the
-/// viewer's table count limit. Suppress shortcuts beyond the safe parse prefix.
+/// Return disjoint exclusions for all candidate markers in a single pass.
+/// Include the unread tail so shortcuts stay disabled beyond the parser budget.
 #[uniffi::export]
-pub fn outside_table_and_html(source: &str, byte: u64) -> bool {
-    let Ok(at) = usize::try_from(byte) else {
-        return false;
-    };
+pub fn table_and_html_ranges(source: &str) -> Vec<MarkdownRange> {
     let doc = crate::comments::Markdown::new(source);
     let text = doc.text.as_ref();
     let readable = table_budget_prefix(text);
-    if at >= doc.offset(readable, false) {
-        return false;
-    }
     let options = Options::ENABLE_TABLES | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
-    !Parser::new_ext(&text[..readable], options)
-        .into_offset_iter()
-        .any(|(event, range)| {
-            matches!(event, Event::Start(Tag::Table(_) | Tag::HtmlBlock))
-                && doc.original(range).contains(&at)
-        })
+    let mut ranges = Vec::new();
+    let mut previous = 0;
+    let mut position = 0;
+    let mut push = |range: Range<usize>| {
+        if range.end <= previous {
+            return;
+        }
+        let start = range.start.max(previous);
+        let offset = position + source[previous..start].encode_utf16().count() as u64;
+        position = offset + source[start..range.end].encode_utf16().count() as u64;
+        previous = range.end;
+        ranges.push(MarkdownRange {
+            start: offset,
+            end: position,
+        });
+    };
+    for (event, range) in Parser::new_ext(&text[..readable], options).into_offset_iter() {
+        if matches!(event, Event::Start(Tag::Table(_) | Tag::HtmlBlock)) {
+            push(doc.original(range));
+        }
+    }
+    if readable < text.len() {
+        push(doc.offset(readable, false)..source.len());
+    }
+    ranges
 }
 
 /// Extract text cells for the table viewer, ignoring fenced examples.
@@ -409,7 +422,7 @@ fn read_tables(source: &str, target: Option<usize>) -> (MarkdownTables, Option<R
         let start = position + original[previous..range.start].encode_utf16().count() as u64;
         position = start + original[range.clone()].encode_utf16().count() as u64;
         previous = range.end;
-        result.ranges.push(TableRange {
+        result.ranges.push(MarkdownRange {
             start,
             end: position,
         });
