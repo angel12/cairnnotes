@@ -92,7 +92,14 @@ final class NativeTests: XCTestCase {
     XCTAssertEqual(model, "  - Camp")
     XCTAssertTrue(session.indentLines(outdent: true, keyboard: true))
     XCTAssertEqual(model, "- Camp")
-    session.insert("\n/task")
+    session.insert("\n- ")
+    for suffix in ["", "> quote"] {
+      session.insert(suffix)
+      XCTAssertTrue(session.indentLines(outdent: false, keyboard: true))
+      XCTAssertEqual(model, "- Camp\n  - " + suffix)
+      XCTAssertTrue(session.indentLines(outdent: true, keyboard: true))
+    }
+    session.insert("/task", at: NSRange(location: 7, length: model.utf16.count - 7))
     session.context.findOpen = true
     XCTAssertFalse(session.indentLines(outdent: false, keyboard: true))
     session.context.findOpen = false

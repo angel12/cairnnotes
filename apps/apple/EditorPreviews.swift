@@ -110,7 +110,8 @@ enum EditorPreview: Equatable {
     for candidate in candidates where !candidate.blank {
       guard !Task.isCancelled else { return nil }
       let hasImage = candidate.text.contains("![")
-      if candidate.text.contains("|") {
+      // Body rows may contain only a single cell without a pipe.
+      if source.contains("|") {
         let note = markdownTables(source: source)
         for (range, cells) in zip(note.ranges, note.tables) {
           let start = Int(range.start)

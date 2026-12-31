@@ -82,6 +82,16 @@ enum SlashBlock: String, CaseIterable {
           && $0.start <= start && start < $0.start + $0.length
       })
     else { return nil }
+    // Raw HTML blocks don't emit styling spans. Check whether a Markdown
+    // block can actually begin here without changing the native text.
+    if source.contains("<") {
+      let probe = text.replacingCharacters(in: range, with: "- x")
+      guard
+        markdownSpans(source: probe).contains(where: {
+          $0.style == .listMarker && $0.start == start
+        })
+      else { return nil }
+    }
     return Request(range: range, matches: matches)
   }
 
@@ -89,7 +99,8 @@ enum SlashBlock: String, CaseIterable {
     let text = source as NSString
     let end = NSMaxRange(range)
     let newline = ListContinuation.newline(text, start: range.location, end: end)
-    var template = self.template
+    var prefix = ""
+    var suffix = ""
     if self == .table {
       // Keep adjacent prose and list items out of the grid.
       let width = newline.utf16.count
@@ -97,17 +108,18 @@ enum SlashBlock: String, CaseIterable {
         let previous = ListContinuation.newline(text, start: range.location, end: text.length)
         let before = range.location - previous.utf16.count
         if before > 0, ![10, 13].contains(text.character(at: before - 1)) {
-          template = "\n" + template
+          prefix = previous
         }
       }
       if end + width < text.length, ![10, 13].contains(text.character(at: end + width)) {
-        template += "\n"
+        suffix = newline
       }
     }
     let parts = template.replacingOccurrences(of: "\n", with: newline).components(separatedBy: "¦")
     return BlockEdit(
-      range: range, replacement: parts.joined(),
-      selection: NSRange(location: range.location + parts[0].utf16.count, length: 0))
+      range: range, replacement: prefix + parts.joined() + suffix,
+      selection: NSRange(
+        location: range.location + prefix.utf16.count + parts[0].utf16.count, length: 0))
   }
 }
 
@@ -147,21 +159,21 @@ extension EditorSession {
       if selection.length == 0 {
         let line = (source as NSString).lineRange(for: selection)
         let content = (source as NSString).substring(with: line).trimmingCharacters(in: .newlines)
-        guard ListContinuation.looksLikeItem(content) else { return false }
-        func isItem(_ text: String, in range: NSRange) -> Bool {
-          markdownSpans(source: text).contains {
-            $0.style == .listMarker && NSLocationInRange(Int($0.start), range)
+        // Tab only needs the marker. Return has stricter rules for quoted
+        // content and fences. Probe an empty marker as if typing had begun.
+        guard let marker = content.prefixMatch(of: #/^[ \t>]*(?:[-+*]|[0-9]{1,9}[.)])(?:[ \t]+|$)/#)
+        else { return false }
+        let probe = marker.range.upperBound == content.endIndex ? content + " x" : content
+        func isItem(_ prefix: String) -> Bool {
+          let range = NSRange(location: line.location, length: content.utf16.count)
+          let text = (source as NSString).replacingCharacters(in: range, with: prefix + probe)
+          let end = line.location + prefix.utf16.count + probe.utf16.count
+          return markdownSpans(source: text).contains {
+            $0.style == .listMarker && $0.start >= line.location && $0.start < end
           }
         }
-        guard isItem(source, in: line) else { return false }
-        // Consume Tab without making an item into indented code or continuation text.
-        if !outdent {
-          let next = (source as NSString).replacingCharacters(
-            in: NSRange(location: line.location, length: 0), with: "  ")
-          if !isItem(next, in: NSRange(location: line.location, length: line.length + 2)) {
-            return true
-          }
-        }
+        guard isItem("") else { return false }
+        if !outdent && !isItem("  ") { return true }
       }
     }
     guard let edit = BlockEdit.indent(source, selection: selection, outdent: outdent) else {

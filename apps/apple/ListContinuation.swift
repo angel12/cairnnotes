@@ -2,10 +2,6 @@ import Foundation
 
 /// Plans what Return does inside a Markdown list. Nil means an ordinary newline.
 enum ListContinuation {
-  static func looksLikeItem(_ line: String) -> Bool {
-    ListLine(Array(line.utf16)) != nil
-  }
-
   /// `caret` and the returned range are UTF-16. After the edit the caret belongs
   /// at the end of the replacement. Callers handle selections and marked text.
   static func plan(_ text: String, caret: Int) -> (range: NSRange, replacement: String)? {

@@ -79,6 +79,7 @@ final class EditorPreviewTests: XCTestCase {
   }
 
   func testTableForms() throws {
+    XCTAssertEqual(try table("| A | B |\n| --- | --- |\none¦")?.caretRow, 1)
     XCTAssertEqual(try table("`A` | B\n--- | ---\n1¦ | 2")?.header, ["A", "B"])
     XCTAssertEqual(try table("- Item\n\n    | A |\n    | - |\n    | 1¦ |")?.header, ["A"])
     XCTAssertEqual(try table("| A |\n| - |\n| 1 |\n¦")?.rows.count, 1)
