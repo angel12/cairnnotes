@@ -484,24 +484,34 @@ struct ReadingLine {
         let markup = String(raw.substring(with: range).dropFirst(link.embed ? 1 : 0))
         // The destination and optional title can themselves contain “![”.
         // Use the parser's UTF-16 boundary, even for nested image labels.
-        let imageLabel =
-          !link.wiki && !link.embed
-          && (markup as NSString).substring(to: Int(link.destination - link.start)).contains("![")
+        let prefix = raw.substring(
+          with: NSRange(
+            location: range.location, length: Int(link.destination - link.start)))
+        let imageLabel = !link.wiki && !link.embed && prefix.contains("![")
         guard includeNotes || VaultIndex.isInk(target) || imageLabel else { continue }
-        source += raw.substring(with: NSRange(location: cursor, length: range.location - cursor))
-        let label: String
+        var title: AttributedString
         if link.wiki {
-          label = String(
-            markup.dropFirst(2).dropLast(2).split(separator: "|", maxSplits: 1).last ?? "")
+          title = AttributedString(
+            String(
+              markup.dropFirst(2).dropLast(2).split(separator: "|", maxSplits: 1).last ?? ""))
         } else if imageLabel, let parsed = try? AttributedString(markdown: markup) {
-          // Keep surrounding text and image alt text, without carrying over
-          // the inner URL. An empty image contributes a placeholder only.
-          label = String(parsed.characters).replacingOccurrences(of: "\u{fffc}", with: "")
+          // Drop the inner image URL and empty image placeholder.
+          title = AttributedString(
+            String(parsed.characters).replacingOccurrences(of: "\u{fffc}", with: ""))
         } else {
-          label = String(markup.dropFirst().components(separatedBy: "](").first ?? "")
+          // Foundation drops emphasis inside links. Parse only the label,
+          // whose last ]( before the destination excludes escaped lookalikes.
+          guard let close = prefix.range(of: "](", options: .backwards) else { continue }
+          let label = String(prefix[..<close.lowerBound].dropFirst(link.embed ? 2 : 1))
+          title =
+            (try? AttributedString(
+              markdown: label,
+              options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
+            ?? AttributedString(label)
         }
-        var title = AttributedString(
-          (matches.isEmpty ? "" : "⚠ ") + (label.isEmpty ? (resolved ?? link.target) : label))
+        if title.characters.isEmpty { title = AttributedString(resolved ?? link.target) }
+        if !matches.isEmpty { title = AttributedString("⚠ ") + title }
+        source += raw.substring(with: NSRange(location: cursor, length: range.location - cursor))
         title.link = url
         let marker = UUID().uuidString
         labels.append((marker, title))
@@ -536,7 +546,12 @@ struct ReadingLine {
       text += parsed[start..<range.lowerBound]
       var styled = title
       styled.backgroundColor = parsed[range].backgroundColor
-      styled.inlinePresentationIntent = parsed[range].inlinePresentationIntent
+      if let outer = parsed[range].inlinePresentationIntent {
+        for run in title.runs {
+          styled[run.range].inlinePresentationIntent = outer.union(
+            run.inlinePresentationIntent ?? [])
+        }
+      }
       text += styled
       start = range.upperBound
     }

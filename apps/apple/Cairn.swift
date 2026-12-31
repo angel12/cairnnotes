@@ -292,7 +292,8 @@ struct NoteView: View {
       guard bodyText.contains("|") else { hasTables = false; return }
       do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
       let found = await Task.detached(priority: .utility) { [bodyText] in
-        !markdownTables(source: bodyText).tables.isEmpty
+        let result = markdownTables(source: bodyText)
+        return !result.tables.isEmpty || !result.notices.isEmpty
       }.value
       if !Task.isCancelled { hasTables = found }
     }
@@ -677,6 +678,8 @@ struct NoteView: View {
   /// Everything the note menu displays. Actions read live state when chosen, so
   /// anything that adds, removes, checks or disables an item belongs here.
   private struct NoteMenuState: Equatable {
+    let path: String
+    let revision: UUID
     let mode: EditorMode
     let dirty: Bool
     let busy: Bool
@@ -693,6 +696,7 @@ struct NoteView: View {
 
   private var noteMenuState: NoteMenuState {
     NoteMenuState(
+      path: path, revision: library.editorRevision,
       mode: mode, dirty: dirty, busy: busy, loading: library.loading, locked: library.locked,
       syncPending: syncPending, unavailable: original == nil, recording: recorder.active,
       composing: editor.liveComposing,
@@ -719,7 +723,7 @@ struct NoteView: View {
         .disabled(!available(.find))
       Button("Outline and footnotes", systemImage: "list.bullet.indent") { run(.outline) }
         .disabled(!available(.outline))
-      if let back = footnoteReturn, back.source.utf8.elementsEqual(bodyText.utf8) {
+      if noteMenuState.returnRange != nil {
         Button("Return to reference", systemImage: "arrow.uturn.backward") {
           guard let back = footnoteReturn, !editor.liveComposing,
             back.source.utf8.elementsEqual(editor.liveText.utf8)

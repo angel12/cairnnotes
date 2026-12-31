@@ -47,13 +47,13 @@ struct NoteTabs: View {
           } label: {
             Label("Back", systemImage: "chevron.backward").touchTarget()
           }
-            .labelStyle(.iconOnly).disabled(library.trail.back.isEmpty || library.locked)
+          .labelStyle(.iconOnly).disabled(library.trail.back.isEmpty || library.locked)
           Button {
             library.travel(forward: true)
           } label: {
             Label("Forward", systemImage: "chevron.forward").touchTarget()
           }
-            .labelStyle(.iconOnly).disabled(library.trail.forward.isEmpty || library.locked)
+          .labelStyle(.iconOnly).disabled(library.trail.forward.isEmpty || library.locked)
           ForEach(library.tabs, id: \.self) { path in
             let selected = path == library.selection
             let title = (path as NSString).deletingPathExtension
@@ -75,7 +75,7 @@ struct NoteTabs: View {
               .padding(.trailing, 4).padding(.vertical, 4)
             #endif
             .background(
-              selected ? Color.teal.opacity(0.16) : Color.secondary.opacity(0.07),
+              selected ? Color.cairn.opacity(0.16) : Color.secondary.opacity(0.07),
               in: RoundedRectangle(cornerRadius: 9)
             )
             .accessibilityAddTraits(selected ? .isSelected : [])

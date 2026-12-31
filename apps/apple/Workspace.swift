@@ -886,7 +886,13 @@ struct Workspace: View {
             }
           }
         }
-        .task(id: library.search.isEmpty ? library.selection : nil) {
+        .task(
+          id: Reveal(root: library.root, path: library.search.isEmpty ? library.selection : nil)
+        ) {
+          if expandedRoot != library.root {
+            expanded.removeAll()
+            expandedRoot = library.root
+          }
           guard library.search.isEmpty, let path = library.selection else { return }
           expanded.formUnion(Self.parents(of: path))
           await Task.yield()
@@ -910,8 +916,7 @@ struct Workspace: View {
               state: VaultMenuState(
                 root: library.root, current: library.currentPath,
                 recent: history.entries, selection: library.selection, locked: library.locked,
-                dirty: library.dirty,
-                message: library.syncMessage)
+                dirty: library.dirty)
             ) {
               Menu {
                 vaultMenuItems
@@ -1063,6 +1068,11 @@ struct Workspace: View {
     }
   }
   @State private var prefix = ""
+  private struct Reveal: Equatable {
+    let root: URL?
+    let path: String?
+  }
+  @State private var expandedRoot: URL?
   @State private var expanded = Set<String>()
 
   static func parents(of path: String) -> [String] {
@@ -1136,7 +1146,6 @@ struct Workspace: View {
     let selection: String?
     let locked: Bool
     let dirty: Bool
-    let message: String?
   }
 
   @ViewBuilder private var vaultMenuItems: some View {
@@ -1181,9 +1190,10 @@ struct Workspace: View {
       #endif
       Button("Private sync…", systemImage: "arrow.triangle.2.circlepath") { library.action = .sync }
         .disabled(library.dirty)
-      // No ProgressView here: menus draw it as a blank row. The sync poll puts the
-      // percentage in syncMessage instead (Library.progressMessage).
-      if let message = library.syncMessage { Text(message) }
+      // On mobile keep live progress in the footer so polls don't close submenus.
+      #if os(macOS)
+        if let message = library.syncMessage { Text(message) }
+      #endif
       Button("New folder", systemImage: "folder.badge.plus") { library.action = .folder }
       Menu("Maintenance", systemImage: "wrench.and.screwdriver") {
         Button("Refresh", systemImage: "arrow.clockwise") {

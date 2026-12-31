@@ -152,42 +152,42 @@ struct NoteFindBar: View {
   }
 
   @ViewBuilder private func controls(_ count: Int) -> some View {
-        if matches != nil {
-          Text(current.map { "\($0 + 1)/\(count)" } ?? "\(count) matches")
-            .font(.caption).monospacedDigit().foregroundStyle(.secondary)
-        }
+    if matches != nil {
+      Text(current.map { "\($0 + 1)/\(count)" } ?? "\(count) matches")
+        .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+    }
     Button {
       matchCase.toggle()
     } label: {
       Label("Match case", systemImage: "textformat").touchTarget()
     }
-          .foregroundStyle(matchCase ? Color.accentColor : .secondary)
-          .accessibilityValue(matchCase ? "On" : "Off")
-        Group {
+    .foregroundStyle(matchCase ? Color.accentColor : .secondary)
+    .accessibilityValue(matchCase ? "On" : "Off")
+    Group {
       Button {
         move(backwards: true)
       } label: {
         Label("Previous match", systemImage: "chevron.up").touchTarget()
       }
-            .keyboardShortcut("g", modifiers: [.command, .shift])
+      .keyboardShortcut("g", modifiers: [.command, .shift])
       Button {
         move()
       } label: {
         Label("Next match", systemImage: "chevron.down").touchTarget()
       }
-            .keyboardShortcut("g")
-        }.disabled(count == 0)
+      .keyboardShortcut("g")
+    }.disabled(count == 0)
     Button {
-          close()
-          #if os(macOS)
-            editor.view.window?.makeFirstResponder(editor.view)
-          #else
-            editor.view.becomeFirstResponder()
-          #endif
+      close()
+      #if os(macOS)
+        editor.view.window?.makeFirstResponder(editor.view)
+      #else
+        editor.view.becomeFirstResponder()
+      #endif
     } label: {
       Label("Close find", systemImage: "xmark").touchTarget()
     }
-        .keyboardShortcut(.cancelAction)
+    .keyboardShortcut(.cancelAction)
   }
 
   #if os(iOS)

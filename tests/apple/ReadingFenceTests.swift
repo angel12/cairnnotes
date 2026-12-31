@@ -4,6 +4,22 @@ import XCTest
 @testable import Cairn
 
 final class ReadingFenceTests: XCTestCase {
+  func testReadingPreservesMarkdownLabelsAndTopRankedChoices() throws {
+    var index = VaultIndex()
+    for path in ["Archive/Camp.md", "Trips/Camp.md", "Trips/camp.md"] {
+      index.addNote(path, body: "")
+    }
+    let line = ReadingLine(
+      #"*[**Camp map**](Camp.md)* and [Map \]( west](Camp.md) and [[CAMP]]"#,
+      index: index, path: "Trips/Start.md", includeNotes: true)
+    XCTAssertEqual(String(line.text.characters), "Camp map and Map ]( west and ⚠ CAMP")
+    let first = try XCTUnwrap(line.text.runs.first)
+    XCTAssertTrue(
+      first.inlinePresentationIntent?.contains([.stronglyEmphasized, .emphasized]) == true)
+    XCTAssertEqual(line.drawings[try XCTUnwrap(first.link)]?.path, "Trips/Camp.md")
+    XCTAssertEqual(line.choices.values.first?.paths.sorted(), ["Trips/Camp.md", "Trips/camp.md"])
+  }
+
   func testReadingOffersAmbiguousNotesAndResolvesLocalImages() throws {
     var index = VaultIndex()
     index.addNote("North/Camp.md", body: "# Map")

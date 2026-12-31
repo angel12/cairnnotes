@@ -537,8 +537,7 @@ struct VaultIndex {
     guard let name = Self.referenceName(link), !Self.isInk(name),
       let pool = byName[name.hasSuffix(".md") ? name : name + ".md"], pool.count > 1
     else { return [] }
-    let matches = pool.filter { resolve(notes: [$0], source: path, link: link.target) != nil }
-    return matches.count > 1 ? matches : []
+    return ambiguousTargets(notes: pool, source: path, link: link.target)
   }
 
   func target(_ link: NoteLink, from path: String) -> String? {

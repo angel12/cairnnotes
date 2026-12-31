@@ -105,7 +105,7 @@ struct CommandPalette: View {
                     Text(keys[command].map { "⌃⌘" + $0.uppercased() } ?? command.shortcut)
                       .foregroundStyle(.secondary)
                   }.padding(10).background(
-                    row == i ? Color.teal.opacity(0.16) : .clear,
+                    row == i ? Color.cairn.opacity(0.16) : .clear,
                     in: RoundedRectangle(cornerRadius: 8)
                   )
                   .contentShape(Rectangle())

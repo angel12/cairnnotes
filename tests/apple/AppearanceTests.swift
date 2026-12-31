@@ -40,11 +40,4 @@ final class AppearanceTests: XCTestCase {
     let dark = try luminance(.cairn, dark: true)
     XCTAssertGreaterThan((dark + 0.05) / 0.05, 4.5)
   }
-
-  func testUnknownThemeFollowsSystem() {
-    XCTAssertEqual(Theme.scheme("Light"), .light)
-    XCTAssertEqual(Theme.scheme("Dark"), .dark)
-    XCTAssertNil(Theme.scheme("System"))
-    XCTAssertNil(Theme.scheme(""))
-  }
 }

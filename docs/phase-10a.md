@@ -43,7 +43,7 @@ The evidence column describes how the original problem was found. The device obs
 | Ambiguous notes | Observed | Link to `[[Camp#Map]]` from outside two folders containing Camp.md. Reading view offers the matching paths and carries the heading to the chosen note. |
 | Dynamic Type | Observed | Change text size while editing. Formatted mode refreshes the whole note, including unchanged paragraphs, without reloading the buffer. Check selection, folds and undo on device. |
 | Private sync | Observed unpaired on iPad, paired flow inspected in code | Status, errors and preview come first. Review changes jumps to conflicts and the plan. Schedule and revision history open separately. Done uses the confirmation position. |
-| Vault options | Observed | Switching and Settings come before Go to and Maintenance. On mobile the menu ignores unrelated updates. |
+| Vault options | Observed | Switching and Settings come before Go to and Maintenance. On mobile the menu ignores unrelated updates. Check sync progress in the note footer instead. |
 | Welcome | Observed | A first launch still opens Welcome. The folder button opens the picker directly. |
 | Sidebar | Observed on iPad | Open a nested note through the quick switcher. Returning to the sidebar reveals its parent folders and scrolls to the selection. |
 | Tables | Observed | An aliased wikilink alone no longer shows Tables. Detection waits for a pause in typing. |
@@ -93,10 +93,12 @@ The paired check (`scripts/roundtrip.sh`) runs the Mac and iPhone simulator suit
 | 4 | After submenu fix | Failed. Five sync and peer tests timed out | Started after the Mac tests had finished and was interrupted at 37 passes |
 | 5 | After the footnote menu and safety fixes | 277 passed, restore passed | 278 passed, dictation skipped, restore passed |
 | 6 | After the follow-up changes | 278 passed, restore passed | 279 passed, dictation skipped, restore passed |
+| 7 | First council fixes | New nested emphasis check failed | Same failure |
+| 8 | Parse link labels separately and preserve outer emphasis | 278 passed, restore passed | 279 passed, dictation skipped, restore passed |
 
 Load averages were 50 to 160 on a 10-core Mac, and swap was nearly full when checked after run 4. The cause of those timeouts is unconfirmed. `testVaultSync` also failed on Mac in run 4 with the source that passed in run 2.
 
-- New tests cover accent and button contrast in both appearances, theme fallback, distinct toolbar icons, note links, ambiguous targets and image embeds.
+- New tests cover accent and button contrast in both appearances, distinct toolbar icons, note links, ambiguous targets and image embeds.
 - On the iPhone simulator, Bold and Highlight from the new toolbar edited a sample note and it autosaved.
 - Insert on iPhone and Go to on iPad stayed open for 14 seconds with background refreshes running.
 
