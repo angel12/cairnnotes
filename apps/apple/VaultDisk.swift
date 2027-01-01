@@ -282,6 +282,34 @@ struct VaultDisk: Sendable {
     }
   }
 
+  /// Something here still expects `path` as it is now: a kept draft, or an interrupted
+  /// move with links to rewrite. Includes files an earlier version kept under `state`,
+  /// which move to `recovery` only when the vault is next opened.
+  func awaitsRecovery(_ path: String) -> Bool {
+    let key = Self.digest(Data(path.utf8))
+    // Another thread may be moving files from `state` to `recovery`, so look in that order.
+    return [state, recovery].contains { folder in
+      let names = (try? fm.contentsOfDirectory(atPath: folder.path)) ?? []
+      return names.contains {
+        $0 == "move.json" || ($0.hasSuffix(".draft") && $0.hasPrefix(key + "."))
+      }
+    }
+  }
+
+  /// `path` as seen from every folder that contains it. Any of them can be a vault
+  /// too, with drafts and moves of its own for the same file.
+  static func containing(_ path: String, in root: URL) -> [(root: URL, path: String)] {
+    // Drafts are keyed by the exact stored spelling, which URL would normalize.
+    guard let resolved = realpath(root.path, nil) else { return [(root, path)] }
+    defer { free(resolved) }
+    let parts = (String(cString: resolved) + "/" + path).components(separatedBy: "/")
+    guard parts.count > 2 else { return [] }
+    return (2..<parts.count).map { depth in
+      (URL(filePath: "/" + parts[1..<depth].joined(separator: "/")),
+        parts[depth...].joined(separator: "/"))
+    }
+  }
+
   // The background indexer may retire an already-saved checkpoint while a
   // window is editing. Compare and replace it under the same lock.
   private static let canvasLock = NSLock()

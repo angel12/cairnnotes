@@ -49,6 +49,16 @@ final class TodoTests: XCTestCase {
     XCTAssertEqual(inbox.items.map(\.task.heading), ["Now", "Now"])
   }
 
+  func testItemsAreGroupedByHeadingInNoteOrder() throws {
+    let disk = try temporaryVault()
+    let body = "- [ ] Top\n# A\n- [ ] One\n  - [ ] Two\n# B\n- [ ] Three\n# A\n- [ ] Four\n"
+    try disk.create("Plan.md", data: Data(body.utf8))
+    let headings = try XCTUnwrap(VaultIndex(disk).todos(note: "Plan.md")).headings
+    XCTAssertEqual(headings.map(\.title), ["", "A", "B", "A"])
+    XCTAssertEqual(
+      headings.map { $0.items.map(\.task.text) }, [["Top"], ["One", "Two"], ["Three"], ["Four"]])
+  }
+
   @MainActor func testToggleChangesOneCharacterInAClosedNote() throws {
     let disk = try seed()
     let library = try library(disk)
@@ -140,6 +150,153 @@ final class TodoTests: XCTestCase {
     XCTAssertEqual(try disk.file("Workshop.md").read(), before)
   }
 
+  @MainActor private func listed(_ vault: TodoVault) async throws -> [TodoGroup] {
+    for _ in 0..<1000 where vault.groups == nil && !vault.failed {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    return try XCTUnwrap(vault.groups)
+  }
+
+  @MainActor func testAnotherVaultIsListedAndCheckedWithoutOpeningIt() async throws {
+    let window = try library(try seed(), select: "Inbox.md")
+    let disk = try seed()
+    let key = WorkspaceSettings.key(disk.root)
+    addTeardownBlock { UserDefaults.standard.removeObject(forKey: key) }
+    let before = try disk.file("Workshop.md").read()
+    let draft = VaultDisk.draft("- [ ] Sand more\n", path: "Workshop.md", original: before)
+    // The app looks for drafts in its own support folder, not the test vault's.
+    let app = VaultDisk(root: disk.root)
+    addTeardownBlock { try? FileManager.default.removeItem(at: app.recovery) }
+    try app.checkpoint(draft)
+    let vault = TodoVault(try RecentVault.make(disk.root))
+    let groups = try await listed(vault)
+    XCTAssertEqual(
+      Set(groups.map(\.path)), ["Inbox.md", "Work/Plan.md", "Work/Deep/Log.md", "Workshop.md"])
+    // Same path as the note open in the window, but a different file.
+    let item = try XCTUnwrap(groups.first { $0.path == "Inbox.md" }?.items.first)
+    try vault.toggle(item, from: window)
+    XCTAssertTrue(String(decoding: try disk.file("Inbox.md").read(), as: UTF8.self).contains("[x] ☕"))
+    XCTAssertEqual(vault.groups?.first { $0.path == "Inbox.md" }?.items.first?.task.checked, true)
+    XCTAssertTrue(try XCTUnwrap(window.index.text["Inbox.md"]).contains("[ ] ☕"))
+
+    // Unsaved edits stay with their window, and still block a write.
+    let sand = try XCTUnwrap(groups.first { $0.path == "Workshop.md" }?.items.first)
+    XCTAssertThrowsError(try vault.toggle(sand, from: window))
+    XCTAssertEqual(try disk.file("Workshop.md").read(), before)
+    XCTAssertTrue(app.hasDraft("Workshop.md"))
+    // Once that window resolves its draft, the item works without listing again.
+    try app.clear("Workshop.md")
+    try vault.toggle(sand, from: window)
+
+    // A sync install holds the vault while it replaces files.
+    let install = VaultReservation(try SyncIdentity.account(disk.root))
+    await install.acquire()
+    let ship = try XCTUnwrap(groups.first { $0.path == "Work/Deep/Log.md" }?.items.first)
+    XCTAssertThrowsError(try vault.toggle(ship, from: window))
+    install.release()
+    try vault.toggle(ship, from: window)
+
+    vault.setScope(TodoScope(everything: false, folders: ["Work"]))
+    for _ in 0..<500 where vault.groups?.count != 2 { try await Task.sleep(for: .milliseconds(10)) }
+    XCTAssertEqual(vault.groups?.count, 2)
+    let saved = WorkspaceSettings.decode(try XCTUnwrap(UserDefaults.standard.data(forKey: key)))
+    XCTAssertEqual(saved.todos?.folders, ["Work"])
+
+    // A rename made meanwhile is shown, not undone by the next choice.
+    var renamed = saved
+    renamed.todos?.folders = ["Office"]
+    UserDefaults.standard.set(try JSONEncoder().encode(renamed), forKey: key)
+    vault.setScope(TodoScope(everything: false, folders: ["Work"], notes: ["Inbox.md"]))
+    XCTAssertEqual(vault.scope.folders, ["Office"])
+    let kept = WorkspaceSettings.decode(try XCTUnwrap(UserDefaults.standard.data(forKey: key)))
+    XCTAssertEqual(kept.todos, renamed.todos)
+  }
+
+  @MainActor func testOverlappingVaultsGuardEachOther() async throws {
+    let disk = try temporaryVault()
+    // Composed on disk. URL would spell it decomposed and miss the outer draft.
+    let folder = "Caf\u{e9}"
+    XCTAssertEqual(mkdir(disk.root.path + "/" + folder, 0o755), 0)
+    let before = Data("- [ ] Draft\n".utf8)
+    let outer = VaultDisk(root: disk.root)
+    let inner = VaultDisk(root: disk.root.appending(path: folder))
+    try inner.create("Plan.md", data: before)
+    addTeardownBlock {
+      for folder in [outer.recovery, outer.state, inner.recovery] {
+        try? FileManager.default.removeItem(at: folder)
+      }
+    }
+    let window = try library(disk)
+    let path = try XCTUnwrap(window.index.paths.first)
+    let row = try todo("Draft", in: window.index)
+    let vault = TodoVault(try RecentVault.make(inner.root))
+    let groups = try await listed(vault)
+    let item = try XCTUnwrap(groups.first?.items.first)
+
+    window.navigate(path)
+    XCTAssertThrowsError(try vault.toggle(item, from: window), "Open in the editor")
+    window.windowClosed()
+    let elsewhere = Library()
+
+    try outer.checkpoint("- [ ] Kept\n", path: path, original: before)
+    XCTAssertThrowsError(try vault.toggle(item, from: elsewhere), "Outer draft")
+    try outer.clear(path)
+    // An earlier version kept its journal by path until the vault is next opened.
+    try FileManager.default.createDirectory(at: outer.state, withIntermediateDirectories: true)
+    let journal = outer.state.appending(path: "move.json")
+    try Data("{}".utf8).write(to: journal)
+    XCTAssertThrowsError(try vault.toggle(item, from: elsewhere), "Outer move")
+    try FileManager.default.removeItem(at: journal)
+    let install = VaultReservation(try SyncIdentity.account(outer.root))
+    await install.acquire()
+    XCTAssertThrowsError(try vault.toggle(item, from: elsewhere), "Outer sync")
+    install.release()
+
+    // The same file listed by the outer vault respects the inner one.
+    try inner.checkpoint("- [ ] Kept\n", path: "Plan.md", original: before)
+    XCTAssertThrowsError(try window.toggle(row), "Inner draft")
+    try inner.clear("Plan.md")
+    XCTAssertEqual(try inner.file("Plan.md").read(), before)
+    try vault.toggle(item, from: elsewhere)
+    XCTAssertEqual(try inner.file("Plan.md").read(), Data("- [x] Draft\n".utf8))
+
+    // Another folder now at the same path is not the vault that was listed.
+    let checked = try XCTUnwrap(vault.groups?.first?.items.first)
+    try FileManager.default.moveItem(at: inner.root, to: disk.root.appending(path: "Moved"))
+    try FileManager.default.copyItem(at: disk.root.appending(path: "Moved"), to: inner.root)
+    XCTAssertThrowsError(try vault.toggle(checked, from: elsewhere), "Replaced folder")
+  }
+
+  @MainActor func testMissingVaultIsReported() async throws {
+    let disk = try seed()
+    let entry = try RecentVault.make(disk.root)
+    try FileManager.default.removeItem(at: disk.root)
+    let vault = TodoVault(entry)
+    for _ in 0..<1000 where !vault.failed { try await Task.sleep(for: .milliseconds(10)) }
+    XCTAssertTrue(vault.failed)
+  }
+
+  @MainActor func testOpeningATodoSwitchesVault() async throws {
+    let suite = UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let window = try library(try seed(), select: "Inbox.md")
+    let disk = try seed()
+    let history = RecentVaults(defaults: defaults)
+    try await history.remember(disk.root)
+    let vault = TodoVault(try XCTUnwrap(history.entries.first))
+    let groups = try await listed(vault)
+    let item = try XCTUnwrap(groups.first { $0.path == "Work/Plan.md" }?.items.last)
+    window.openFolder(
+      try XCTUnwrap(vault.library?.root), history: history, replacing: vault.entry, showing: item)
+    for _ in 0..<1000 where window.loading { try await Task.sleep(for: .milliseconds(10)) }
+    XCTAssertFalse(window.loading)
+    XCTAssertNil(window.error)
+    XCTAssertEqual(window.currentPath, RecentVault.path(disk.root))
+    XCTAssertEqual(window.selection, "Work/Plan.md")
+    XCTAssertEqual(window.markerJump, item)
+  }
+
   func testScopeIsStoredWithWorkspaceSettingsAndFollowsMoves() throws {
     let old = WorkspaceSettings.decode(
       Data(#"{"bookmarks":["A.md"],"layouts":[],"searches":["x"]}"#.utf8))
@@ -198,6 +355,16 @@ final class TodoTests: XCTestCase {
     XCTAssertEqual(plan.recovery(halfway).recovery(halfway).deviceMoves, ["Remote.md": "Far.md"])
   }
 
+  @MainActor func testNoteOpenInAnotherWindowBlocksToggle() throws {
+    let disk = try seed()
+    let other = try library(disk, select: "Workshop.md")
+    let library = try library(disk)
+    try withExtendedLifetime(other) {
+      XCTAssertThrowsError(try library.toggle(todo("Sand", in: library.index)))
+      try library.toggle(todo("Ship", in: library.index))
+    }
+  }
+
   #if os(macOS)
     @MainActor private func host<V: View>(_ view: V) -> NSWindow {
       let window = NSWindow(
@@ -214,16 +381,6 @@ final class TodoTests: XCTestCase {
       let root: URL
       var body: some View {
         if let path = library.selection { NotePanes(library: library, root: root, path: path) }
-      }
-    }
-
-    @MainActor func testNoteOpenInAnotherWindowBlocksToggle() throws {
-      let disk = try seed()
-      let other = try library(disk, select: "Workshop.md")
-      let library = try library(disk)
-      try withExtendedLifetime(other) {
-        XCTAssertThrowsError(try library.toggle(todo("Sand", in: library.index)))
-        try library.toggle(todo("Ship", in: library.index))
       }
     }
 

@@ -26,9 +26,17 @@ enum VaultAction: String, Identifiable {
 }
 
 @MainActor final class Library: ObservableObject {
+  private static let windows = NSHashTable<Library>.weakObjects()
+  init() { Self.windows.add(self) }
+  func windowAppeared() { Self.windows.add(self) }
+
+  /// Another window shows this note and would keep the older text after a write here.
+  func openElsewhere(_ path: String) -> Bool {
+    guard let file = root?.appending(path: path) else { return false }
+    return Self.windows.allObjects.contains { $0 !== self && $0.shows(file) }
+  }
+
   #if os(macOS)
-    private static let windows = NSHashTable<Library>.weakObjects()
-    init() { Self.windows.add(self) }
     static func agentReviewBlocked(_ root: URL, target: String) -> Bool {
       let path = root.resolvingSymlinksInPath().standardizedFileURL.pathComponents
       let destination = linkKey(path: root.appending(path: target).resolvingSymlinksInPath().standardizedFileURL.path)
@@ -41,15 +49,6 @@ enum VaultAction: String, Identifiable {
         return window.index.drafts.contains { draft in
           linkKey(path: base.appending(path: draft.path).resolvingSymlinksInPath().standardizedFileURL.path) == destination
         }
-      }
-    }
-
-    /// Another window shows this note and would keep the older text after a write here.
-    func openElsewhere(_ path: String) -> Bool {
-      guard let file = root?.appending(path: path).resolvingSymlinksInPath() else { return false }
-      return Self.windows.allObjects.contains { window in
-        guard window !== self, let base = window.root, let open = window.selection else { return false }
-        return base.appending(path: open).resolvingSymlinksInPath() == file
       }
     }
 
@@ -67,9 +66,13 @@ enum VaultAction: String, Identifiable {
     static func autosaveAllWindows() {
       for window in windows.allObjects { window.autosave() }
     }
-
-    func windowAppeared() { Self.windows.add(self) }
   #endif
+  /// The open note is this file, perhaps through another vault that contains it.
+  func shows(_ file: URL) -> Bool {
+    guard let root, let selection else { return false }
+    return root.appending(path: selection).resolvingSymlinksInPath() == file.resolvingSymlinksInPath()
+  }
+
   @Published var capture = CaptureSettings() {
     didSet {
       templates = capture.templates(in: index.paths)
@@ -308,9 +311,7 @@ enum VaultAction: String, Identifiable {
       rebaseRetry = nil
     }
     composer = nil
-    #if os(macOS)
-      Self.windows.remove(self)
-    #endif
+    Self.windows.remove(self)
   }
 
   @Published var loading = false
@@ -1016,9 +1017,7 @@ struct Workspace: View {
       library.restoreVault(from: history)
     }
     .onDisappear { library.windowClosed() }
-    #if os(macOS)
-      .onAppear { library.windowAppeared() }
-    #endif
+    .onAppear { library.windowAppeared() }
     .sheet(item: $library.action, onDismiss: { prefix = "" }) { action in
       if action == .versions, let root = library.root, let path = library.selection,
         let body = library.index.text[path] {
