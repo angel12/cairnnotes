@@ -49,6 +49,16 @@ final class TodoTests: XCTestCase {
     XCTAssertEqual(inbox.items.map(\.task.heading), ["Now", "Now"])
   }
 
+  func testItemsAreGroupedByHeadingInNoteOrder() throws {
+    let disk = try temporaryVault()
+    let body = "- [ ] Top\n# A\n- [ ] One\n  - [ ] Two\n# B\n- [ ] Three\n# A\n- [ ] Four\n"
+    try disk.create("Plan.md", data: Data(body.utf8))
+    let headings = try XCTUnwrap(VaultIndex(disk).todos(note: "Plan.md")).headings
+    XCTAssertEqual(headings.map(\.title), ["", "A", "B", "A"])
+    XCTAssertEqual(
+      headings.map { $0.items.map(\.task.text) }, [["Top"], ["One", "Two"], ["Three"], ["Four"]])
+  }
+
   @MainActor func testToggleChangesOneCharacterInAClosedNote() throws {
     let disk = try seed()
     let library = try library(disk)

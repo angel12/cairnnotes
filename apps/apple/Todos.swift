@@ -38,6 +38,23 @@ struct TodoGroup: Identifiable, Sendable {
   let source: String
   let items: [Todo]
   var id: String { path }
+
+  /// Neighbouring items under one heading of the note. The title is empty above the first.
+  struct Heading: Identifiable {
+    let title: String
+    var items: [Todo]
+    var id: Todo.ID? { items.first?.id }
+  }
+
+  var headings: [Heading] {
+    items.reduce(into: []) { parts, item in
+      if parts.last?.title == item.task.heading {
+        parts[parts.count - 1].items.append(item)
+      } else {
+        parts.append(Heading(title: item.task.heading, items: [item]))
+      }
+    }
+  }
 }
 
 extension VaultIndex {
@@ -475,9 +492,17 @@ struct TodosView: View {
           ForEach(shown) { listing in
             ForEach(listing.groups) { group in
               Section {
-                ForEach(group.items) { row($0, in: listing) }
+                ForEach(group.headings) { part in
+                  if !part.title.isEmpty {
+                    Text(verbatim: part.title).font(.subheadline.weight(.semibold))
+                      .foregroundStyle(.secondary).lineLimit(2).accessibilityAddTraits(.isHeader)
+                  }
+                  ForEach(part.items) { row($0, in: listing) }
+                }
               } header: {
-                header(group.path, vault: spansVaults ? title(listing.id) : nil)
+                // The vault's name sits above its first note.
+                let first = spansVaults && group.id == listing.groups.first?.id
+                header(group.path, vault: first ? title(listing.id) : nil)
               }
             }
           }
@@ -527,14 +552,16 @@ struct TodosView: View {
   private func header(_ path: String, vault: String?) -> some View {
     let name = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
     let folder = (path as NSString).deletingLastPathComponent
-    return HStack(spacing: 6) {
-      Text(name).fontWeight(.semibold)
-      if !folder.isEmpty { Text(folder).foregroundStyle(.secondary) }
+    return VStack(alignment: .leading, spacing: 8) {
       if let vault {
-        Spacer()
-        Text(vault).foregroundStyle(.secondary).truncationMode(.head)
+        Text(vault).font(.title3.bold()).foregroundStyle(Color.primary).truncationMode(.head)
+          .accessibilityAddTraits(.isHeader)
       }
-    }.lineLimit(1).textCase(nil).help(path)
+      HStack(spacing: 6) {
+        Text(name).fontWeight(.semibold)
+        if !folder.isEmpty { Text(folder).foregroundStyle(.secondary) }
+      }.help(path)
+    }.lineLimit(1).textCase(nil)
   }
 
   private func toggle(_ todo: Todo, in listing: Listing) {
@@ -581,13 +608,9 @@ struct TodosView: View {
       Button {
         open(todo, in: listing)
       } label: {
-        VStack(alignment: .leading, spacing: 2) {
-          Text(verbatim: title).strikethrough(task.checked).lineLimit(4)
-            .foregroundStyle(task.checked || task.text.isEmpty ? .secondary : .primary)
-          if !task.heading.isEmpty {
-            Text(verbatim: task.heading).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-          }
-        }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+        Text(verbatim: title).strikethrough(task.checked).lineLimit(4)
+          .foregroundStyle(task.checked || task.text.isEmpty ? .secondary : .primary)
+          .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
       }
       .accessibilityHint(listing.vault == nil ? "Opens the note" : "Opens the note in its vault")
       .disabled(library.locked)

@@ -11,7 +11,7 @@ This file lists changes that matter to people who run or build Cairn. The server
 - Reading view shows links to other notes by their label and opens them. Choose between matching notes when a link is ambiguous. Standalone local image embeds display in place.
 - Private sync shows status and errors first, with separate pages for schedules and revision history. Opening a nested note reveals it in the sidebar.
 - Links and buttons use a deeper teal in light appearance. The mobile editing toolbar uses icons, and toolbar and tab buttons on iPhone and iPad are at least 44 points.
-- To-dos (⌃⌘T) collects the checkboxes from all notes, or from the notes and folders you choose, in one list. All vaults adds the other vaults you have opened on this device. Checking an item updates the note it came from.
+- To-dos (⌃⌘T) collects the checkboxes from all notes, or from the notes and folders you choose, in one list, grouped by note and heading. All vaults adds the other vaults you have opened on this device. Checking an item updates the note it came from.
 - Bookmarks and saved workspaces now follow notes renamed on another device through private sync.
 - Tapping a checkbox indented with extra tabs now checks it instead of overwriting a tab.
 - The Mac and iOS apps now use `com.spencermcguire.cairnnotes`. Save recovered drafts before switching builds, then reopen your vaults, pair each device and sign in again. See the [migration instructions](docs/private-sync.md#moving-from-the-comcairnnotesphasezero-builds).
