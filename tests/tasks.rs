@@ -90,11 +90,14 @@ fn due_dates_follow_the_tasks_plugin_format() {
     ] {
         assert_eq!(due(source), expected, "{source}");
     }
+    let long = format!("- [ ] Pay 📅 2027-01-08 #{}", "a".repeat(2000));
+    assert_eq!(due(&long).1.as_deref(), Some("2027-01-08"));
     // Words after the date, impossible days, repeats, code and comments are only text.
     for source in [
         "- [ ] Moved from 📅 2027-01-08 to later",
         "- [ ] Pay 📅 2027-02-30",
         "- [ ] Pay 📅 2027-01-08 📅 2027-01-09",
+        "- [ ] Pay 📅 2027-01-08 ⛔ blocked by Bob",
         "- [ ] Pay `📅 2027-01-08`",
         "- [ ] Pay\n  📅 2027-01-08",
         "- [ ] Pay `a 📅 2027-01-08\n  b`",
@@ -135,10 +138,25 @@ fn unsafe_due_date_edits_are_refused() {
         "- [ ] Pay %% note\n  more %%",
         "- [ ] Pay <!-- note\n  more -->",
         "- [ ] Pay\\\n  more",
+        // It would join a formula, break a table or turn a rule into a heading.
+        "- [ ] $$\n  x^2\n  $$",
+        "- [ ] Solve $a\n  = b$",
+        "- [ ] A | B |\n  | --- | --- |\n  | x | y |",
+        "- [ ] \n  ---\n",
+        // The plugin needs an ordinary space before a block ID.
+        "- [ ] Visit\u{a0}^trip",
     ] {
         let result = with_due(source, 0, Some("2027-03-01"));
         assert!(result.is_err(), "{source}: {result:?}");
     }
+    for source in [
+        "- [ ] Pay $5\n  or $6",
+        "- [ ] $$x$$\n  more",
+        "- [ ] a | b\n  --- | ---",
+    ] {
+        assert!(with_due(source, 0, Some("2027-03-01")).is_ok(), "{source}");
+    }
+    assert_eq!(with_due("- [ ] 📅 2027-01-08", 0, None).unwrap(), "- [ ] ");
     // Removing must not reach into a comment either.
     assert!(with_due("- [ ] Pay %% old 📅 2027-01-08\n  note %%", 0, None).is_err());
     let marker = note_tasks("- [ ] Pay")[0].marker;

@@ -471,6 +471,16 @@ final class TodoTests: XCTestCase {
       XCTAssertEqual(composer.todoAtCaret(path: item.path)?.task.due, "2027-01-08")
       try XCTUnwrap(composer.view.undoManager).undo()
       XCTAssertEqual(composer.liveText, source)
+
+      // A to-do inside a fold is dated on the first try.
+      let start = (source as NSString).range(of: "\n").location
+      let fold = NSRange(location: start, length: (source as NSString).length - start)
+      composer.liveSelection = NSRange(location: 0, length: 0)
+      composer.applyOutline([fold], jump: nil, source: source)
+      XCTAssertEqual(composer.presentation.folds, [fold])
+      composer.apply(try here.dueEdit("2027-01-08"))
+      XCTAssertTrue(composer.liveText.contains("Review 📅 2027-01-08"))
+      XCTAssertEqual(composer.liveSelection, NSRange(location: 0, length: 0))
     }
   #endif
 }

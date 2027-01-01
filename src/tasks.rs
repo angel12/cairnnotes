@@ -32,15 +32,14 @@ pub struct TaskEdit {
     pub text: String,
 }
 
-/// How much of a line's end is searched for dates and other fields.
-const MAX_FIELDS: usize = 1000;
-
 /// Where a to-do's due date is, or could go. Ranges are bytes in the line.
 struct DueField {
     /// The end of the to-do, before any trailing space and `^block-id`.
     end: usize,
     /// Symbol to date, rightmost first.
     dates: Vec<Range<usize>>,
+    /// Whether the plugin could read the line another way.
+    unclear: bool,
 }
 
 /// Read the fields that end a line as the Tasks plugin does: dates, priority, recurrence,
@@ -53,30 +52,33 @@ fn due_field(line: &str) -> DueField {
     static OTHER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"(?:[✅➕⏳⌛🛫❌]\x{FE0F}? *[0-9]{4}-[0-9]{2}-[0-9]{2}|[🔺⏫🔼🔽⏬]\x{FE0F}?",
-            r"|🔁\x{FE0F}? *[A-Za-z0-9, !]+|[🆔⛔]\x{FE0F}? *[A-Za-z0-9_, -]+|🏁\x{FE0F}? *[A-Za-z]+",
-            r##"|(?:^|\s)#[^\s!@#$%^&*(),.?":{}|<>]+)$"##
+            r"|🔁\x{FE0F}? *[A-Za-z0-9, !]+|🏁\x{FE0F}? *[A-Za-z]+|🆔\x{FE0F}? *[A-Za-z0-9_-]+",
+            r"|⛔\x{FE0F}? *[A-Za-z0-9_-]+(?: *, *[A-Za-z0-9_-]+ *)*",
+            r##"|(?:^|\s)#[^ !@#$%^&*(),.?":{}|<>]+)$"##
         ))
         .unwrap()
     });
-    let mut base = line.len().saturating_sub(MAX_FIELDS);
-    while !line.is_char_boundary(base) {
-        base += 1;
-    }
-    let tail = &line[base..];
-    let mut rest = tail.trim_end();
+    let mut rest = line.trim_end();
+    let mut unclear = false;
     if let Some(id) = BLOCK.find(rest) {
+        // Only an ordinary space starts an ID for the plugin.
+        unclear = !id.as_str().starts_with([' ', '^']);
         rest = rest[..id.start()].trim_end();
     }
-    let end = base + rest.len();
+    let end = rest.len();
     let mut dates = Vec::new();
     loop {
         if let Some(due) = DUE.find(rest) {
-            dates.push(base + due.start()..base + due.end());
+            dates.push(due.range());
             rest = rest[..due.start()].trim_end();
         } else if let Some(other) = OTHER.find(rest) {
             rest = rest[..other.start()].trim_end();
         } else {
-            return DueField { end, dates };
+            return DueField {
+                end,
+                dates,
+                unclear,
+            };
         }
     }
 }
@@ -145,6 +147,11 @@ pub fn set_task_due(source: &str, marker: u64, due: Option<String>) -> Result<Ta
         .ok_or_else(|| refuse("This to-do is no longer in the note."))?;
     let line = line_after(source, at);
     let field = due_field(line);
+    if field.unclear {
+        return Err(refuse(
+            "The end of this to-do can’t be read reliably. Open the note to change its date.",
+        ));
+    }
     let (range, text) = match (field.dates.as_slice(), &due) {
         ([], None) => (field.end..field.end, String::new()),
         ([], Some(date)) => (field.end..field.end, format!(" 📅 {date}")),
@@ -160,7 +167,14 @@ pub fn set_task_due(source: &str, marker: u64, due: Option<String>) -> Result<Ta
         }
         // Keep the symbol and spacing already there.
         ([one], Some(date)) => (one.end - 10..one.end, date.clone()),
-        ([one], None) => (line[..one.start].trim_end().len()..one.end, String::new()),
+        ([one], None) => {
+            let mut start = line[..one.start].trim_end().len();
+            // A bare `[ ]` ending the file is no longer a checkbox.
+            if start == 0 && at + one.end == source.len() {
+                start = 1;
+            }
+            (start..one.end, String::new())
+        }
         _ => {
             return Err(refuse(
                 "This to-do has more than one due date. Open the note to keep one.",
@@ -178,9 +192,9 @@ pub fn set_task_due(source: &str, marker: u64, due: Option<String>) -> Result<Ta
     for task in &mut expected[index + 1..] {
         task.marker = task.marker + added - length;
     }
-    if note_tasks(&updated) != expected {
+    if note_tasks(&updated) != expected || !same_structure(source, &updated) {
         return Err(refuse(
-            "The date can’t be placed safely in this to-do. Open the note to add it.",
+            "Changing this date could affect other text. Open the note to edit it.",
         ));
     }
     Ok(TaskEdit {
@@ -188,6 +202,22 @@ pub fn set_task_due(source: &str, marker: u64, due: Option<String>) -> Result<Ta
         length,
         text,
     })
+}
+
+/// Whether two notes differ only in plain text, with tables and formulas read as Obsidian does.
+fn same_structure(a: &str, b: &str) -> bool {
+    let options = Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+        | Options::ENABLE_WIKILINKS
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_MATH;
+    let (a, b) = (
+        crate::comments::Markdown::new(a),
+        crate::comments::Markdown::new(b),
+    );
+    let events = |text| Parser::new_ext(text, options).filter(|e| !matches!(e, Event::Text(_)));
+    events(a.text.as_ref()).eq(events(b.text.as_ref()))
 }
 
 /// List checkboxes in document order, skipping code and YAML.
@@ -248,8 +278,9 @@ pub fn note_tasks(source: &str) -> Vec<NoteTask> {
                 }
                 let line = line_after(source, marker.end);
                 // Ambiguous and impossible dates stay in the text.
-                due = match due_field(line).dates.as_slice() {
-                    [one] if calendar_date(&line[one.clone()]).is_some() => {
+                let field = due_field(line);
+                due = match field.dates.as_slice() {
+                    [one] if !field.unclear && calendar_date(&line[one.clone()]).is_some() => {
                         Some(&line[one.clone()])
                     }
                     _ => None,

@@ -92,6 +92,8 @@ extension EditorSession {
   /// One undoable edit that leaves the caret beside the same text.
   func apply(_ edit: TaskEdit) {
     let caret = liveSelection
+    // A folded range rejects its first edit.
+    expandFolds(at: edit.range)
     insert(edit.text, at: edit.range)
     let start = edit.moved(caret.location)
     liveSelection = NSRange(location: start, length: edit.moved(NSMaxRange(caret)) - start)
