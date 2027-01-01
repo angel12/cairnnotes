@@ -6,3 +6,4 @@
 # everyone who runs the test benefits from these saved cases.
 cc cbdd08b33ca774541b11c88edf06c23a50118635ffc08a3965a18334cac93fda # shrinks to source = "![[`|```🌲`==]]"
 cc 20584e4b798f8da14b8a19ff55126281964b1c50fc4a56e034a81a7397882006 # shrinks to source = "![[[(]]]](>)"
+cc 23f4f9421654d7621aac5ecabb5dae1581b8e3854e7f31c8f3ed33f7d7991b3e # shrinks to source = "[[#|%%%%]]\u{feff}", code = ""

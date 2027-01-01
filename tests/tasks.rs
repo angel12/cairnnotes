@@ -152,6 +152,8 @@ fn unsafe_due_date_edits_are_refused() {
         "- [ ] Solve $a\n  = b$",
         "- [ ] A | B |\n  | --- | --- |\n  | x | y |",
         "- [ ] \n  ---\n",
+        // The plugin would read the priority as part of the tag.
+        "- [ ] Pay #work⏫",
         // The plugin needs an ordinary space before a block ID.
         "- [ ] Visit\u{a0}^trip",
     ] {
@@ -167,6 +169,24 @@ fn unsafe_due_date_edits_are_refused() {
     );
     for source in [wide.replace('\n', "\r"), wide.replace('\n', "\r\n"), wide] {
         assert!(with_due(&source, 0, Some("2027-03-01")).is_err());
+    }
+    // A field touching the date stays apart from the word before it.
+    for (source, expected) in [
+        (
+            "- [ ] Buy #work 📅 2027-01-08🆔foo",
+            "- [ ] Buy #work 🆔foo",
+        ),
+        (
+            "- [ ] Buy #work📅 2027-01-08⛔foo ^id",
+            "- [ ] Buy #work ⛔foo ^id",
+        ),
+        ("- [ ] 📅 2027-01-08⏫", "- [ ] ⏫"),
+        (
+            "- [ ] Pay 📅 2027-01-08\u{2028}**📅 2027-01-08**",
+            "- [ ] Pay\u{2028}**📅 2027-01-08**",
+        ),
+    ] {
+        assert_eq!(with_due(source, 0, None).unwrap(), expected);
     }
     // The plugin stops reading at this separator.
     assert_eq!(

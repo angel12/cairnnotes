@@ -35,24 +35,33 @@ pub struct TaskEdit {
     pub text: String,
 }
 
+/// JavaScript's line ends, where the Tasks plugin stops reading a to-do.
+const LINE_ENDS: [char; 4] = ['\r', '\n', '\u{2028}', '\u{2029}'];
+
 /// Where a to-do's due date is, or could go. Ranges are bytes in the line.
-struct DueField {
+struct DueField<'a> {
     /// The end of the to-do, before any trailing space and `^block-id`.
     end: usize,
     /// Symbol to date, rightmost first.
     dates: Vec<Range<usize>>,
+    /// The line's other fields.
+    others: Vec<&'a str>,
     /// Whether the plugin could read the line another way.
     unclear: bool,
 }
 
 /// JavaScript's whitespace, which the plugin's patterns and trimming use.
+fn is_space(c: char) -> bool {
+    c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}')
+}
+
 fn trim_end(text: &str) -> &str {
-    text.trim_end_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}'))
+    text.trim_end_matches(is_space)
 }
 
 /// Read the fields that end a line as the Tasks plugin does: dates, priority, recurrence,
 /// IDs and tags in any order. A date followed by ordinary words is only text.
-fn due_field(line: &str) -> DueField {
+fn due_field(line: &str) -> DueField<'_> {
     /// The plugin gives up on a line after this many passes.
     const PASSES: usize = 21;
     const DUE: usize = 3;
@@ -87,13 +96,15 @@ fn due_field(line: &str) -> DueField {
         rest = trim_end(&rest[..id.start()]);
     }
     let end = rest.len();
-    let mut dates = Vec::new();
+    let (mut dates, mut others) = (Vec::new(), Vec::new());
     for _ in 0..PASSES {
         let before = rest.len();
         for (index, field) in FIELDS.iter().enumerate() {
             if let Some(found) = field.find(rest) {
                 if index == DUE {
                     dates.push(found.range());
+                } else {
+                    others.push(found.as_str().trim());
                 }
                 rest = trim_end(&rest[..found.start()]);
             }
@@ -105,6 +116,7 @@ fn due_field(line: &str) -> DueField {
     DueField {
         end,
         dates,
+        others,
         unclear,
     }
 }
@@ -133,10 +145,7 @@ fn calendar_date(field: &str) -> Option<&str> {
 
 /// The rest of the line after a marker that ends at `start`, as far as the plugin reads.
 fn line_after(source: &str, start: usize) -> &str {
-    source[start..]
-        .split(['\r', '\n', '\u{2028}', '\u{2029}'])
-        .next()
-        .unwrap_or_default()
+    source[start..].split(LINE_ENDS).next().unwrap_or_default()
 }
 
 /// Plan the smallest edit that sets, changes or (with `None`) removes one due date.
@@ -194,12 +203,14 @@ pub fn set_task_due(source: &str, marker: u64, due: Option<String>) -> Result<Ta
         // Keep the symbol and spacing already there.
         ([one], Some(date)) => (one.end - 10..one.end, date.clone()),
         ([one], None) => {
-            let mut start = line[..one.start].trim_end().len();
-            // A bare `[ ]` ending the file is no longer a checkbox.
-            if start == 0 && at + one.end == source.len() {
-                start = 1;
-            }
-            (start..one.end, String::new())
+            let start = trim_end(&line[..one.start]).len();
+            let after = line[one.end..].chars().next();
+            // Fields may touch the date, and would join the word before it. A bare `[ ]`
+            // ending the file is no longer a checkbox.
+            let joins = after.is_some_and(|c| !is_space(c));
+            let bare = start == 0 && at + one.end == source.len();
+            let gap = if joins || bare { " " } else { "" };
+            (start..one.end, gap.to_owned())
         }
         _ => {
             return Err(refuse(
@@ -218,7 +229,10 @@ pub fn set_task_due(source: &str, marker: u64, due: Option<String>) -> Result<Ta
     for task in &mut expected[index + 1..] {
         task.marker = task.marker + added - length;
     }
-    if note_tasks(&updated) != expected || !same_structure(source, &updated) {
+    // A tag can also swallow a field that touches it once a date follows them.
+    let after = due_field(line_after(&updated, at)).others;
+    let kept = field.others.iter().all(|other| after.contains(other));
+    if !kept || note_tasks(&updated) != expected || !same_structure(source, &updated) {
         return Err(refuse(
             "This date can’t be changed safely here. Open the note to edit it.",
         ));
@@ -336,9 +350,16 @@ pub fn note_tasks(source: &str) -> Vec<NoteTask> {
                     std::borrow::Cow::Borrowed(text.as_ref())
                 };
                 if let Some(task) = current.as_mut() {
-                    task.text.push_str(&text);
-                    if code || inline > 0 {
-                        plain = task.text.len();
+                    // The plugin's line can end inside this text.
+                    let end = text.find(LINE_ENDS).unwrap_or(text.len());
+                    for (part, ends) in [(&text[..end], end < text.len()), (&text[end..], false)] {
+                        task.text.push_str(part);
+                        if code || inline > 0 {
+                            plain = task.text.len();
+                        }
+                        if ends {
+                            take_due(task, due.take(), plain);
+                        }
                     }
                 } else if in_heading {
                     heading.push_str(&text);
@@ -379,7 +400,10 @@ fn take_due(task: &mut NoteTask, due: Option<&str>, plain: usize) {
         task.due = Some(date.to_owned());
         let after = task.text.split_off(at + field.len());
         task.text.truncate(at);
-        task.text.truncate(task.text.trim_end().len());
+        task.text.truncate(trim_end(&task.text).len());
+        if after.starts_with(|c| !is_space(c)) {
+            task.text.push(' ');
+        }
         task.text.push_str(&after);
     }
 }
