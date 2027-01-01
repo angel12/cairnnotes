@@ -83,8 +83,15 @@ extension VaultIndex {
 }
 
 extension Library {
-  /// Flip one checkbox in its note. Throws without writing if the item moved or changed.
   func toggle(_ todo: Todo) throws {
+    try change(
+      todo, TaskEdit(start: todo.task.marker + 1, length: 1, text: todo.task.checked ? " " : "x"))
+  }
+
+  func setDue(_ todo: Todo, to due: String?) throws { try change(todo, todo.dueEdit(due)) }
+
+  /// Apply one edit planned from the item's source. Throws without writing if the note changed.
+  private func change(_ todo: Todo, _ edit: TaskEdit) throws {
     guard installingRename != todo.path, incomingNote?.path != todo.path else {
       // The editor refreshes only once this sheet is closed.
       throw VaultIssue("Sync is updating “" + todo.path + "”. Close To-dos, then try again.")
@@ -120,9 +127,7 @@ extension Library {
       throw VaultIssue("“" + path + "” is open in another window. Check the item there.")
     }
     let stale = VaultIssue("“" + path + "” changed. Check the updated list and try again.")
-    guard let body = index.text[path], body.utf8.elementsEqual(todo.source.utf8),
-      let marker = Int(exactly: todo.task.marker)
-    else { throw stale }
+    guard let body = index.text[path], body.utf8.elementsEqual(todo.source.utf8) else { throw stale }
     let file = try disk.file(path)
     let data = try file.read()
     guard let current = String(data: data, encoding: .utf8) else { throw NoteError.invalidText }
@@ -135,14 +140,11 @@ extension Library {
       index.saved(path: path, body: current)
       throw stale
     }
-    let state = NSRange(location: marker + 1, length: 1)
-    let updated = (body as NSString).replacingCharacters(in: state, with: todo.task.checked ? " " : "x")
+    let updated = (body as NSString).replacingCharacters(in: edit.range, with: edit.text)
     if path == selection, let composer {
       // Edit through the open editor to keep its undo history and live session.
       guard composer.liveText.utf8.elementsEqual(body.utf8) else { throw stale }
-      let caret = composer.liveSelection
-      composer.insert(todo.task.checked ? " " : "x", at: state)
-      composer.liveSelection = caret
+      composer.apply(edit)
       guard autosave(), index.text[path]?.utf8.elementsEqual(updated.utf8) == true else {
         throw VaultIssue("Could not save “" + path + "”. Open the note to review it.")
       }
@@ -296,6 +298,16 @@ extension [TodoGroup] {
   }
 
   func toggle(_ todo: Todo, from window: Library) throws {
+    try change(todo, from: window) { try $0.toggle(todo) }
+  }
+
+  func setDue(_ todo: Todo, to due: String?, from window: Library) throws {
+    try change(todo, from: window) { try $0.setDue(todo, to: due) }
+  }
+
+  private func change(
+    _ todo: Todo, from window: Library, _ edit: (Library) throws -> Void
+  ) throws {
     guard let library, let root = library.root else { throw NoteError.unavailable }
     // Vaults can overlap, and the editor would keep the older text.
     guard !window.shows(root.appending(path: todo.path)) else {
@@ -314,7 +326,7 @@ extension [TodoGroup] {
       // A listing already under way read the older text.
       if listing != nil { list() }
     }
-    try library.toggle(todo)
+    try edit(library)
   }
 }
 
@@ -328,11 +340,13 @@ struct TodosView: View {
   @AppStorage("cairn.todoHiddenVaults") private var hiddenData = Data()
   @State private var others: [TodoVault] = []
   @State private var filter = Filter.open
+  @State private var due = DueFilter.any
   @State private var query = ""
   @State private var groups: [TodoGroup]?
   /// Items toggled here stay listed, so a mistaken tap can be undone in place.
   @State private var touched: [String: Set<Todo.ID>] = [:]
   @State private var choosing = false
+  @State private var dating: Dating?
   @State private var error: String?
 
   init(library: Library, root: URL, history: RecentVaults = .shared) {
@@ -355,6 +369,12 @@ struct TodosView: View {
   }
   private func title(_ id: String) -> String {
     history.entries.first { $0.id == id }.map(history.title) ?? (id as NSString).lastPathComponent
+  }
+
+  private struct Dating: Identifiable {
+    let listing: Listing
+    let todo: Todo
+    var id: String { listing.id + "/" + todo.path + "/\(todo.task.marker)" }
   }
 
   /// One vault's part of the list. `vault` is nil for the open vault.
@@ -396,7 +416,8 @@ struct TodosView: View {
     let touched = touched[listing.id] ?? []
     return listing.groups.compactMap { group in
       let items = group.items.filter { item in
-        (filter == .all || item.task.checked == (filter == .done) || touched.contains(item.id))
+        ((filter == .all || item.task.checked == (filter == .done)) && due.includes(item.task.due)
+          || touched.contains(item.id))
           && (query.isEmpty || item.task.text.localizedCaseInsensitiveContains(query)
             || group.path.localizedCaseInsensitiveContains(query))
       }
@@ -412,7 +433,12 @@ struct TodosView: View {
           Picker("Show", selection: $filter) {
             ForEach(Filter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
           }.pickerStyle(.segmented).labelsHidden()
-          TextField("Filter by text or note", text: $query).textFieldStyle(.roundedBorder)
+          HStack {
+            TextField("Filter by text or note", text: $query).textFieldStyle(.roundedBorder)
+            Picker("Due", selection: $due) {
+              ForEach(DueFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }.pickerStyle(.menu).labelsHidden().fixedSize()
+          }
           HStack {
             Button(scopeLabel, systemImage: "folder") { choosing = true }
               .accessibilityHint("Choose notes and folders")
@@ -452,6 +478,10 @@ struct TodosView: View {
       }
       .onAppear { library.autosave() }
       .onChange(of: filter) { touched = [:] }
+      .onChange(of: due) { touched = [:] }
+      .sheet(item: $dating) { target in
+        DuePicker(todo: target.todo) { setDue(target.todo, to: $0, in: target.listing) }
+      }
       .onChange(of: wanted, initial: true) { _, wanted in
         others = wanted.map { entry in
           others.first { $0.entry == entry } ?? TodoVault(entry)
@@ -538,6 +568,8 @@ struct TodosView: View {
         ContentUnavailableView(
           "No to-dos", systemImage: "checklist",
           description: Text("Add a line such as “- [ ] Pack the tent” to a note."))
+      } else if query.isEmpty && due != .any {
+        ContentUnavailableView("No matching to-dos", systemImage: "calendar")
       } else if query.isEmpty {
         ContentUnavailableView(
           filter == .open ? "Everything is done" : "Nothing completed yet", systemImage: "checklist")
@@ -565,12 +597,37 @@ struct TodosView: View {
   }
 
   private func toggle(_ todo: Todo, in listing: Listing) {
-    do {
+    change(todo, in: listing) {
       if let vault = listing.vault {
         try vault.toggle(todo, from: library)
       } else {
         try library.toggle(todo)
       }
+    }
+  }
+
+  private func setDue(_ todo: Todo, to due: String?, in listing: Listing) {
+    change(todo, in: listing) {
+      let edit = try todo.dueEdit(due)
+      if let vault = listing.vault {
+        try vault.setDue(todo, to: due, from: library)
+      } else {
+        try library.setDue(todo, to: due)
+      }
+      // Later items in the note moved along with the text.
+      touched[listing.id] = touched[listing.id].map { ids in
+        Set(
+          ids.map { id in
+            id.path == todo.path
+              ? Todo.ID(path: id.path, marker: UInt64(edit.moved(Int(id.marker)))) : id
+          })
+      }
+    }
+  }
+
+  private func change(_ todo: Todo, in listing: Listing, _ edit: () throws -> Void) {
+    do {
+      try edit()
       touched[listing.id, default: []].insert(todo.id)
       error = nil
     } catch { self.error = error.localizedDescription }
@@ -613,6 +670,27 @@ struct TodosView: View {
           .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
       }
       .accessibilityHint(listing.vault == nil ? "Opens the note" : "Opens the note in its vault")
+      .disabled(library.locked)
+      Button {
+        dating = Dating(listing: listing, todo: todo)
+      } label: {
+        Group {
+          if let due = task.due {
+            Text(DueDate.label(due)).font(.callout)
+              .foregroundStyle(
+                !task.checked && DueFilter.overdue.includes(due) ? Color.red : Color.secondary)
+          } else {
+            Image(systemName: "calendar.badge.plus").foregroundStyle(.tertiary)
+          }
+        }.padding(8).contentShape(Rectangle())
+      }
+      .padding(-8)
+      .accessibilityLabel(
+        task.due.map {
+          (!task.checked && DueFilter.overdue.includes($0) ? "Overdue, " : "Due ")
+            + DueDate.label($0)
+        } ?? "Add due date")
+      .accessibilityHint("Changes the due date of \(title)")
       .disabled(library.locked)
     }
     .buttonStyle(.plain)

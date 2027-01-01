@@ -1,15 +1,17 @@
 //! Markdown checkboxes with the context a combined to-do list needs.
-use crate::markdown::task_marker;
+use crate::{Failure, markdown::task_marker};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use regex::Regex;
+use std::{ops::Range, sync::LazyLock};
 
 /// Characters of a heading copied into each task below it. Shared folders can
 /// deliver a huge heading above thousands of tasks.
 const MAX_HEADING: usize = 200;
 
 /// A checkbox list item.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct NoteTask {
-    /// The item's first paragraph without Markdown syntax, on one line.
+    /// The item's first paragraph without Markdown syntax or its due date, on one line.
     pub text: String,
     pub checked: bool,
     /// UTF-16 offset of the marker's `[`. The state character follows it.
@@ -18,6 +20,174 @@ pub struct NoteTask {
     pub depth: u32,
     /// The start of the closest heading above the item, or empty.
     pub heading: String,
+    /// `YYYY-MM-DD`, from a date written the way Obsidian's Tasks plugin does.
+    pub due: Option<String>,
+}
+
+/// Replace `length` UTF-16 units at `start` with `text`.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct TaskEdit {
+    pub start: u64,
+    pub length: u64,
+    pub text: String,
+}
+
+/// How much of a line's end is searched for dates and other fields.
+const MAX_FIELDS: usize = 1000;
+
+/// Where a to-do's due date is, or could go. Ranges are bytes in the line.
+struct DueField {
+    /// The end of the to-do, before any trailing space and `^block-id`.
+    end: usize,
+    /// Symbol to date, rightmost first.
+    dates: Vec<Range<usize>>,
+}
+
+/// Read the fields that end a line as the Tasks plugin does: dates, priority, recurrence,
+/// IDs and tags in any order. A date followed by ordinary words is only text.
+fn due_field(line: &str) -> DueField {
+    static BLOCK: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?:^|\s)\^[A-Za-z0-9-]+$").unwrap());
+    static DUE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[📅📆🗓]\x{FE0F}? *[0-9]{4}-[0-9]{2}-[0-9]{2}$").unwrap());
+    static OTHER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?:[✅➕⏳⌛🛫❌]\x{FE0F}? *[0-9]{4}-[0-9]{2}-[0-9]{2}|[🔺⏫🔼🔽⏬]\x{FE0F}?",
+            r"|🔁\x{FE0F}? *[A-Za-z0-9, !]+|[🆔⛔]\x{FE0F}? *[A-Za-z0-9_, -]+|🏁\x{FE0F}? *[A-Za-z]+",
+            r##"|(?:^|\s)#[^\s!@#$%^&*(),.?":{}|<>]+)$"##
+        ))
+        .unwrap()
+    });
+    let mut base = line.len().saturating_sub(MAX_FIELDS);
+    while !line.is_char_boundary(base) {
+        base += 1;
+    }
+    let tail = &line[base..];
+    let mut rest = tail.trim_end();
+    if let Some(id) = BLOCK.find(rest) {
+        rest = rest[..id.start()].trim_end();
+    }
+    let end = base + rest.len();
+    let mut dates = Vec::new();
+    loop {
+        if let Some(due) = DUE.find(rest) {
+            dates.push(base + due.start()..base + due.end());
+            rest = rest[..due.start()].trim_end();
+        } else if let Some(other) = OTHER.find(rest) {
+            rest = rest[..other.start()].trim_end();
+        } else {
+            return DueField { end, dates };
+        }
+    }
+}
+
+/// The ten ASCII characters ending a date field, if they are a real calendar date.
+fn calendar_date(field: &str) -> Option<&str> {
+    let date = field.get(field.len().checked_sub(10)?..)?;
+    let b = date.as_bytes();
+    let digits = |range: Range<usize>| -> Option<u32> {
+        b[range].iter().try_fold(0, |n, d| {
+            d.is_ascii_digit().then(|| n * 10 + u32::from(d - b'0'))
+        })
+    };
+    let (year, month, day) = (digits(0..4)?, digits(5..7)?, digits(8..10)?);
+    let days = match month {
+        2 if year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)) => {
+            29
+        }
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return None,
+    };
+    (b[4] == b'-' && b[7] == b'-' && year > 0 && (1..=days).contains(&day)).then_some(date)
+}
+
+/// The rest of the line after a marker that ends at `start`.
+fn line_after(source: &str, start: usize) -> &str {
+    source[start..]
+        .split(['\r', '\n'])
+        .next()
+        .unwrap_or_default()
+}
+
+/// Plan the smallest edit that sets, changes or (with `None`) removes one due date.
+/// `marker` is the task's `NoteTask::marker`.
+///
+/// # Errors
+/// Refuses a to-do whose date is ambiguous or unreadable, and any edit that would change
+/// more than that one date when the note is read again.
+#[uniffi::export]
+pub fn set_task_due(source: &str, marker: u64, due: Option<String>) -> Result<TaskEdit, Failure> {
+    let refuse = |reason: &str| Failure::Invalid {
+        reason: reason.into(),
+    };
+    if due
+        .as_ref()
+        .is_some_and(|d| d.len() != 10 || calendar_date(d).is_none())
+    {
+        return Err(refuse("Choose a valid date."));
+    }
+    let mut expected = note_tasks(source);
+    let index = expected
+        .iter()
+        .position(|t| t.marker == marker)
+        .ok_or_else(|| refuse("This to-do is no longer in the note."))?;
+    let mut units = 0;
+    let at = source
+        .char_indices()
+        .find(|(_, c)| {
+            let here = units == marker;
+            units += c.len_utf16() as u64;
+            here
+        })
+        .map(|(i, _)| i + 3)
+        .ok_or_else(|| refuse("This to-do is no longer in the note."))?;
+    let line = line_after(source, at);
+    let field = due_field(line);
+    let (range, text) = match (field.dates.as_slice(), &due) {
+        ([], None) => (field.end..field.end, String::new()),
+        ([], Some(date)) => (field.end..field.end, format!(" 📅 {date}")),
+        ([one], _) if calendar_date(&line[one.clone()]).is_none() => {
+            return Err(refuse(
+                "This to-do has a due date that isn’t a real day. Open the note to fix it.",
+            ));
+        }
+        ([_], _) if expected[index].due.is_none() => {
+            return Err(refuse(
+                "This to-do’s date is inside a comment, code or a link. Open the note to change it.",
+            ));
+        }
+        // Keep the symbol and spacing already there.
+        ([one], Some(date)) => (one.end - 10..one.end, date.clone()),
+        ([one], None) => (line[..one.start].trim_end().len()..one.end, String::new()),
+        _ => {
+            return Err(refuse(
+                "This to-do has more than one due date. Open the note to keep one.",
+            ));
+        }
+    };
+    let range = at + range.start..at + range.end;
+    let mut updated = source.to_owned();
+    updated.replace_range(range.clone(), &text);
+    let length = source[range.clone()].encode_utf16().count() as u64;
+    let added = text.encode_utf16().count() as u64;
+    // Read the result back. Multi-line code, links and comments can give the line's end
+    // another meaning, so nothing but this date may differ.
+    expected[index].due = due;
+    for task in &mut expected[index + 1..] {
+        task.marker = task.marker + added - length;
+    }
+    if note_tasks(&updated) != expected {
+        return Err(refuse(
+            "The date can’t be placed safely in this to-do. Open the note to add it.",
+        ));
+    }
+    Ok(TaskEdit {
+        start: source[..range.start].encode_utf16().count() as u64,
+        length,
+        text,
+    })
 }
 
 /// List checkboxes in document order, skipping code and YAML.
@@ -32,6 +202,11 @@ pub fn note_tasks(source: &str) -> Vec<NoteTask> {
     let mut in_heading = false;
     // The item whose first paragraph is still being read.
     let mut current: Option<NoteTask> = None;
+    // Its due date as written, until the end of the line it is on.
+    let mut due: Option<&str> = None;
+    // Where the item's latest text outside code, links and emphasis starts.
+    let mut plain = 0;
+    let mut inline = 0u32;
     let mut depth = 0u32;
     let (mut cursor, mut units) = (0, 0);
     let doc = crate::comments::Markdown::new(source);
@@ -45,8 +220,10 @@ pub fn note_tasks(source: &str) -> Vec<NoteTask> {
             _ => false,
         };
         if boundary {
-            tasks.extend(current.take().map(finish));
+            tasks.extend(current.take().map(|task| finish(task, due.take(), plain)));
+            inline = 0;
         }
+        let code = matches!(event, Event::Code(_));
         match event {
             Event::Start(Tag::Item) => depth += 1,
             Event::End(TagEnd::Item) => depth = depth.saturating_sub(1),
@@ -69,6 +246,15 @@ pub fn note_tasks(source: &str) -> Vec<NoteTask> {
                 if marker.len() != 3 {
                     continue;
                 }
+                let line = line_after(source, marker.end);
+                // Ambiguous and impossible dates stay in the text.
+                due = match due_field(line).dates.as_slice() {
+                    [one] if calendar_date(&line[one.clone()]).is_some() => {
+                        Some(&line[one.clone()])
+                    }
+                    _ => None,
+                };
+                plain = 0;
                 let start = marker.start;
                 units += source[cursor..start].encode_utf16().count() as u64;
                 cursor = start;
@@ -78,6 +264,7 @@ pub fn note_tasks(source: &str) -> Vec<NoteTask> {
                     marker: units,
                     depth: depth.saturating_sub(1),
                     heading: heading.clone(),
+                    due: None,
                 });
             }
             Event::Text(text) | Event::Code(text) => {
@@ -88,21 +275,27 @@ pub fn note_tasks(source: &str) -> Vec<NoteTask> {
                 };
                 if let Some(task) = current.as_mut() {
                     task.text.push_str(&text);
+                    if code || inline > 0 {
+                        plain = task.text.len();
+                    }
                 } else if in_heading {
                     heading.push_str(&text);
                 }
             }
             Event::SoftBreak | Event::HardBreak => {
                 if let Some(task) = current.as_mut() {
+                    take_due(task, due.take(), plain);
                     task.text.push(' ');
                 } else if in_heading {
                     heading.push(' ');
                 }
             }
+            Event::Start(tag) if is_inline(&tag.to_end()) => inline += 1,
+            Event::End(tag) if is_inline(&tag) => inline = inline.saturating_sub(1),
             _ => {}
         }
     }
-    tasks.extend(current.map(finish));
+    tasks.extend(current.map(|task| finish(task, due, plain)));
     tasks
 }
 
@@ -113,7 +306,24 @@ fn is_inline(tag: &TagEnd) -> bool {
     )
 }
 
-fn finish(mut task: NoteTask) -> NoteTask {
+/// Move a date from the end of the text so far into `due`. Only plain text, from `plain`
+/// on, counts: a date in a comment, code or a link is not the to-do's.
+fn take_due(task: &mut NoteTask, due: Option<&str>, plain: usize) {
+    if let Some(field) = due
+        && let Some(at) = task.text.rfind(field)
+        && at >= plain
+        && let Some(date) = calendar_date(field)
+    {
+        task.due = Some(date.to_owned());
+        let after = task.text.split_off(at + field.len());
+        task.text.truncate(at);
+        task.text.truncate(task.text.trim_end().len());
+        task.text.push_str(&after);
+    }
+}
+
+fn finish(mut task: NoteTask, due: Option<&str>, plain: usize) -> NoteTask {
+    take_due(&mut task, due, plain);
     task.text = task.text.trim().to_owned();
     task
 }
