@@ -70,6 +70,51 @@ final class TodoTests: XCTestCase {
     XCTAssertEqual(library.index.matchesRebuild(try VaultIndex(disk)), [])
   }
 
+  @MainActor func testDueDateIsWrittenToAClosedNote() throws {
+    let disk = try seed()
+    let library = try library(disk)
+    try library.setDue(todo("☕ Buy beans", in: library.index), to: "2027-01-08")
+    let item = try todo("☕ Buy beans", in: library.index)
+    XCTAssertEqual(item.task.due, "2027-01-08")
+    let expected = "# Now\n- [ ] ☕ Buy beans 📅 2027-01-08\r\n- [x] Call [[Ana]]\n"
+    XCTAssertEqual(try disk.file("Inbox.md").read(), Data(expected.utf8))
+    XCTAssertEqual(library.index.matchesRebuild(try VaultIndex(disk)), [])
+
+    // Two dates are ambiguous, so the note is left for its owner to fix.
+    let two = Data("- [ ] Sand 📅 2027-01-08 📅 2027-01-09\n".utf8)
+    let file = try disk.file("Workshop.md")
+    try file.replace(two, expecting: file.read())
+    library.index = try VaultIndex(disk)
+    let sand = try XCTUnwrap(library.index.todos(note: "Workshop.md")?.items.first)
+    XCTAssertNil(sand.task.due)
+    XCTAssertThrowsError(try library.setDue(sand, to: "2027-02-01")) {
+      XCTAssertTrue($0.localizedDescription.contains("more than one due date"))
+    }
+    XCTAssertEqual(try file.read(), two)
+  }
+
+  func testDueDaysKeepTheirDateInEveryTimeZone() throws {
+    for zone in ["Pacific/Kiritimati", "America/Sao_Paulo", "Pacific/Pago_Pago", "Asia/Beirut"] {
+      var calendar = Calendar(identifier: .gregorian)
+      calendar.timeZone = try XCTUnwrap(TimeZone(identifier: zone))
+      // 2018-11-04 and 2022-03-27 have no midnight in São Paulo and Beirut.
+      for text in ["2027-01-08", "2018-11-04", "2022-03-27", "2028-02-29"] {
+        let day = try XCTUnwrap(DueDate.day(text, in: calendar))
+        XCTAssertEqual(DueDate.text(day, in: calendar), text, zone)
+      }
+    }
+    let now = try XCTUnwrap(DueDate.day("2026-12-31"))
+    XCTAssertEqual(DueDate.label("2027-01-01", now: now), "Tomorrow")
+    func matches(_ due: String?) -> [DueFilter] {
+      DueFilter.allCases.filter { $0 != .any && $0.includes(due, now: now) }
+    }
+    XCTAssertEqual(matches("2026-12-30"), [.overdue])
+    XCTAssertEqual(matches("2026-12-31"), [.today, .week])
+    XCTAssertEqual(matches("2027-01-07"), [.week])
+    XCTAssertEqual(matches("2027-01-08"), [])
+    XCTAssertEqual(matches(nil), [.none])
+  }
+
   @MainActor func testStaleItemIsRefusedAndRelisted() throws {
     let disk = try seed()
     let library = try library(disk)
@@ -119,6 +164,19 @@ final class TodoTests: XCTestCase {
     XCTAssertEqual(session.liveSelection, NSRange(location: 9, length: 0))
     XCTAssertEqual(try disk.file(path).read(), Data(expected.utf8))
     XCTAssertFalse(library.dirty)
+
+    // A due date goes through the editor too, and the caret stays beside its text.
+    try library.setDue(todo("Dreaft", in: library.index), to: "2027-01-08")
+    let dated = "- [ ] Dreaft 📅 2027-01-08\n  - [x] Review\n"
+    XCTAssertEqual(session.liveText, dated)
+    XCTAssertEqual(try disk.file(path).read(), Data(dated.utf8))
+    XCTAssertEqual(session.liveSelection, NSRange(location: 9, length: 0))
+    session.liveSelection = NSRange(location: (dated as NSString).length, length: 0)
+    try library.setDue(todo("Dreaft", in: library.index), to: nil)
+    XCTAssertEqual(session.liveText, expected)
+    XCTAssertEqual(
+      session.liveSelection, NSRange(location: (expected as NSString).length, length: 0))
+    XCTAssertEqual(try disk.file(path).read(), Data(expected.utf8))
 
     // A change on disk is refused before the editor is touched, so no draft is left.
     let outside = Data("- [ ] Elsewhere\n".utf8)
@@ -403,6 +461,26 @@ final class TodoTests: XCTestCase {
       }
       XCTAssertNil(library.markerJump)
       XCTAssertEqual(library.composer?.liveSelection, NSRange(location: marker, length: 0))
+
+      // Setting a date from the editor is one step to undo.
+      let composer = try XCTUnwrap(library.composer)
+      let source = composer.liveText
+      let here = try XCTUnwrap(composer.todoAtCaret(path: item.path))
+      XCTAssertEqual(here.task.text, "Review")
+      composer.apply(try here.dueEdit("2027-01-08"))
+      XCTAssertEqual(composer.todoAtCaret(path: item.path)?.task.due, "2027-01-08")
+      try XCTUnwrap(composer.view.undoManager).undo()
+      XCTAssertEqual(composer.liveText, source)
+
+      // A to-do inside a fold is dated on the first try.
+      let start = (source as NSString).range(of: "\n").location
+      let fold = NSRange(location: start, length: (source as NSString).length - start)
+      composer.liveSelection = NSRange(location: 0, length: 0)
+      composer.applyOutline([fold], jump: nil, source: source)
+      XCTAssertEqual(composer.presentation.folds, [fold])
+      composer.apply(try here.dueEdit("2027-01-08"))
+      XCTAssertTrue(composer.liveText.contains("Review 📅 2027-01-08"))
+      XCTAssertEqual(composer.liveSelection, NSRange(location: 0, length: 0))
     }
   #endif
 }

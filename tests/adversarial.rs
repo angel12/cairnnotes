@@ -270,6 +270,29 @@ proptest! {
     }
 
     #[test]
+    fn due_dates_only_add_a_date(source in markdownish(), code in markdownish()) {
+        let source = format!("- [ ] {source}\n  {code}\n- [x] `{code}` ☕ {source}");
+        let apply = |source: &str, marker, due: Option<&str>| {
+            let edit = cairn::set_task_due(source, marker, due.map(Into::into)).ok()?;
+            let mut units: Vec<u16> = source.encode_utf16().collect();
+            let start = edit.start as usize;
+            units.splice(start..start + edit.length as usize, edit.text.encode_utf16());
+            Some(String::from_utf16(&units).unwrap())
+        };
+        for task in cairn::note_tasks(&source).iter().filter(|t| t.due.is_none()) {
+            let Some(dated) = apply(&source, task.marker, Some("2027-01-08")) else { continue };
+            prop_assert_eq!(dated.replacen(" 📅 2027-01-08", "", 1), source.as_str());
+            let removed = apply(&dated, task.marker, None);
+            prop_assert_eq!(removed.as_deref(), Some(source.as_str()));
+            let targets = |s: &str| {
+                let links = note_links(s).into_iter().map(|l| (l.target, l.embed));
+                (links.collect::<Vec<_>>(), index_note(s).inline_tags)
+            };
+            prop_assert_eq!(targets(&dated), targets(&source));
+        }
+    }
+
+    #[test]
     fn links_and_resolution_never_escape(source in markdownish(), link in markdownish()) {
         let notes = vec!["A.md".to_owned(), "Folder/B.md".to_owned(), "Folder/Deep/C.md".to_owned()];
         let _ = note_links(&source);

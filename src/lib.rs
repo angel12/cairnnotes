@@ -25,7 +25,7 @@ pub use markdown::{
 };
 use similar::DiffableStr;
 use std::path::Path;
-pub use tasks::{NoteTask, note_tasks};
+pub use tasks::{NoteTask, TaskEdit, note_tasks, set_task_due};
 use walkdir::WalkDir;
 use yrs::{
     Doc, GetString, Map, OffsetKind, Options, ReadTxn, StateVector, Text, Transact, Update,

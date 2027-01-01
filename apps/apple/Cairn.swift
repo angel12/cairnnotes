@@ -106,6 +106,7 @@ struct NoteView: View {
   @State private var showingCommands = false
   @State private var pendingCommand: NoteCommand?
   @State private var properties: Properties?
+  @State private var dating: Todo?
   @State private var suggestions: [VaultIndex.QuickResult] = []
   @State private var suggestionRequest: LinkRequest?
   @State private var linkRequest: LinkRequest?
@@ -219,7 +220,7 @@ struct NoteView: View {
     .onChange(
       of: showingOutline || showingCommands || properties != nil || tableSheet != nil
         || linkRequest != nil || previewImage != nil || pdf != nil || pickingAttachment
-        || composition != nil || confirmTrash
+        || composition != nil || confirmTrash || dating != nil
     ) { _, presented in
       library.noteSheetOpen = presented
     }
@@ -266,6 +267,19 @@ struct NoteView: View {
         }
         if !model.header.utf8.elementsEqual(updated.utf8) {
           editor.insert(updated, at: range)
+        }
+      }
+    }
+    .sheet(item: $dating) { todo in
+      DuePicker(todo: todo) { due in
+        guard available(.due), editor.view.isEditable, !editor.liveComposing,
+          editor.liveText.utf8.elementsEqual(todo.source.utf8)
+        else {
+          library.error = "The note changed. Try setting the due date again."
+          return
+        }
+        do { editor.apply(try todo.dueEdit(due)) } catch {
+          library.error = error.localizedDescription
         }
       }
     }
@@ -531,7 +545,7 @@ struct NoteView: View {
 
   private func run(_ command: NoteCommand) {
     guard available(command) else { return }
-    if [.bold, .italic, .highlight, .code].contains(command) {
+    if [.bold, .italic, .highlight, .code, .due].contains(command) {
       guard editor.view.isEditable, !editor.liveComposing else { return }
     }
     switch command {
@@ -562,6 +576,12 @@ struct NoteView: View {
     case .italic: editor.wrap("*")
     case .highlight: editor.wrap("==")
     case .code: editor.wrap("`")
+    case .due:
+      guard let todo = editor.todoAtCaret(path: path) else {
+        library.error = "Move the cursor to a to-do, such as “- [ ] Pack the tent”, and try again."
+        return
+      }
+      dating = todo
     case .indent, .outdent: editor.indentLines(outdent: command == .outdent)
     case .move: library.action = .move
     case .settings: library.action = .capture
@@ -822,6 +842,7 @@ struct NoteView: View {
 
   private var insertMenu: some View {
     Menu("Insert", systemImage: "plus") {
+      Button("Due date…", systemImage: "calendar") { run(.due) }.disabled(!available(.due))
       Button("Attach file…", systemImage: "paperclip") { pickingAttachment = true }
         .disabled(!available(.properties))
       Button("Paste image", systemImage: "photo") {

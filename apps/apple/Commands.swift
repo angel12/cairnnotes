@@ -22,6 +22,7 @@ enum NoteCommand: String, CaseIterable {
   case italic = "Italicize selection"
   case highlight = "Highlight selection"
   case code = "Inline code"
+  case due = "Set due date"
   case indent = "Indent lines"
   case outdent = "Outdent lines"
   case move = "Rename or move note"
@@ -59,6 +60,7 @@ enum NoteCommand: String, CaseIterable {
     case .find: "magnifyingglass"
     case .outline: "list.bullet.indent"
     case .properties: "list.bullet.rectangle"
+    case .due: "calendar"
     case .save: "square.and.arrow.down"
     default: "command"
     }
