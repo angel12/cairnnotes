@@ -90,6 +90,15 @@ fn due_dates_follow_the_tasks_plugin_format() {
     ] {
         assert_eq!(due(source), expected, "{source}");
     }
+    // The plugin trims this invisible character, and stops after 21 tags.
+    assert_eq!(
+        due("- [ ] Pay 📅 2027-01-08\u{feff}").1.as_deref(),
+        Some("2027-01-08")
+    );
+    for (tags, found) in [(20, true), (21, false)] {
+        let source = format!("- [ ] Pay 📅 2027-01-08{}", " #a".repeat(tags));
+        assert_eq!(due(&source).1.is_some(), found, "{tags}");
+    }
     let long = format!("- [ ] Pay 📅 2027-01-08 #{}", "a".repeat(2000));
     assert_eq!(due(&long).1.as_deref(), Some("2027-01-08"));
     // Words after the date, impossible days, repeats, code and comments are only text.
@@ -149,6 +158,14 @@ fn unsafe_due_date_edits_are_refused() {
         let result = with_due(source, 0, Some("2027-03-01"));
         assert!(result.is_err(), "{source}: {result:?}");
     }
+    // Parsing this table would take hundreds of megabytes.
+    let wide = format!(
+        "- [ ] Pay\n\n|{}\n|{}\n{}",
+        "a|".repeat(2000),
+        "-|".repeat(2000),
+        "|a\n".repeat(2000)
+    );
+    assert!(with_due(&wide, 0, Some("2027-03-01")).is_err());
     for source in [
         "- [ ] Pay $5\n  or $6",
         "- [ ] $$x$$\n  more",

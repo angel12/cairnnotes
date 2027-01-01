@@ -1,5 +1,8 @@
 //! Markdown checkboxes with the context a combined to-do list needs.
-use crate::{Failure, markdown::task_marker};
+use crate::{
+    Failure,
+    markdown::{table_budget_prefix, task_marker},
+};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use regex::Regex;
 use std::{ops::Range, sync::LazyLock};
@@ -42,44 +45,67 @@ struct DueField {
     unclear: bool,
 }
 
+/// JavaScript's whitespace, which the plugin's patterns and trimming use.
+fn trim_end(text: &str) -> &str {
+    text.trim_end_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}'))
+}
+
 /// Read the fields that end a line as the Tasks plugin does: dates, priority, recurrence,
 /// IDs and tags in any order. A date followed by ordinary words is only text.
 fn due_field(line: &str) -> DueField {
+    /// The plugin gives up on a line after this many passes.
+    const PASSES: usize = 21;
+    const DUE: usize = 3;
     static BLOCK: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?:^|\s)\^[A-Za-z0-9-]+$").unwrap());
-    static DUE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"[📅📆🗓]\x{FE0F}? *[0-9]{4}-[0-9]{2}-[0-9]{2}$").unwrap());
-    static OTHER: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"(?:[✅➕⏳⌛🛫❌]\x{FE0F}? *[0-9]{4}-[0-9]{2}-[0-9]{2}|[🔺⏫🔼🔽⏬]\x{FE0F}?",
-            r"|🔁\x{FE0F}? *[A-Za-z0-9, !]+|🏁\x{FE0F}? *[A-Za-z]+|🆔\x{FE0F}? *[A-Za-z0-9_-]+",
-            r"|⛔\x{FE0F}? *[A-Za-z0-9_-]+(?: *, *[A-Za-z0-9_-]+ *)*",
-            r##"|(?:^|\s)#[^ !@#$%^&*(),.?":{}|<>]+)$"##
-        ))
-        .unwrap()
+        LazyLock::new(|| Regex::new(r"(?:^|[\s\x{FEFF}--\x{85}])\^[A-Za-z0-9-]+$").unwrap());
+    // Each pass removes at most one of each, in the plugin's order.
+    static FIELDS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+        let date = |symbols| format!(r"[{symbols}]\x{{FE0F}}? *[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$");
+        [
+            r"[🔺⏫🔼🔽⏬]\x{FE0F}?$".into(),
+            date("✅"),
+            date("❌"),
+            date("📅📆🗓"),
+            date("⏳⌛"),
+            date("🛫"),
+            date("➕"),
+            r"🔁\x{FE0F}? *[A-Za-z0-9, !]+$".into(),
+            r"🏁\x{FE0F}? *[A-Za-z]+$".into(),
+            r##"(?:^|[\s\x{FEFF}--\x{85}])#[^ !@#$%^&*(),.?":{}|<>]+$"##.into(),
+            r"🆔\x{FE0F}? *[A-Za-z0-9_-]+$".into(),
+            r"⛔\x{FE0F}? *[A-Za-z0-9_-]+(?: *, *[A-Za-z0-9_-]+ *)*$".into(),
+        ]
+        .iter()
+        .map(|pattern: &String| Regex::new(pattern).unwrap())
+        .collect()
     });
-    let mut rest = line.trim_end();
+    let mut rest = trim_end(line);
     let mut unclear = false;
     if let Some(id) = BLOCK.find(rest) {
         // Only an ordinary space starts an ID for the plugin.
         unclear = !id.as_str().starts_with([' ', '^']);
-        rest = rest[..id.start()].trim_end();
+        rest = trim_end(&rest[..id.start()]);
     }
     let end = rest.len();
     let mut dates = Vec::new();
-    loop {
-        if let Some(due) = DUE.find(rest) {
-            dates.push(due.range());
-            rest = rest[..due.start()].trim_end();
-        } else if let Some(other) = OTHER.find(rest) {
-            rest = rest[..other.start()].trim_end();
-        } else {
-            return DueField {
-                end,
-                dates,
-                unclear,
-            };
+    for _ in 0..PASSES {
+        let before = rest.len();
+        for (index, field) in FIELDS.iter().enumerate() {
+            if let Some(found) = field.find(rest) {
+                if index == DUE {
+                    dates.push(found.range());
+                }
+                rest = trim_end(&rest[..found.start()]);
+            }
         }
+        if rest.len() == before {
+            break;
+        }
+    }
+    DueField {
+        end,
+        dates,
+        unclear,
     }
 }
 
@@ -194,7 +220,7 @@ pub fn set_task_due(source: &str, marker: u64, due: Option<String>) -> Result<Ta
     }
     if note_tasks(&updated) != expected || !same_structure(source, &updated) {
         return Err(refuse(
-            "Changing this date could affect other text. Open the note to edit it.",
+            "This date can’t be changed safely here. Open the note to edit it.",
         ));
     }
     Ok(TaskEdit {
@@ -216,6 +242,11 @@ fn same_structure(a: &str, b: &str) -> bool {
         crate::comments::Markdown::new(a),
         crate::comments::Markdown::new(b),
     );
+    // Wide tables cost far more memory than their text.
+    let readable = |text: &str| table_budget_prefix(text) == text.len();
+    if !readable(a.text.as_ref()) || !readable(b.text.as_ref()) {
+        return false;
+    }
     let events = |text| Parser::new_ext(text, options).filter(|e| !matches!(e, Event::Text(_)));
     events(a.text.as_ref()).eq(events(b.text.as_ref()))
 }

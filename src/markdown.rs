@@ -309,7 +309,7 @@ fn list_item(line: &str) -> Option<&str> {
 /// the source (delimiter-row width times following non-blank lines, which
 /// over-counts safely) and return the length of the prefix that stays within
 /// the read limit, so a wide header over many short rows never reaches it.
-fn table_budget_prefix(source: &str) -> usize {
+pub(crate) fn table_budget_prefix(source: &str) -> usize {
     let mut cells = 0usize;
     let mut width = 0usize;
     let mut offset = 0;
