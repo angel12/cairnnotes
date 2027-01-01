@@ -306,19 +306,23 @@ fn list_item(line: &str) -> Option<&str> {
 
 /// pulldown-cmark pads every table row to its header width while building its
 /// first-pass tree, before any event reaches us. Estimate that padding from
-/// the source (delimiter-row width times following non-blank lines, which
+/// the source (the widest delimiter row times following non-blank lines, which
 /// over-counts safely) and return the length of the prefix that stays within
 /// the read limit, so a wide header over many short rows never reaches it.
 pub(crate) fn table_budget_prefix(source: &str) -> usize {
     let mut cells = 0usize;
     let mut width = 0usize;
     let mut offset = 0;
-    for line in source.split_inclusive('\n') {
+    let mut previous = "";
+    for line in source.split_inclusive(['\r', '\n']) {
         let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if line == "\n" && previous.ends_with('\r') {
+            // The second half of a CRLF is not a blank line.
+        } else if line.trim_matches([' ', '\t', '\r', '\n']).is_empty() {
             width = 0;
         } else if let Some(columns) = delimiter_width(trimmed) {
-            width = columns;
+            // A body row can look like a narrower delimiter.
+            width = width.max(columns);
             cells = cells.saturating_add(width);
         } else {
             cells = cells.saturating_add(width);
@@ -327,6 +331,7 @@ pub(crate) fn table_budget_prefix(source: &str) -> usize {
             return offset;
         }
         offset += line.len();
+        previous = line;
     }
     source.len()
 }

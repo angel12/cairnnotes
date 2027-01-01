@@ -163,9 +163,16 @@ fn unsafe_due_date_edits_are_refused() {
         "- [ ] Pay\n\n|{}\n|{}\n{}",
         "a|".repeat(2000),
         "-|".repeat(2000),
-        "|a\n".repeat(2000)
+        "|---|\n".repeat(2000)
     );
-    assert!(with_due(&wide, 0, Some("2027-03-01")).is_err());
+    for source in [wide.replace('\n', "\r"), wide.replace('\n', "\r\n"), wide] {
+        assert!(with_due(&source, 0, Some("2027-03-01")).is_err());
+    }
+    // The plugin stops reading at this separator.
+    assert_eq!(
+        with_due("- [ ] Pay\u{2028}later", 0, Some("2027-03-01")).unwrap(),
+        "- [ ] Pay 📅 2027-03-01\u{2028}later"
+    );
     for source in [
         "- [ ] Pay $5\n  or $6",
         "- [ ] $$x$$\n  more",

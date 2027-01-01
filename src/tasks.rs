@@ -131,10 +131,10 @@ fn calendar_date(field: &str) -> Option<&str> {
     (b[4] == b'-' && b[7] == b'-' && year > 0 && (1..=days).contains(&day)).then_some(date)
 }
 
-/// The rest of the line after a marker that ends at `start`.
+/// The rest of the line after a marker that ends at `start`, as far as the plugin reads.
 fn line_after(source: &str, start: usize) -> &str {
     source[start..]
-        .split(['\r', '\n'])
+        .split(['\r', '\n', '\u{2028}', '\u{2029}'])
         .next()
         .unwrap_or_default()
 }
