@@ -656,10 +656,10 @@ private struct PaneView: View {
         }
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
-      // Markdown handles focus before following links. A second tap handler would undo it.
-      .simultaneousGesture(
+      // Let drawing links and buttons handle taps before the pane background.
+      .gesture(
         TapGesture().onEnded { library.focusPane(pane.id) },
-        including: library.isSplit && pane.selection.map(VaultIndex.isInk) == true ? .all : .subviews)
+        including: library.isSplit && pane.selection.map(VaultIndex.isInk) != false ? .all : .subviews)
     }
   }
 }

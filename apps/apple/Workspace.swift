@@ -486,7 +486,7 @@ enum VaultAction: String, Identifiable {
           if let preferred, preferred != selection.map(follow),
             let owner = panes.first(where: { $0.selection.map(follow) == preferred })
           {
-            focusedPane = owner.id
+            focusPane(owner.id)
           }
           let conflicted = panes.contains { pane in
             pane.id != focusedPane && pane.selection.flatMap { openNotes[$0]?.dirty } == true

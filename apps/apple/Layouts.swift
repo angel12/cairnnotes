@@ -85,6 +85,9 @@ extension Library {
     for (i, item) in saved.enumerated() {
       // Reusing a pane keeps the editor of a note that stays where it was.
       var pane = panes.indices.contains(i) ? panes[i] : NotePane()
+      // Opening a drawing normally points Back at the previous selection.
+      // Only the restored workspace can supply that context here.
+      pane.show(nil, pins: 0)
       pane.trail = NavigationTrail()
       pane.tabs = item.tabs
       pane.open(item.selection, fragment: item.history?.current?.fragment, pins: pinnedTabs.count)

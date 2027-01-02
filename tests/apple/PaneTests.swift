@@ -476,6 +476,18 @@ final class PaneTests: XCTestCase {
     XCTAssertNil(library.reference)
   }
 
+  @MainActor func testRestoringDrawingDoesNotInheritBackLink() throws {
+    let (library, disk) = try window(["A.md", "Map.cairnink"])
+    library.navigate("A.md")
+    library.navigate("Map.cairnink")
+    XCTAssertEqual(library.inkJump?.source, "A.md")
+    let layout = SavedLayout(name: "Map", tabs: ["Map.cairnink"], selection: "Map.cairnink",
+      reference: nil, query: "")
+    XCTAssertTrue(library.restore(layout, root: disk.root))
+    XCTAssertEqual(library.selection, "Map.cairnink")
+    XCTAssertNil(library.inkJump?.source)
+  }
+
   func testArrangementAdaptsToTheWindow() {
     func choose(_ width: CGFloat, compact: Bool = false, short: Bool = false, stacked: Bool = false)
       -> PaneArrangement

@@ -341,6 +341,7 @@ struct InkReader: View {
               guard let original else { return }
               do {
                 try SavedPair.requireInkAccess(root, path: path)
+                library.focusNote(path)
                 library.perform { [path] disk in
                   try disk.trash(path, expecting: original)
                   return nil
