@@ -13,6 +13,7 @@ enum VaultAction: String, Identifiable {
   case layouts = "Workspaces"
   case reader = "Reading view"
   case reference = "Choose reference"
+  case split = "Open in split"
   case quick = "Quick switcher"
   case capture = "Capture and attachments"
   case settings = "Settings"
@@ -27,7 +28,21 @@ enum VaultAction: String, Identifiable {
 
 @MainActor final class Library: ObservableObject {
   private static let windows = NSHashTable<Library>.weakObjects()
-  init() { Self.windows.add(self) }
+  @Published var panes: [NotePane]
+  @Published var focusedPane: NotePane.ID
+  /// Keeps a tab dragged from another window from being dropped here.
+  let windowID = UUID()
+  /// Split panes sit above one another instead of side by side.
+  @Published var stacked = false
+  @Published var columns = NavigationSplitViewVisibility.automatic
+  /// One entry per note shown in a pane. Two panes never edit the same note.
+  var openNotes: [String: OpenNote] = [:]
+  init() {
+    let pane = NotePane()
+    panes = [pane]
+    focusedPane = pane.id
+    Self.windows.add(self)
+  }
   func windowAppeared() { Self.windows.add(self) }
 
   /// Another window shows this note and would keep the older text after a write here.
@@ -67,10 +82,11 @@ enum VaultAction: String, Identifiable {
       for window in windows.allObjects { window.autosave() }
     }
   #endif
-  /// The open note is this file, perhaps through another vault that contains it.
+  /// A pane has this file open, perhaps through another vault that contains it.
   func shows(_ file: URL) -> Bool {
-    guard let root, let selection else { return false }
-    return root.appending(path: selection).resolvingSymlinksInPath() == file.resolvingSymlinksInPath()
+    guard let root else { return false }
+    let file = file.resolvingSymlinksInPath()
+    return openPaths.contains { root.appending(path: $0).resolvingSymlinksInPath() == file }
   }
 
   @Published var capture = CaptureSettings() {
@@ -91,21 +107,9 @@ enum VaultAction: String, Identifiable {
   @Published var root: URL? {
     didSet { if root != oldValue { currentPath = root.map(RecentVault.path) } }
   }
-  @Published var trail = NavigationTrail()
-  @Published var tabs: [String] = []
+  @Published var pinnedTabs: [String] = []
+  var savedPinOrder: [String] = []
   @Published var reference: String?
-  @Published private(set) var selection: String? {
-    didSet {
-      if oldValue != selection {
-        newDrawing = nil
-        inkJump = nil
-        markerJump = nil
-        incomingNote = nil
-        renamedNote = nil
-      }
-      trackTab(selection)
-    }
-  }
   @Published var search = "" {
     didSet { if search != oldValue { scheduleSearch() } }
   }
@@ -147,30 +151,10 @@ enum VaultAction: String, Identifiable {
       self.searchedQuery = query
     }
   }
-  @Published var dirty = false {
-    didSet { if !dirty { activeDraft = nil; rebaseRetry?.cancel(); rebaseRetry = nil } }
-  }
-  private struct PendingEdit {
-    let pipeline: DraftPipeline
-    let disk: VaultDisk
-    let path: String
-    let original: Data
-    let text: String
-    let canRebase: () -> Bool
-    let completion: (Data?, [NoteLink], String) -> Void
-  }
-  // Only rebase an editor buffer across the exact replacement made by sync.
-  var incomingNote: (path: String, before: Data, after: Data)?
-  var installingRename: String?
-  var renamedNote: (from: String, to: String)?
-  private var rebaseRetry: Task<Void, Never>?
-  private var activeDraft: PendingEdit?
-  /// The window's editor, so leaving a note commits an open input-method composition first.
-  weak var composer: EditorSession?
   private(set) var resumeLiveSyncAt = ContinuousClock.now
 
   var draftText: String? {
-    activeDraft?.text ?? index.drafts.first { $0.path == selection }?.body
+    openNotes[selection ?? ""]?.pending?.text ?? index.drafts.first { $0.path == selection }?.body
   }
 
   func stageDraft(
@@ -178,33 +162,41 @@ enum VaultAction: String, Identifiable {
     canRebase: @escaping () -> Bool = { true },
     completion: @escaping (Data?, [NoteLink], String) -> Void
   ) {
-    rebaseRetry?.cancel()
-    rebaseRetry = nil
+    let note = self.note(path)
+    note.cancelRetry()
     resumeLiveSyncAt = .now.advanced(by: .seconds(5))
-    activeDraft = PendingEdit(
+    note.pending = OpenNote.PendingEdit(
       pipeline: pipeline, disk: disk, path: path, original: original, text: text,
       canRebase: canRebase, completion: completion)
-    // Publishing an unchanged value still re-renders every observer on each keystroke.
-    if !dirty { dirty = true }
-    pipeline.schedule(disk: disk, path: path, original: original, text: text) { [weak self] in
-      self?.autosave(commit: false)
+    note.dirty = true
+    pipeline.schedule(disk: disk, path: path, original: original, text: text) {
+      [weak self, weak note] in
+      if let note { self?.autosave(note, commit: false) }
     }
+  }
+
+  /// Save every open note. Each one is attempted even if another fails.
+  @discardableResult
+  func autosave(commit: Bool = true) -> Bool {
+    var saved = true
+    for note in Array(openNotes.values) where !autosave(note, commit: commit) { saved = false }
+    return saved
   }
 
   // Navigation and scene changes must finish the latest edit before replacing the editor.
   // They also commit text an input method is still composing, which is not staged until then.
   // A typing pause (`commit: false`) leaves the composition alone and saves the text before it.
   @discardableResult
-  func autosave(commit: Bool = true) -> Bool {
-    if commit { composer?.commitComposition() }
-    guard let edit = activeDraft else { return true }
+  func autosave(_ note: OpenNote, commit: Bool = true) -> Bool {
+    if commit { note.composer?.commitComposition() }
+    guard let edit = note.pending else { return true }
     var data = Data(edit.text.utf8)
     var text = edit.text
     var historyAvailable = true
-    let destination = renamedNote.flatMap { $0.from == edit.path ? $0.to : nil } ?? edit.path
+    let destination = note.renamedTo ?? edit.path
     do {
-      if installingRename == edit.path {
-        // Keep the editor live while the old and new paths are exchanged.
+      if note.installing {
+        // Keep the editor live while sync exchanges the file underneath it.
         try edit.pipeline.flush()
         return false
       }
@@ -218,21 +210,21 @@ enum VaultAction: String, Identifiable {
             edit.disk, path: destination, data: data, expecting: edit.original)
         }
       } catch NoteError.changed {
-        guard let incomingNote, incomingNote.path == edit.path,
-          incomingNote.before == edit.original, try file.read() == incomingNote.after,
+        guard let incoming = note.incoming, incoming.path == edit.path,
+          incoming.before == edit.original, try file.read() == incoming.after,
           let base = String(data: edit.original, encoding: .utf8),
-          let remote = String(data: incomingNote.after, encoding: .utf8)
+          let remote = String(data: incoming.after, encoding: .utf8)
         else { throw NoteError.changed }
         guard edit.canRebase() else {
           try edit.pipeline.flush()
-          if rebaseRetry == nil {
-            rebaseRetry = Task { [weak self] in
+          if note.rebaseRetry == nil {
+            note.rebaseRetry = Task { [weak self, weak note] in
               while !edit.canRebase() {
                 do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
               }
-              guard !Task.isCancelled else { return }
-              self?.rebaseRetry = nil
-              self?.autosave(commit: false)
+              guard !Task.isCancelled, let note else { return }
+              note.rebaseRetry = nil
+              self?.autosave(note, commit: false)
             }
           }
           return false
@@ -241,7 +233,7 @@ enum VaultAction: String, Identifiable {
         else { throw NoteError.changed }
         data = Data(merged.utf8)
         historyAvailable = try edit.pipeline.saveWithHistory(
-          edit.disk, path: destination, data: data, expecting: incomingNote.after)
+          edit.disk, path: destination, data: data, expecting: incoming.after)
         text = merged
       }
     } catch {
@@ -269,9 +261,9 @@ enum VaultAction: String, Identifiable {
         return false
       }
     }
-    dirty = false
-    if incomingNote?.path == edit.path && incomingNote?.before != data {
-      incomingNote = nil
+    note.dirty = false
+    if let incoming = note.incoming, incoming.path == edit.path, incoming.before != data {
+      note.incoming = nil
     }
     if destination != edit.path { index.drafts.removeAll { $0.path == edit.path } }
     saved(path: destination, body: text)
@@ -283,34 +275,26 @@ enum VaultAction: String, Identifiable {
     return true
   }
 
+  /// Show a note in the focused pane. One that another pane is editing keeps its editor
+  /// there, and that pane takes the focus instead.
   @discardableResult
   func select(_ path: String?, fragment: String? = nil) -> Bool {
     guard !locked else { return false }
-    let source = selection
-    if source != path {
-      guard autosave() else { return false }
-      dirty = false
-      selection = path
-    }
-    trail.visit(path.map { Visit(path: $0, fragment: fragment) })
-    anchor = fragment
-    if let path, VaultIndex.isInk(path) {
-      anchor = nil
-      inkJump = InkJump(fragment: fragment, source: source == path ? inkJump?.source : source)
-    }
+    if let path, selection != path, let owner = pane(showing: path) { focusPane(owner.id) }
+    if selection != path { guard saveLeaving() else { return false } }
+    focused.open(path, fragment: fragment, pins: pinnedTabs.count)
+    releaseNotes()
     return true
   }
 
-  /// The window is closing. Save or keep the latest edit, then drop it: its
+  /// The window is closing. Save or keep each latest edit, then drop it: its
   /// completion refers back to this library and the editor, and would keep both
   /// alive (and agent reviews blocked) after the window has gone.
   func windowClosed() {
-    if autosave() {
-      activeDraft = nil
-      rebaseRetry?.cancel()
-      rebaseRetry = nil
+    for note in openNotes.values {
+      if autosave(note) { note.dropPending() }
+      note.composer = nil
     }
-    composer = nil
     Self.windows.remove(self)
   }
 
@@ -324,14 +308,7 @@ enum VaultAction: String, Identifiable {
     action()
   }
   @Published var revision = UUID()
-  private(set) var editorRevision = UUID()
-  @Published var anchor: String?
-  @Published var inkJump: InkJump?
-  /// A to-do whose marker the editor should reveal once.
-  @Published var markerJump: Todo?
-  var newDrawing: String?
   var syncGeneration = UUID()
-  weak var liveSession: LiveSync?
   @Published var liveRevision = UUID()
   @Published var inkSyncRequest = UUID()
   static var pollingVaults = Set<String>()
@@ -489,22 +466,38 @@ enum VaultAction: String, Identifiable {
         let previous = indexedInstall
         let preferred = root == url && preferred == selection
           ? preferred.map { install?.follow($0, from: previous) ?? $0 } : preferred
+        let documents = Set(result.documents)
+        @MainActor func untouched(_ path: String) -> Bool {
+          guard !VaultIndex.isInk(path), let before = index.text[path], let after = result.text[path]
+          else { return false }
+          return openNotes[path]?.dirty != true && before.utf8.elementsEqual(after.utf8)
+            && !index.drafts.contains { $0.path == path } && !result.drafts.contains { $0.path == path }
+        }
         if root != url {
-          incomingNote = nil
-          renamedNote = nil
+          resetPanes()
           automaticSyncResults.removeAll()
           automaticSyncWarnings.removeAll()
           syncProgress = nil
           syncMessage = nil
           syncNeedsAttention = false
-          tabs = []
-          trail = NavigationTrail()
-          reference = nil
+          restoreTabs([], root: url, documents: documents, selected: nil)
         } else {
-          let documents = Set(result.documents)
           func follow(_ path: String) -> String { install?.follow(path, from: previous) ?? path }
+          if let preferred, preferred != selection.map(follow),
+            let owner = panes.first(where: { $0.selection.map(follow) == preferred })
+          {
+            focusPane(owner.id)
+          }
+          let conflicted = panes.contains { pane in
+            pane.id != focusedPane && pane.selection.flatMap { openNotes[$0]?.dirty } == true
+          }
+          updateOtherPanes(documents: documents, follow: follow, keep: untouched)
+          if conflicted, let copy = result.restored.first {
+            error = "Edits that conflicted with a changed note are in “" + copy + "”."
+          }
           trail.remap(follow, valid: documents)
-          tabs = tabs.map(follow).filter(documents.contains)
+          restoreTabs(
+            tabs.map(follow), root: url, documents: documents, selected: selection.map(follow))
           reference = reference.map(follow).flatMap { documents.contains($0) ? $0 : nil }
         }
         // A live update to another file should leave the native editor and undo stack intact.
@@ -518,22 +511,23 @@ enum VaultAction: String, Identifiable {
           revision = UUID()
           return
         }
-        let chosen = [preferred, result.restored.first, "Welcome.md", result.documents.first]
-          .compactMap { $0 }.first(where: result.documents.contains)
+        @MainActor func free(_ path: String) -> Bool { documents.contains(path) && !isShownElsewhere(path) }
+        var chosen = [preferred, result.restored.first].compactMap { $0 }.first(where: free)
+        if chosen == nil, isSplit {
+          chosen = tabs.first(where: free)
+          if chosen == nil {
+            dropFocusedPane()
+            chosen = selection
+          }
+        }
+        chosen = chosen ?? ["Welcome.md", result.documents.first].compactMap { $0 }.first(where: free)
         // Keep the open editor, with its undo history and scroll position, when
         // the reload leaves its note untouched (#125).
-        let keepEditor =
-          root == url && !dirty && chosen != nil && chosen == selection
-          && chosen.map { path in
-            guard !VaultIndex.isInk(path), let before = index.text[path], let after = result.text[path]
-            else { return false }
-            return before.utf8.elementsEqual(after.utf8)
-              && !index.drafts.contains { $0.path == path } && !result.drafts.contains { $0.path == path }
-          } == true
+        let keepEditor = root == url && chosen == selection && chosen.map(untouched) == true
         let keepDrawing = preserveDrawingContext && root == url && chosen == selection
           && chosen == preferred && chosen.map(VaultIndex.isInk) == true
         if !keepEditor {
-          editorRevision = UUID()
+          focused.editorRevision = UUID()
           // The new editor loads from disk, so there is nothing left to rebase.
           incomingNote = nil
         }
@@ -544,12 +538,12 @@ enum VaultAction: String, Identifiable {
         capture = CaptureSettings.load(url)
         if !keepDrawing {
           search = ""
-          inkJump = nil
+          focused.inkJump = nil
         }
         trail.reconcile(chosen)
         anchor = keepEditor ? nil : trail.current?.fragment
-        selection = chosen
-        newDrawing = editNewDrawing && selection == preferred ? preferred : nil
+        showFocused(chosen)
+        focused.newDrawing = editNewDrawing && selection == preferred ? preferred : nil
         revision = UUID()
         reservation?.release()
         await onOpened?()
@@ -576,27 +570,33 @@ enum VaultAction: String, Identifiable {
     let priorRevision = revision
     let generation = syncGeneration
     let before = selection
+    let shown = Set(openPaths)
     let prior = index
     let result = try await Task.detached(priority: .utility) {
       try VaultIndex(VaultDisk(root: vault), recoverDrafts: false, reusing: prior)
     }.value
-    guard canSync(vault), selection == before, generation == syncGeneration, revision == priorRevision,
+    guard canSync(vault), Set(openPaths) == shown, selection == before, generation == syncGeneration, revision == priorRevision,
       !VaultReservation.isHeld(account), install === Self.installs[account] else { return }
     let previous = indexedInstall
     func follow(_ path: String) -> String { install.follow(path, from: previous) }
     let documents = Set(result.documents)
+    updateOtherPanes(documents: documents, follow: follow)
     trail.remap(follow, valid: documents)
-    tabs = tabs.map(follow).filter(documents.contains)
+    restoreTabs(tabs.map(follow), root: vault, documents: documents, selected: before.map(follow))
     reference = reference.map(follow).flatMap { documents.contains($0) ? $0 : nil }
     index = result
     capture = CaptureSettings.load(vault)
     indexedInstall = install
     if let before {
       let path = follow(before)
-      selection = documents.contains(path) ? path : result.documents.first
+      if documents.contains(path) {
+        showFocused(path)
+      } else {
+        replaceMissingSelection(from: result.documents)
+      }
       // InkReader reloads on syncIndexRevision while retaining its viewport.
-    } else {
-      selection = result.documents.first
+    } else if !isSplit {
+      showFocused(result.documents.first)
     }
     trail.reconcile(selection)
     if before != selection { anchor = trail.current?.fragment }
@@ -680,13 +680,14 @@ enum VaultAction: String, Identifiable {
     let before = indexRevision
     let snapshot = index
     let selected = selection
+    let shown = Set(openPaths)
     let change = try await Task.detached(priority: .utility) {
       try snapshot.changes(in: disk)
     }.value
     func stillCurrent() -> Bool {
       !Self.pollingVaults.contains(account) && !VaultReservation.isHeld(account) && !needsSyncReload(account)
         && canSync(disk.root) && generation == syncGeneration && before == indexRevision
-        && selected == selection && composer?.liveComposing != true
+        && selected == selection && shown == Set(openPaths)
     }
     guard stillCurrent() else { return }
     switch change {
@@ -705,17 +706,18 @@ enum VaultAction: String, Identifiable {
       func storedPath(_ path: String) -> String? {
         documents.firstIndex(of: path).map { documents[$0] }
       }
+      updateOtherPanes(documents: documents, follow: { $0 })
       trail.remap({ storedPath($0) ?? $0 }, valid: documents)
-      tabs = tabs.compactMap(storedPath)
+      restoreTabs(tabs, root: disk.root, documents: documents, selected: selected)
       reference = reference.flatMap(storedPath)
       if let selected {
         if let stored = storedPath(selected) {
           if !stored.utf8.elementsEqual(selected.utf8) {
-            editorRevision = UUID()
-            selection = stored
+            focused.editorRevision = UUID()
+            showFocused(stored)
           }
         } else {
-          selection = result.documents.first
+          replaceMissingSelection(from: result.documents)
         }
       }
       trail.reconcile(selection)
@@ -778,7 +780,7 @@ enum VaultAction: String, Identifiable {
     moving plan: MovePlan? = nil, editNewDrawing: Bool = false,
     _ work: @escaping @Sendable (VaultDisk) throws -> String?
   ) {
-    newDrawing = nil
+    focused.newDrawing = nil
     guard let root, !locked, autosave() else { return }
     busy = true
     Task {
@@ -797,8 +799,12 @@ enum VaultAction: String, Identifiable {
           if let account {
             Self.publishMoves([plan.from: plan.to], account: account)
           } else {
-            trail.remap { $0 == plan.from ? plan.to : $0 }
-            tabs = tabs.map { $0 == plan.from ? plan.to : $0 }
+            for i in panes.indices {
+              panes[i].trail.remap { $0 == plan.from ? plan.to : $0 }
+              var seen = Set<String>()
+              panes[i].tabs = panes[i].tabs.map { $0 == plan.from ? plan.to : $0 }
+                .filter { seen.insert($0).inserted }
+            }
             if reference == plan.from { reference = plan.to }
           }
           WorkspaceSettings.moved(plan, root: root)
@@ -831,7 +837,7 @@ struct Workspace: View {
     #endif
   }
   var body: some View {
-    NavigationSplitView {
+    NavigationSplitView(columnVisibility: $library.columns) {
       ScrollViewReader { proxy in
         List(selection: Binding(get: { library.selection }, set: { library.select($0) })) {
           if library.search.isEmpty {
@@ -933,7 +939,9 @@ struct Workspace: View {
         }
       #endif
     } detail: {
-      if let root = library.root, let path = library.selection, library.index.documents.contains(path) {
+      if let root = library.root, let path = library.selection ?? (library.isSplit ? "" : nil),
+        library.isSplit || library.index.documents.contains(path)
+      {
         NotePanes(library: library, root: root, path: path).environmentObject(sidebarInset)
           #if os(iOS)
             .toolbar {
@@ -976,6 +984,8 @@ struct Workspace: View {
         Button("Previous tab") { library.navigationShortcut { library.cycleTab(-1) } }
           .keyboardShortcut(
             "[", modifiers: [.command, .shift])
+        Button("Focus other pane") { library.navigationShortcut { library.focusOtherPane() } }
+          .keyboardShortcut("\\", modifiers: [.command, .option])
         Button("Quick switcher") { library.navigationShortcut { library.action = .quick } }
           .keyboardShortcut("o")
         Button("Open today’s note") { library.navigationShortcut { library.openToday() } }
@@ -1042,8 +1052,9 @@ struct Workspace: View {
         ReadingView(library: library, path: path)
       } else if action == .tags || action == .mentions {
         BrowseNotes(library: library, mentions: action == .mentions)
-      } else if action == .quick || action == .reference {
-        QuickSwitcher(library: library, reference: action == .reference)
+      } else if action == .quick || action == .reference || action == .split {
+        QuickSwitcher(
+          library: library, reference: action == .reference, split: action == .split)
       } else if action == .capture {
         CaptureSheet(library: library, settings: library.capture)
       } else if action == .settings {

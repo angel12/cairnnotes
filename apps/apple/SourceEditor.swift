@@ -145,6 +145,10 @@ import SwiftUI
         self.session = session
       }
 
+      // AppKit otherwise shares the window's undo stack across both editors.
+      private let history = UndoManager()
+      func undoManager(for view: NSTextView) -> UndoManager? { history }
+
       private weak var observedUndo: UndoManager?
       private func observeUndo(_ manager: UndoManager?) {
         guard manager !== observedUndo else { return }

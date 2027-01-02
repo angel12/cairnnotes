@@ -4,6 +4,8 @@ This file lists changes that matter to people who run or build Cairn. The server
 
 ## Unreleased
 
+- Pin and reorder tabs, edit two notes side by side or stacked, and save the split in a named workspace.
+
 - Formatted mode continues lists on Return, offers block commands when you type `/` and previews nearby images, tables and callouts. Indent and Outdent are available in Commands and the mobile toolbar settings.
 
 - Theme, keyboard shortcuts and the mobile editing toolbar moved from Bookmarks and workspaces to **Settings** in Vault options (⌘, on Mac).

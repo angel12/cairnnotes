@@ -92,7 +92,7 @@ extension Library {
 
   /// Apply one edit planned from the item's source. Throws without writing if the note changed.
   private func change(_ todo: Todo, _ edit: TaskEdit) throws {
-    guard installingRename != todo.path, incomingNote?.path != todo.path else {
+    guard !isReceivingSync(todo.path) else {
       // The editor refreshes only once this sheet is closed.
       throw VaultIssue("Sync is updating “" + todo.path + "”. Close To-dos, then try again.")
     }
@@ -132,7 +132,7 @@ extension Library {
     let data = try file.read()
     guard let current = String(data: data, encoding: .utf8) else { throw NoteError.invalidText }
     guard current.utf8.elementsEqual(body.utf8) else {
-      if path == selection {
+      if isOpen(path) {
         // The editor still holds the older text, and may be waiting for a sync refresh.
         throw VaultIssue("“" + path + "” changed on disk. Close To-dos and refresh the vault.")
       }
@@ -141,7 +141,7 @@ extension Library {
       throw stale
     }
     let updated = (body as NSString).replacingCharacters(in: edit.range, with: edit.text)
-    if path == selection, let composer {
+    if isOpen(path), let composer = openNotes[path]?.composer {
       // Edit through the open editor to keep its undo history and live session.
       guard composer.liveText.utf8.elementsEqual(body.utf8) else { throw stale }
       composer.apply(edit)

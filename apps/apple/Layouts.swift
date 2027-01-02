@@ -7,6 +7,12 @@ struct SavedLayout: Codable, Equatable {
   var reference: String?
   let query: String
   var history: NavigationTrail?
+  // Optional, so layouts saved before editable splits still decode. The fields above
+  // describe the focused pane, which is all that an earlier version restores.
+  var panes: [SavedPane]?
+  var focused: Int?
+  var stacked: Bool?
+  var sidebar: Bool?
 
   func available(in paths: [String]) -> Self {
     let valid = Set(paths)
@@ -16,13 +22,93 @@ struct SavedLayout: Codable, Equatable {
     copy.selection = selection.flatMap { valid.contains($0) ? $0 : nil } ?? copy.tabs.first
     copy.history?.reconcile(copy.selection)
     copy.reference = reference.flatMap { valid.contains($0) ? $0 : nil }
+    if let panes {
+      // A note is edited in one pane only, and a pane without notes is dropped.
+      let reserved = Set(panes.prefix(2).compactMap(\.selection))
+      var shown = Set<String>()
+      var kept: [(Int, SavedPane)] = []
+      for (i, saved) in panes.prefix(2).enumerated() {
+        var pane = saved
+        pane.tabs = Array(saved.tabs.filter(valid.contains).prefix(8))
+        let candidates = [saved.selection].compactMap { $0 } + pane.tabs.filter { !reserved.contains($0) }
+        guard let free = candidates.first(where: { valid.contains($0) && !shown.contains($0) })
+        else { continue }
+        shown.insert(free)
+        pane.selection = free
+        pane.history?.remap({ $0 }, valid: valid)
+        pane.history?.reconcile(free)
+        kept.append((i, pane))
+      }
+      copy.panes = kept.count > 1 ? kept.map(\.1) : nil
+      copy.focused = kept.firstIndex { $0.0 == focused } ?? 0
+      if kept.count == 1 {
+        copy.tabs = kept[0].1.tabs
+        copy.selection = kept[0].1.selection
+        copy.history = kept[0].1.history
+      }
+    }
     return copy
+  }
+}
+
+struct SavedPane: Codable, Equatable {
+  var tabs: [String]
+  var selection: String?
+  var history: NavigationTrail?
+}
+
+extension Library {
+  func layout(named name: String) -> SavedLayout {
+    var layout = SavedLayout(
+      name: name, tabs: tabs, selection: selection, reference: reference, query: search,
+      history: trail)
+    if isSplit {
+      layout.panes = panes.map {
+        SavedPane(tabs: $0.tabs, selection: $0.selection, history: $0.trail)
+      }
+      layout.focused = panes.firstIndex { $0.id == focusedPane }
+      layout.stacked = stacked
+    }
+    // On iOS .automatic can compare equal to .detailOnly. Save the effective visibility.
+    layout.sidebar = columns != .detailOnly
+    return layout
+  }
+
+  /// Replace the window's panes. Nothing changes unless every open edit is safe first.
+  @discardableResult
+  func restore(_ layout: SavedLayout, root: URL) -> Bool {
+    guard !locked, autosave() else { return false }
+    let next = layout.available(in: index.documents)
+    let saved =
+      next.panes ?? [SavedPane(tabs: next.tabs, selection: next.selection, history: next.history)]
+    var restored: [NotePane] = []
+    for (i, item) in saved.enumerated() {
+      // Reusing a pane keeps the editor of a note that stays where it was.
+      var pane = panes.indices.contains(i) ? panes[i] : NotePane()
+      // Opening a drawing normally points Back at the previous selection.
+      // Only the restored workspace can supply that context here.
+      pane.show(nil, pins: 0)
+      pane.trail = NavigationTrail()
+      pane.tabs = item.tabs
+      pane.open(item.selection, fragment: item.history?.current?.fragment, pins: pinnedTabs.count)
+      if let history = item.history, history.current?.path == item.selection { pane.trail = history }
+      restored.append(pane)
+    }
+    let focus = next.panes == nil ? 0 : next.focused ?? 0
+    commit(restored, focus: restored[restored.indices.contains(focus) ? focus : 0].id)
+    restoreTabs(tabs, root: root, documents: Set(index.documents), selected: selection)
+    reference = isSplit ? nil : next.reference
+    if let stacked = next.stacked { self.stacked = stacked }
+    if let sidebar = next.sidebar { columns = sidebar ? .all : .detailOnly }
+    search = next.query
+    return true
   }
 }
 
 struct WorkspaceSettings: Codable {
   var locations: [Visit]?
   var bookmarks = [String]()
+  var pinnedTabs: [String]?
   var layouts = [SavedLayout]()
   var searches = [String]()
   // Optional, so settings saved before to-dos existed still decode.
@@ -76,6 +162,7 @@ struct WorkspaceSettings: Codable {
       return paths.map { moves[$0] ?? $0 }.filter { seen.insert($0).inserted }
     }
     bookmarks = remap(bookmarks)
+    pinnedTabs = pinnedTabs.map(remap)
     locations = locations?.map { Visit(path: moves[$0.path] ?? $0.path, fragment: $0.fragment) }
     if let notes = todos?.notes { todos?.notes = remap(notes) }
     for i in layouts.indices {
@@ -83,6 +170,13 @@ struct WorkspaceSettings: Codable {
       layouts[i].tabs = remap(layouts[i].tabs)
       layouts[i].selection = layouts[i].selection.map { moves[$0] ?? $0 }
       layouts[i].reference = layouts[i].reference.map { moves[$0] ?? $0 }
+      layouts[i].panes = layouts[i].panes?.map { pane in
+        var pane = pane
+        pane.tabs = remap(pane.tabs)
+        pane.selection = pane.selection.map { moves[$0] ?? $0 }
+        pane.history?.remap { moves[$0] ?? $0 }
+        return pane
+      }
     }
   }
   static func decode(_ data: Data) -> Self {
@@ -93,9 +187,11 @@ struct WorkspaceSettings: Codable {
 struct LayoutsView: View {
   @ObservedObject var library: Library
   @AppStorage private var data: Data
+  let root: URL
   @State private var name = ""
   init(library: Library, root: URL) {
     self.library = library
+    self.root = root
     _data = AppStorage(wrappedValue: Data(), WorkspaceSettings.key(root))
   }
   private var settings: WorkspaceSettings { WorkspaceSettings.decode(data) }
@@ -170,11 +266,12 @@ struct LayoutsView: View {
           )
         }
         Section("Workspaces") {
+          if let path = library.selection {
+            PinTabButton(library: library, path: path)
+          }
           TextField("Workspace name", text: $name)
-          Button("Save tabs, reference and search") {
-            let layout = SavedLayout(
-              name: name, tabs: library.tabs, selection: library.selection,
-              reference: library.reference, query: library.search, history: library.trail)
+          Button("Save panes, tabs and search") {
+            let layout = library.layout(named: name)
             update { $0.layouts.append(layout) }
             name = ""
           }.disabled(
@@ -183,17 +280,7 @@ struct LayoutsView: View {
           ForEach(settings.layouts, id: \.name) { layout in
             HStack {
               Button(layout.name) {
-                guard !library.locked else { return }
-                let next = layout.available(in: library.index.documents)
-                let history = next.history
-                guard library.select(next.selection, fragment: history?.current?.fragment) else {
-                  return
-                }
-                if let history, history.current?.path == next.selection { library.trail = history }
-                library.tabs = next.tabs
-                library.reference = next.reference
-                library.search = next.query
-                library.action = nil
+                if library.restore(layout, root: root) { library.action = nil }
               }
               Spacer()
               remove { update { $0.layouts.removeAll { $0.name == layout.name } } }

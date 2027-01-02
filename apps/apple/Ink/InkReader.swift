@@ -82,7 +82,7 @@ struct InkReader: View {
   private var previewID: String {
     guard !reference, !protected, !showingDraft, !joining, original != nil, session == nil,
       loadedRevision == library.syncIndexRevision, scene == .active, library.action == nil,
-      library.selection == path, library.root == root
+      library.isOpen(path), library.root == root
     else { return "" }
     return library.liveRevision.uuidString + library.syncIndexRevision.uuidString + path
   }
@@ -165,13 +165,13 @@ struct InkReader: View {
     else { return }
     do {
       let shared = try await InkTogether.join(root: root, path: path, entry: entry) {
-        guard library.selection == path, library.root == root,
+        guard library.isOpen(path), library.root == root,
           session == nil, !protected else { throw CancellationError() }
         guard try Self.readyToJoin(joinPhase) else { return nil }
         if let issue, original == nil { throw VaultIssue(issue) }
         return loadedRevision == library.syncIndexRevision ? original : nil
       }
-      guard !Task.isCancelled, library.selection == path, library.root == root,
+      guard !Task.isCancelled, library.isOpen(path), library.root == root,
         shared.generation == SavedPair.generation, joinPhase == .active, session == nil, !protected
       else { return }
       guard !library.locked else { throw InkTogether.JoinError.vaultBusy }
@@ -209,7 +209,7 @@ struct InkReader: View {
 
   private func startEditing(together: InkTogether? = nil) {
     guard !protected || draft != nil, let document, let original, !reference,
-      library.selection == path,
+      library.isOpen(path),
       // Several windows can keep drafts. Resume only the one on screen.
       draft.map({ $0.body.utf8.elementsEqual(original) }) ?? true
     else { return }
@@ -221,14 +221,15 @@ struct InkReader: View {
         disk: VaultDisk(root: root), path: path, bytes: original, document: document,
         index: location.page, draft: draft, together: together)
       try editing.adoptDraft()
+      library.focusNote(path)
       library.noteSheetOpen = true
-      library.dirty = true
+      library.setDirty(true, for: path)
       session = editing
       if together == nil { session?.sharePreview() }
     } catch { library.error = error.localizedDescription }
   }
   private func closed() {
-    library.dirty = false
+    library.setDirty(false, for: path)
     library.noteSheetOpen = false
     defer {
       nextPath = nil
@@ -257,7 +258,7 @@ struct InkReader: View {
     }.tint(.cairn)
   }
 
-  private var jump: InkJump? { reference ? nil : library.inkJump }
+  private var jump: InkJump? { reference ? nil : library.pane(showing: path)?.inkJump }
 
   var body: some View {
     VStack(spacing: 0) {
@@ -265,7 +266,7 @@ struct InkReader: View {
         HStack {
           if let source = jump?.source {
             Button {
-              library.navigate(source)
+              library.navigate(source, from: path)
             } label: {
               Label("Back", systemImage: "chevron.left")
             }.help(source)
@@ -280,7 +281,7 @@ struct InkReader: View {
           let backlinks = library.index.backlinks(path)
           Menu {
             ForEach(backlinks, id: \.self) { source in
-              Button(source) { library.navigate(source) }
+              Button(source) { library.navigate(source, from: path) }
             }
           } label: {
             Label("Backlinks (\(backlinks.count))", systemImage: "link")
@@ -321,7 +322,10 @@ struct InkReader: View {
             }.disabled(preparing)
             Button("Recognize handwriting…", systemImage: "text.viewfinder") { recognize = true }
               .disabled(showingDraft)
-            Button("Rename or move…", systemImage: "folder") { library.action = .move }.disabled(
+            Button("Rename or move…", systemImage: "folder") {
+              library.focusNote(path)
+              library.action = .move
+            }.disabled(
               protected)
             Button("Move to Trash", systemImage: "trash", role: .destructive) {
               confirmTrash = true
@@ -337,6 +341,7 @@ struct InkReader: View {
               guard let original else { return }
               do {
                 try SavedPair.requireInkAccess(root, path: path)
+                library.focusNote(path)
                 library.perform { [path] disk in
                   try disk.trash(path, expecting: original)
                   return nil
@@ -530,8 +535,8 @@ struct InkReader: View {
         issue = nil
         displayRevision = UUID()
         loadedRevision = revision
-        if !reference, library.newDrawing == path {
-          library.newDrawing = nil
+        if !reference, library.pane(showing: path)?.newDrawing == path {
+          library.updatePane(showing: path) { $0.newDrawing = nil }
           startEditing()
         }
       } catch is CancellationError {} catch {
@@ -717,7 +722,7 @@ private struct InkPageView<Pages: View>: View {
                 \.openURL,
                 OpenURLAction { url in
                   guard let target = line?.drawings[url] else { return .discarded }
-                  library.navigate(target.path, fragment: target.fragment)
+                  library.navigate(target.path, fragment: target.fragment, from: path)
                   return .handled
                 }
               ).font(.system(size: box.fontSize * scale))

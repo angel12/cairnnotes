@@ -15,6 +15,11 @@ enum NoteCommand: String, CaseIterable {
   case split = "Open reference pane"
   case swap = "Swap panes"
   case close = "Close reference pane"
+  case beside = "Split side by side"
+  case below = "Split stacked"
+  case otherPane = "Focus other pane"
+  case movePane = "Move tab to other pane"
+  case closePane = "Close this pane"
   case source = "Switch to Source"
   case formatted = "Switch to Formatted"
   case save = "Save note"
@@ -41,6 +46,7 @@ enum NoteCommand: String, CaseIterable {
     case .italic: "⌘I"
     case .properties: "⇧⌘P"
     case .split: "⌘\\"
+    case .otherPane: "⌥⌘\\"
     #if os(macOS)
       case .preferences: "⌘,"
     #endif

@@ -79,6 +79,10 @@ Keep the [production readiness checks](phase-8e.md#remaining-device-checks) open
 
 [Apple editor changes](phase-10b.md) add list continuation, indentation, slash commands and contextual previews for images, tables and callouts. Keep physical keyboard, input method, accessibility and compact screen checks open until verified on devices.
 
+## Phase 10C · Workspace and navigation
+
+[Apple workspaces](phase-10c.md) support pinned tabs, reordering, two editable panes with independent history and saved layouts. Physical keyboard, touch, VoiceOver and iPad window resizing still need hands-on checks.
+
 ## Original engineering baseline
 
 1. Create a synthetic vault with duplicate basenames, mixed link styles, relative URLs, nested tags, YAML comments, unknown plugin syntax, Unicode filenames, CRLF, a Canvas, a Base and binary attachments. Record hashes and expected link destinations in a test directory outside the vault.

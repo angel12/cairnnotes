@@ -122,6 +122,70 @@ final class NavigationTests: XCTestCase {
     XCTAssertThrowsError(try disk.file("New.md").read())
   }
 
+  @MainActor func testPinnedTabsSurviveEvictionAndLayoutChanges() throws {
+    let disk = try temporaryVault()
+    let key = WorkspaceSettings.key(disk.root)
+    defer { UserDefaults.standard.removeObject(forKey: key) }
+    let library = Library()
+    library.root = disk.root
+    let names = (0..<10).map { "\($0).md" }
+    for path in names { library.index.addNote(path, body: "") }
+    for path in names.prefix(8) { library.navigate(path) }
+    library.togglePin("1.md")
+    library.togglePin("2.md")
+    library.moveTab("2.md", by: -1)
+    library.closeTab("2.md")
+    XCTAssertEqual(library.pinnedTabs, ["2.md", "1.md"])
+    XCTAssertFalse(library.canMoveTab("1.md", by: 1))
+    library.navigate("8.md")
+    XCTAssertFalse(library.tabs.contains("0.md"))
+    library.moveTab("8.md", by: -1)
+    XCTAssertEqual(library.tabs.last, "7.md")
+    XCTAssertEqual(library.selection, "8.md")
+    library.restoreTabs(names, root: disk.root, documents: Set(names), selected: "8.md")
+    XCTAssertEqual(library.tabs.count, 8)
+    XCTAssertEqual(Set(library.tabs).count, 8)
+    XCTAssertTrue(library.tabs.contains("8.md"))
+    for path in library.tabs { if !library.pinnedTabs.contains(path) { library.togglePin(path) } }
+    XCTAssertEqual(library.pinnedTabs.count, 7)
+    library.navigate("9.md")
+    XCTAssertEqual(library.tabs, library.pinnedTabs + ["9.md"])
+  }
+
+  @MainActor func testPinsFollowMovesAndRejectStaleWindowWrites() throws {
+    let disk = try temporaryVault()
+    let defaults = UserDefaults.standard
+    let key = WorkspaceSettings.key(disk.root)
+    defer { defaults.removeObject(forKey: key) }
+    let old = WorkspaceSettings(bookmarks: ["A.md"], searches: ["tag:work"])
+    defaults.set(try JSONEncoder().encode(old), forKey: key)
+    let first = Library()
+    let other = Library()
+    for window in [first, other] {
+      window.root = disk.root
+      for path in ["A.md", "B.md"] {
+        window.index.addNote(path, body: "")
+        window.navigate(path)
+      }
+    }
+    first.togglePin("A.md")
+    other.togglePin("B.md")
+    XCTAssertNotNil(other.error)
+    XCTAssertEqual(other.pinnedTabs, ["A.md"])
+    WorkspaceSettings.moved(["A.md": "New.md"], root: disk.root)
+    other.restoreTabs(["B.md"], root: disk.root, documents: ["B.md"], selected: "B.md")
+    other.togglePin("B.md")
+    first.restoreTabs([], root: disk.root, documents: ["New.md", "B.md"], selected: nil)
+    XCTAssertEqual(first.tabs, ["B.md", "New.md"])
+    let settings = WorkspaceSettings.decode(try XCTUnwrap(defaults.data(forKey: key)))
+    XCTAssertEqual(settings.bookmarks, ["New.md"])
+    XCTAssertEqual(settings.searches, ["tag:work"])
+    let damaged = Data("invalid".utf8)
+    defaults.set(damaged, forKey: key)
+    first.togglePin("B.md")
+    XCTAssertEqual(defaults.data(forKey: key), damaged)
+  }
+
   @MainActor func testHistoryAndNamedLayoutRecovery() throws {
     let library = Library()
     for name in ["A.md", "B.md", "C.md"] { library.index.addNote(name, body: "") }

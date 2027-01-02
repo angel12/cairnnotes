@@ -55,6 +55,7 @@ extension VaultIndex {
 struct QuickSwitcher: View {
   @ObservedObject var library: Library
   let reference: Bool
+  var split = false
   @State private var query = ""
   @State private var proposed: String?
   @State private var position = 0
@@ -62,7 +63,13 @@ struct QuickSwitcher: View {
 
   private func choose(_ path: String) {
     library.action = nil
-    if reference { library.reference = path } else { library.navigate(path) }
+    if reference {
+      library.reference = path
+    } else if split {
+      library.openBeside(path)
+    } else {
+      library.navigate(path)
+    }
   }
 
   var body: some View {
@@ -84,7 +91,7 @@ struct QuickSwitcher: View {
               return .handled
             }
         }.padding()
-        if !reference, results.isEmpty, let path = library.index.quickCreation(query) {
+        if !reference, !split, results.isEmpty, let path = library.index.quickCreation(query) {
           Button("Create " + path, systemImage: "plus") { proposed = path }.padding(.bottom)
         }
         if let error = library.error { Text(error).foregroundStyle(.red) }
@@ -126,7 +133,7 @@ struct QuickSwitcher: View {
           .onChange(of: position) { _, i in proxy.scrollTo(i) }
         }
       }
-      .navigationTitle(reference ? "Choose reference" : "Quick switcher")
+      .navigationTitle(reference ? "Choose reference" : split ? "Open in split" : "Quick switcher")
       .toolbar {
         ToolbarItem(placement: .cancellationAction) { Button("Cancel") { library.action = nil } }
       }

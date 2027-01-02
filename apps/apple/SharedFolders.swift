@@ -117,6 +117,25 @@ struct MembersView: View {
   }
 }
 
+/// What one automatic install does to a note that is open in a pane.
+@MainActor private final class InstallingNote {
+  let path: String
+  let name: String
+  let note: OpenNote
+  let previous: (path: String, before: Data, after: Data)?
+  var staged: Data?
+  var destination: String?
+  var holding = false
+  init(
+    path: String, name: String, note: OpenNote, previous: (path: String, before: Data, after: Data)?
+  ) {
+    self.path = path
+    self.name = name
+    self.note = note
+    self.previous = previous
+  }
+}
+
 extension Library {
   func publishSyncStatus(_ fallback: String?, paused: Bool = false) {
     var issues = automaticSyncWarnings.values.sorted()
@@ -246,70 +265,76 @@ extension Library {
             syncProgress = (Double(index) + 0.5) / Double(entries.count)
             syncMessage = Self.progressMessage(
               "Syncing " + label + " · \(preview.plan.changes.count) changes", syncProgress)
-            let selectionAtPreview = selection
+            // The focused note is compared before any other write, so a racing save can
+            // defer the whole install. Another open note holds its saves meanwhile.
+            let shown = Set(openPaths)
             let prefix = entry.folder.isEmpty ? "" : entry.folder + "/"
-            let openPath = selectionAtPreview.flatMap {
-              $0.hasPrefix(prefix) ? String($0.dropFirst(prefix.count)) : nil
-            }
-            let previousIncoming = incomingNote
-            var stagedIncoming: Data?
-            var rename: (from: String, to: String)?
-            defer {
-              if let rename, installingRename == rename.from {
-                installingRename = nil
-                if root == vault && selection == rename.from && dirty { autosave() }
-              }
+            let opened = openPaths.filter { $0.hasPrefix(prefix) }.map {
+              InstallingNote(
+                path: $0, name: String($0.dropFirst(prefix.count)), note: note($0),
+                previous: note($0).incoming)
             }
             var installed = false
             defer {
-              // A failed install may still have written the open note. Only forget
-              // the update if its old bytes are on disk.
-              if !installed, let stagedIncoming, root == vault, let incoming = incomingNote,
-                incoming.after == stagedIncoming, let name = openPath,
-                let bytes = try? VaultDisk(root: vault).file(incoming.path).read(),
-                bytes == preview.plan.local[name] {
-                incomingNote = previousIncoming
+              for item in opened {
+                // A failed install may still have written the open note. Only forget
+                // the update if its old bytes are on disk.
+                if !installed, let staged = item.staged, root == vault,
+                  let incoming = item.note.incoming, incoming.after == staged,
+                  let bytes = try? VaultDisk(root: vault).file(incoming.path).read(),
+                  bytes == preview.plan.local[item.name]
+                {
+                  item.note.incoming = item.previous
+                }
+                if item.holding {
+                  item.note.installing = false
+                  if root == vault, isOpen(item.path), item.note.dirty { autosave(item.note) }
+                }
               }
             }
             let reservation = VaultReservation(account)
             defer { reservation.release() }
             let result = try await client.apply(
-              preview.plan, openPath: openPath, reservation: reservation,
+              preview.plan, openPath: opened.first?.name, reservation: reservation,
               beforeFinish: {
                 Self.saveSyncedPaths(vault, folder: entry.folder, preview: preview, applied: preview.plan)
               }
             ) {
-              guard allowed(), self.canSync(vault), self.selection == selectionAtPreview, self.revision == current,
-                self.syncGeneration == generation, SavedPair.generation == snapshot
+              guard allowed(), self.canSync(vault), Set(self.openPaths) == shown,
+                self.revision == current, self.syncGeneration == generation,
+                SavedPair.generation == snapshot
               else { return false }
-              if let path = selectionAtPreview, let name = openPath {
-                let destination = preview.moves[name] ?? name
-                if destination != name {
-                  rename = (path, prefix + destination)
-                  self.installingRename = path
+              for (i, item) in opened.enumerated() {
+                let destination = preview.moves[item.name] ?? item.name
+                if destination != item.name { item.destination = prefix + destination }
+                let after = preview.plan.result.first { $0.path == destination }?.bytes
+                let before = preview.plan.local[item.name]
+                if item.destination != nil || (i > 0 && before != after) {
+                  item.holding = true
+                  item.note.installing = true
                 }
-                if let before = preview.plan.local[name],
-                  let after = preview.plan.result.first(where: { $0.path == destination })?.bytes,
-                  before != after {
-                  let prior = self.incomingNote
-                  let original = prior?.path == path && prior?.after == before ? prior?.before : nil
-                  self.incomingNote = (path, original ?? before, after)
-                  stagedIncoming = after
+                if let before, let after, before != after {
+                  let prior = item.note.incoming
+                  let original =
+                    prior?.path == item.path && prior?.after == before ? prior?.before : nil
+                  item.note.incoming = (item.path, original ?? before, after)
+                  item.staged = after
                 }
               }
               return true
             }
             installed = true
-            if result == .deferred, let stagedIncoming, incomingNote?.after == stagedIncoming,
-              root == vault, selection == selectionAtPreview {
-              incomingNote = previousIncoming
+            if result == .deferred, root == vault {
+              for item in opened where item.staged != nil && item.note.incoming?.after == item.staged {
+                item.note.incoming = item.previous
+              }
             }
             // Finder renames may already be on disk when we publish them.
             let refresh = result == .installed || (result == .noLocalWrites && !preview.moves.isEmpty)
             if refresh {
               if result == .noLocalWrites { await reservation.acquire() }
-              if let rename, root == vault, selection == rename.from {
-                renamedNote = rename
+              for item in opened where root == vault && isOpen(item.path) {
+                if let destination = item.destination { item.note.renamedTo = destination }
               }
               didInstallSync(vault, folder: entry.folder, preview: preview, applied: preview.plan)
             }
@@ -331,13 +356,15 @@ extension Library {
               automaticSyncResults[entry.folder] = "Awaiting sync"
               awaitingSync = true
             }
-            let session = liveSession
+            let sessions = openNotes.values.compactMap { $0.liveSession }
             liveRevision = UUID()
-            if let session, let snapshot = await client.operation(for: preview.plan.target) {
+            if !sessions.isEmpty, let snapshot = await client.operation(for: preview.plan.target) {
               Task {
-                try? await session.retireIfCovered(
-                  by: preview.plan, share: entry.pair.share,
-                  snapshot: snapshot)
+                for session in sessions {
+                  try? await session.retireIfCovered(
+                    by: preview.plan, share: entry.pair.share,
+                    snapshot: snapshot)
+                }
               }
             }
             if refresh, !once {
@@ -369,6 +396,7 @@ extension Library {
   func canSync(_ vault: URL, now: ContinuousClock.Instant = .now) -> Bool {
     now >= resumeLiveSyncAt && !Task.isCancelled && root == vault && !locked && !dirty
       && !noteSheetOpen && action == nil
+      && !openNotes.values.contains { $0.composer?.liveComposing == true }
       && index.drafts.isEmpty && error == nil && index.draftsUnchanged(in: vault)
   }
 }
