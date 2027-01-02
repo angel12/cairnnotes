@@ -52,16 +52,30 @@ extension Library {
     let stack = forward ? \NavigationTrail.forward : \NavigationTrail.back
     let opposite = forward ? \NavigationTrail.back : \NavigationTrail.forward
     let documents = Set(index.documents)
+    // Notes in the other pane stay there. Keep their visits in order without going to them.
+    var passed: [Visit] = []
     while let visit = next[keyPath: stack].popLast() {
       guard documents.contains(visit.path), visit != next.current else { continue }
+      if isShownElsewhere(visit.path) {
+        passed.append(visit)
+        continue
+      }
       if let current = next.current { next[keyPath: opposite].append(current) }
+      next[keyPath: opposite] += passed
       guard select(visit.path, fragment: visit.fragment) else { return }
       next.current = visit
       trail = next
       search = ""
       return
     }
+    next[keyPath: stack] += passed.reversed()
     trail = next
+  }
+
+  func canTravel(forward: Bool, in pane: NotePane) -> Bool {
+    (forward ? pane.trail.forward : pane.trail.back).contains {
+      !isShownElsewhere($0.path, than: pane.id)
+    }
   }
 }
 

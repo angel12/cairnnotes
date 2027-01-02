@@ -95,6 +95,7 @@ struct NoteView: View {
   @State private var hasTables = false
   @State private var composition: NoteComposition?
   @State private var confirmTrash = false
+  @State private var presentsSheet = false
   @State private var links: [NoteLink] = []
   @State private var previewImage: String?
   @State private var pdf: PDFLocation?
@@ -138,8 +139,8 @@ struct NoteView: View {
     url.deletingLastPathComponent().deletingLastPathComponent().appending(path: "Welcome.yrs")
   }
 
-  private var title: String { (url.lastPathComponent as NSString).deletingPathExtension }
-  private var folder: String { (path as NSString).deletingLastPathComponent }
+  /// This note's pane receives the window's commands.
+  private var focused: Bool { library.selection == path }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
@@ -198,30 +199,33 @@ struct NoteView: View {
     } message: {
       Text(recorder.issue ?? "")
     }
-    .navigationTitle(title)
-    .navigationSubtitleOnMac(folder.isEmpty ? (library.root?.lastPathComponent ?? "") : folder)
-    .navigationBarBackButtonHiddenOnMobile(library.locked)
     .toolbar {
-      ToolbarItem(placement: .primaryAction) { linksMenu }
-      ToolbarItem(placement: .primaryAction) {
-        SteadyMenu(state: noteMenuState) { noteMenu }.equatable()
+      // Two panes share the window's toolbar and shortcuts. They act on the focused one.
+      if focused {
+        ToolbarItem(placement: .primaryAction) { linksMenu }
+        ToolbarItem(placement: .primaryAction) {
+          SteadyMenu(state: noteMenuState) { noteMenu }.equatable()
+        }
       }
     }
     #if os(iOS)
       // Menu items only register shortcuts while open on iPad; keep ⌘S live.
       .background {
-        Button("Save", action: save).keyboardShortcut("s").disabled(
-          !dirty || busy || library.noteSheetOpen || library.action != nil
-        )
-        .frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
+        if focused {
+          Button("Save", action: save).keyboardShortcut("s").disabled(
+            !dirty || busy || library.noteSheetOpen || library.action != nil
+          )
+          .frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
+        }
       }
     #endif
-    .background { shortcuts }
+    .background { if focused { shortcuts } }
     .onChange(
       of: showingOutline || showingCommands || properties != nil || tableSheet != nil
         || linkRequest != nil || previewImage != nil || pdf != nil || pickingAttachment
         || composition != nil || confirmTrash || dating != nil
     ) { _, presented in
+      presentsSheet = presented
       library.noteSheetOpen = presented
     }
     .sheet(
@@ -334,9 +338,10 @@ struct NoteView: View {
       if original == nil { read() }
       recorder.observe(disk, path: path)
       editor.noteURL = url
-      library.composer = editor
+      library.note(path).composer = editor
       editor.view.pasteImage = paste
       editor.view.activate = activate
+      editor.view.onFocus = { library.focusNote(path) }
     }
     .onChange(of: library.syncIndexRevision) { pendingIndexRevision = library.syncIndexRevision }
     .task(id: pendingIndexRevision) {
@@ -344,12 +349,12 @@ struct NoteView: View {
       while editor.liveComposing {
         do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
       }
-      guard !Task.isCancelled, library.selection == path, !dirty, let text = library.index.text[path],
+      guard !Task.isCancelled, library.isOpen(path), !dirty, let text = library.index.text[path],
         let original, original != Data(text.utf8),
         editor.applyLiveText(text)
       else { return }
       self.original = Data(text.utf8)
-      if library.incomingNote?.path == path { library.incomingNote = nil }
+      library.openNotes[path]?.incoming = nil
       footnoteReturn = nil
       bodyText = text
       links = library.index.links[path] ?? []
@@ -357,35 +362,37 @@ struct NoteView: View {
     }
     .onChange(of: scenePhase) { _, phase in if phase != .active { flushAutosave() } }
     .onDisappear {
+      // The other pane may be recording or showing a sheet of its own.
+      if recorder.active { library.recording = false }
       recorder.close()
-      library.recording = false
-      library.noteSheetOpen = false
+      if presentsSheet { library.noteSheetOpen = false }
       flushAutosave()
-      if library.composer === editor { library.composer = nil }
+      if let note = library.openNotes[path], note.composer === editor { note.composer = nil }
       editor.noteURL = nil
       editor.view.pasteImage = nil
       editor.view.activate = nil
+      editor.view.onFocus = nil
     }
-    .onChange(of: library.anchor, initial: true) { _, fragment in
+    .onChange(of: library.pane(showing: path)?.anchor, initial: true) { _, fragment in
       if let fragment {
         DispatchQueue.main.async {
-          guard library.selection == path, library.anchor == fragment else { return }
+          guard library.pane(showing: path)?.anchor == fragment else { return }
           editor.reveal(fragment, in: bodyText)
-          library.anchor = nil
+          library.updatePane(showing: path) { $0.anchor = nil }
         }
       }
     }
-    .onChange(of: library.markerJump, initial: true) { _, todo in
+    .onChange(of: library.pane(showing: path)?.markerJump, initial: true) { _, todo in
       if let todo {
         DispatchQueue.main.async {
-          guard library.selection == path, library.markerJump == todo else { return }
+          guard library.pane(showing: path)?.markerJump == todo else { return }
           // Offsets only fit the text they were read from.
           if editor.liveText.utf8.elementsEqual(todo.source.utf8),
             let marker = Int(exactly: todo.task.marker)
           {
             editor.reveal(NSRange(location: marker, length: 0))
           }
-          library.markerJump = nil
+          library.updatePane(showing: path) { $0.markerJump = nil }
         }
       }
     }
@@ -432,7 +439,7 @@ struct NoteView: View {
     guard !liveTaskID.isEmpty else { return }
     let revision = library.liveRevision
     func active() -> Bool {
-      !Task.isCancelled && library.root == root && library.selection == path
+      !Task.isCancelled && library.root == root && library.isOpen(path)
         && library.liveRevision == revision && library.action == nil
         && library.error == nil
     }
@@ -476,7 +483,7 @@ struct NoteView: View {
           pair: entry.pair, report: report, privateAccess: access, version: version,
           file: file, state: state, name: name, sessionID: liveSessionID)
         guard active() else { return }
-        library.liveSession = live
+        library.note(path).liveSession = live
         while active() && SavedPair.generation == generation {
           try await live.pull(ifNeeded: live.streaming)
           guard active(), SavedPair.generation == generation else { break }
@@ -536,15 +543,23 @@ struct NoteView: View {
     case .source: return mode != .source
     case .formatted: return mode != .formatted
     case .save: return dirty
-    case .swap: return library.reference != nil && library.reference != path
+    case .split: return !library.isSplit
+    case .swap:
+      return library.isSplit || (library.reference != nil && library.reference != path)
     case .close: return library.reference != nil
-    case .move, .sync: return !dirty
+    case .beside, .below:
+      return !library.locked && (!library.isSplit || library.stacked != (command == .below))
+    case .otherPane: return library.isSplit
+    case .movePane: return !library.locked && (library.isSplit || library.tabs.count > 1)
+    case .closePane: return library.isSplit && !library.locked
+    case .move, .sync: return !library.dirty
     default: return true
     }
   }
 
   private func run(_ command: NoteCommand) {
     guard available(command) else { return }
+    library.focusNote(path)
     if [.bold, .italic, .highlight, .code, .due].contains(command) {
       guard editor.view.isEditable, !editor.liveComposing else { return }
     }
@@ -569,6 +584,10 @@ struct NoteView: View {
     case .split: library.action = .reference
     case .swap: library.swapPanes()
     case .close: library.reference = nil
+    case .beside, .below: library.split(stacked: command == .below)
+    case .otherPane: library.focusOtherPane()
+    case .movePane: library.moveTab(path, from: library.focusedPane, to: nil)
+    case .closePane: library.closePane(library.focusedPane)
     case .source: mode = .source
     case .formatted: mode = .formatted
     case .save: save()
@@ -658,7 +677,7 @@ struct NoteView: View {
 
   private func finishLink() {
     defer { pendingLink = nil; pendingVisit = nil }
-    if let visit = pendingVisit { library.navigate(visit.path, fragment: visit.fragment) }
+    if let visit = pendingVisit { library.navigate(visit.path, fragment: visit.fragment, from: path) }
     if let (request, markup) = pendingLink {
       guard available(.properties), editor.view.isEditable, !editor.liveComposing,
         editor.liveText.utf8.elementsEqual(request.source.utf8)
@@ -695,7 +714,7 @@ struct NoteView: View {
       Section("Backlinks") {
         if incoming.isEmpty { Text("None") }
         ForEach(incoming, id: \.self) { name in
-          Button(name, systemImage: "arrow.uturn.backward") { library.navigate(name) }
+          Button(name, systemImage: "arrow.uturn.backward") { library.navigate(name, from: path) }
             .disabled(library.locked)
         }
       }
@@ -709,7 +728,11 @@ struct NoteView: View {
   /// anything that adds, removes, checks or disables an item belongs here.
   private struct NoteMenuState: Equatable {
     let path: String
-    let revision: UUID
+    let revision: UUID?
+    let split: Bool
+    let stacked: Bool
+    let movable: Bool
+    let unsaved: Bool
     let mode: EditorMode
     let dirty: Bool
     let busy: Bool
@@ -726,7 +749,9 @@ struct NoteView: View {
 
   private var noteMenuState: NoteMenuState {
     NoteMenuState(
-      path: path, revision: library.editorRevision,
+      path: path, revision: library.pane(showing: path)?.editorRevision,
+      split: library.isSplit, stacked: library.stacked, movable: library.tabs.count > 1,
+      unsaved: library.dirty,
       mode: mode, dirty: dirty, busy: busy, loading: library.loading, locked: library.locked,
       syncPending: syncPending, unavailable: original == nil, recording: recorder.active,
       composing: editor.liveComposing,
@@ -797,6 +822,11 @@ struct NoteView: View {
         Button("Open reference pane…", systemImage: "rectangle.split.2x1") { run(.split) }
           .disabled(!available(.split))
         Divider()
+        ForEach([NoteCommand.beside, .below, .movePane, .otherPane, .closePane], id: \.self) {
+          command in
+          Button(command.rawValue) { run(command) }.disabled(!available(command))
+        }
+        Divider()
         ExploreButtons(library: library, locked: library.locked, reading: false)
       }
       Menu("Manage note", systemImage: "folder") {
@@ -815,7 +845,7 @@ struct NoteView: View {
       Button("Commands…", systemImage: "command") { showingCommands = true }.disabled(
         !available(.properties))
       Button("Private sync…", systemImage: "lock.icloud") { library.action = .sync }
-        .disabled(dirty || library.locked)
+        .disabled(library.dirty || library.locked)
       #if DEBUG
         if sample {
           Button("Sync sample", systemImage: "arrow.triangle.2.circlepath") {
@@ -987,7 +1017,7 @@ struct NoteView: View {
               Button("Private sync…") {
                 showingSyncStatus = false
                 library.action = .sync
-              }.disabled(dirty || library.locked)
+              }.disabled(library.dirty || library.locked)
             }.padding().frame(idealWidth: 280).presentationCompactAdaptation(.popover)
           }
         }
@@ -1077,11 +1107,11 @@ struct NoteView: View {
       status = "Attachment · " + target
       return
     }
-    library.navigate(target, fragment: link.fragment)
+    library.navigate(target, fragment: link.fragment, from: path)
   }
 
   private func insertRecording(_ clip: NoteAttachment) throws {
-    guard library.root == root, library.selection == path, !busy, !syncPending, original != nil
+    guard library.root == root, library.isOpen(path), !busy, !syncPending, original != nil
     else { throw VaultIssue("Wait for the note to finish loading, then retry.") }
     editor.commitComposition()
     let selection = editor.liveSelection
@@ -1106,7 +1136,7 @@ struct NoteView: View {
           added = embed
         }
         guard VaultIndex.audioLinks(in: bodyText).contains(where: { $0.target == target }),
-          library.autosave()
+          saveOpenNote()
         else {
           throw VaultIssue("Couldn’t save the recording link. Retry insertion or keep it for later.")
         }
@@ -1132,7 +1162,7 @@ struct NoteView: View {
 
   private func captureFile(_ url: URL?, image: Data? = nil) {
     guard !busy, !syncPending, original != nil else { return }
-    let revision = library.editorRevision
+    let revision = library.pane(showing: path)?.editorRevision
     let snapshot = editor.liveText
     let selection = editor.liveSelection
     status = "Adding attachment…"
@@ -1145,14 +1175,16 @@ struct NoteView: View {
           }
           return CapturedFile(name: "Image-" + UUID().uuidString + ".png", bytes: png)
         }.value
-        guard library.root == root, library.selection == path, revision == library.editorRevision,
+        guard library.root == root, library.isOpen(path),
+          revision == library.pane(showing: path)?.editorRevision,
           !library.locked, !syncPending
         else { throw NoteError.changed }
         let account = try SyncIdentity.account(root)
         let reservation = VaultReservation(account)
         await reservation.acquire()
         defer { reservation.release() }
-        guard library.root == root, library.selection == path, revision == library.editorRevision,
+        guard library.root == root, library.isOpen(path),
+          revision == library.pane(showing: path)?.editorRevision,
           !library.needsSyncReload(account), !library.locked, !syncPending
         else { throw NoteError.changed }
         let settings = try library.attachmentSettings(for: path)
@@ -1188,7 +1220,7 @@ struct NoteView: View {
       if let saved {
         if !saved.elementsEqual(value.utf8), let merged = String(data: saved, encoding: .utf8) {
           guard editor.applyLiveText(merged) else {
-            library.incomingNote = (path, original, saved)
+            library.note(path).incoming = (path, original, saved)
             pendingIndexRevision = UUID()
             return
           }
@@ -1204,8 +1236,12 @@ struct NoteView: View {
   }
 
   func flushAutosave() {
-    guard library.root == root, library.selection == path else { return }
-    library.autosave()
+    guard library.root == root, library.isOpen(path) else { return }
+    saveOpenNote()
+  }
+
+  @discardableResult private func saveOpenNote() -> Bool {
+    library.openNotes[path].map { library.autosave($0) } ?? true
   }
 
   enum Loaded: Equatable {
@@ -1239,6 +1275,7 @@ struct NoteView: View {
       guard case .note(let data, let body, let draft) = loaded else {
         if case .recovered(let copy) = loaded {
           status = "Your edits are in " + copy
+          library.focusNote(path)
           library.open(root, select: copy)
           library.error = "Another editor changed the original. Your edits are in " + copy
         }
@@ -1273,13 +1310,13 @@ struct NoteView: View {
   }
 
   func save() {
-    guard dirty, library.root == root, library.selection == path, !busy, !library.loading else { return }
-    if library.installingRename == path {
-      library.autosave()
+    guard dirty, library.root == root, library.isOpen(path), !busy, !library.loading else { return }
+    if library.openNotes[path]?.installing == true {
+      saveOpenNote()
       return
     }
-    if library.renamedNote?.from == path {
-      guard library.autosave(), dirty else { return }
+    if library.openNotes[path]?.renamedTo != nil {
+      guard saveOpenNote(), dirty else { return }
     }
     do {
       status = try replace(Data(bodyText.utf8)) ? "Saved locally" : "Saved · local history unavailable"
@@ -1296,6 +1333,7 @@ struct NoteView: View {
           library.addRecoveredNote(copy, body: bodyText)
           read(afterRecovery: true)
         } else {
+          library.focusNote(path)
           library.open(root, select: copy)
         }
         library.error =
@@ -1306,7 +1344,7 @@ struct NoteView: View {
 
   func replace(_ data: Data) throws -> Bool {
     guard let original else { throw NoteError.unavailable }
-    let destination = library.renamedNote.flatMap { $0.from == path ? $0.to : nil } ?? path
+    let destination = library.openNotes[path]?.renamedTo ?? path
     let retained = try disk.saveNote(destination, data: data, expecting: original)
     self.original = data
     dirty = false
@@ -1393,10 +1431,10 @@ extension Library {
   // An image can finish writing after a tab round trip. The original editor
   // may be detached, or selection may have changed ahead of SwiftUI's views.
   func insertPastedImage(
-    _ embed: String, at path: String, revision: UUID, snapshot: String, selection range: NSRange
+    _ embed: String, at path: String, revision: UUID?, snapshot: String, selection range: NSRange
   ) -> Bool {
-    guard let root, selection == path, editorRevision == revision, !locked,
-      let composer, composer.noteURL == root.appending(path: path),
+    guard let root, pane(showing: path)?.editorRevision == revision, !locked,
+      let composer = openNotes[path]?.composer, composer.noteURL == root.appending(path: path),
       composer.view.isEditable, !composer.liveComposing,
       composer.liveText.utf8.elementsEqual(snapshot.utf8),
       Range(range, in: snapshot) != nil

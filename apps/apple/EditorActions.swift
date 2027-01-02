@@ -7,8 +7,20 @@ private let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0
   final class CairnTextView: NSTextView {
     var pasteImage: ((Data) -> Void)?
     var activate: ((Int) -> Bool)?
+    /// The pane holding this editor takes the window's commands once it has the keyboard.
+    var onFocus: (() -> Void)?
+    @discardableResult override func becomeFirstResponder() -> Bool {
+      let accepted = super.becomeFirstResponder()
+      // Wait for the responder change, and any view update it is part of, to finish.
+      if accepted { DispatchQueue.main.async { [weak self] in self?.reportFocus() } }
+      return accepted
+    }
+    private func reportFocus() { if hasKeyboard { onFocus?() } }
     /// Keep lines at a comfortable reading length on wide windows.
     static let readableWidth: CGFloat = 720
+    var hasKeyboard: Bool { window?.firstResponder === self }
+    func takeKeyboard() { window?.makeFirstResponder(self) }
+    func releaseKeyboard() { if hasKeyboard { window?.makeFirstResponder(nil) } }
     override func setFrameSize(_ newSize: NSSize) {
       super.setFrameSize(newSize)
       let side = max(28, (newSize.width - Self.readableWidth) / 2)
@@ -80,7 +92,19 @@ private let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0
 
     var pasteImage: ((Data) -> Void)?
     var activate: ((Int) -> Bool)?
+    /// The pane holding this editor takes the window's commands once it has the keyboard.
+    var onFocus: (() -> Void)?
+    @discardableResult override func becomeFirstResponder() -> Bool {
+      let accepted = super.becomeFirstResponder()
+      // Wait for the responder change, and any view update it is part of, to finish.
+      if accepted { DispatchQueue.main.async { [weak self] in self?.reportFocus() } }
+      return accepted
+    }
+    private func reportFocus() { if hasKeyboard { onFocus?() } }
     static let readableWidth: CGFloat = 700
+    var hasKeyboard: Bool { isFirstResponder }
+    func takeKeyboard() { becomeFirstResponder() }
+    func releaseKeyboard() { if hasKeyboard { resignFirstResponder() } }
     override func layoutSubviews() {
       super.layoutSubviews()
       let side = max(16, (bounds.width - Self.readableWidth) / 2)

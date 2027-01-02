@@ -79,9 +79,9 @@ Keep the [production readiness checks](phase-8e.md#remaining-device-checks) open
 
 [Apple editor changes](phase-10b.md) add list continuation, indentation, slash commands and contextual previews for images, tables and callouts. Keep physical keyboard, input method, accessibility and compact screen checks open until verified on devices.
 
-## Phase 10C · Workspace and navigation (in progress)
+## Phase 10C · Workspace and navigation
 
-Start with [pinned tabs and reordering](phase-10c.md). Separate each document’s draft and sync state before adding a second editor. Then give panes independent navigation, route commands to the focused pane and restore adaptive layouts. Verify that switching panes, closing a window and syncing cannot displace unsaved work.
+[Apple workspaces](phase-10c.md) support pinned tabs, reordering, two editable panes with independent history and saved layouts. Physical keyboard, touch, VoiceOver and iPad window resizing still need hands-on checks.
 
 ## Original engineering baseline
 
