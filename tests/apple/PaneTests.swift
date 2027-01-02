@@ -378,6 +378,35 @@ final class PaneTests: XCTestCase {
     XCTAssertEqual(library.selection, "B.md")
   }
 
+  #if os(macOS)
+    @MainActor func testSplitEditorsIsolateUndoAndHoldSyncDuringComposition() throws {
+      let (library, disk) = try window()
+      library.navigate("A.md")
+      library.openBeside("B.md")
+      let host = NSWindow()
+      let a = EditorSession(), b = EditorSession()
+      let delegates = [a, b].map { SourceEditor.Delegate(.constant(""), session: $0) }
+      defer { withExtendedLifetime(delegates) {} }
+      for delegate in delegates {
+        delegate.session.view.delegate = delegate
+        host.contentView?.addSubview(delegate.session.view)
+      }
+      let first = try XCTUnwrap(a.view.undoManager)
+      let second = try XCTUnwrap(b.view.undoManager)
+      XCTAssertFalse(first === second)
+      first.registerUndo(withTarget: a) { _ in }
+      second.removeAllActions()
+      XCTAssertTrue(first.canUndo)
+      library.note("A.md").composer = a
+      let later = ContinuousClock.now.advanced(by: .seconds(10))
+      XCTAssertTrue(library.canSync(disk.root, now: later))
+      a.view.setMarkedText("文", selectedRange: NSRange(location: 1, length: 0),
+        replacementRange: NSRange(location: 0, length: 0))
+      XCTAssertTrue(a.liveComposing)
+      XCTAssertFalse(library.canSync(disk.root, now: later))
+    }
+  #endif
+
   // MARK: Layouts
 
   @MainActor func testNamedLayoutsRestoreSplitsAndSidebar() throws {
@@ -415,6 +444,19 @@ final class PaneTests: XCTestCase {
     XCTAssertEqual(partial.selection, "D.md")
   }
 
+  @MainActor func testMissingSelectionDoesNotStealOtherPanesPin() throws {
+    let (library, disk) = try window()
+    library.navigate("C.md")
+    library.navigate("A.md")
+    library.openBeside("B.md")
+    library.togglePin("B.md")
+    let layout = library.layout(named: "Pinned")
+    try FileManager.default.removeItem(at: disk.root.appending(path: "A.md"))
+    library.index = try VaultIndex(disk)
+    XCTAssertTrue(library.restore(layout, root: disk.root))
+    XCTAssertEqual(library.panes.map(\.selection), ["C.md", "B.md"])
+  }
+
   @MainActor func testOlderLayoutKeepsItsReferencePane() throws {
     let (library, disk) = try window()
     let json = #"{"name":"Old","tabs":["A.md","B.md"],"selection":"B.md","reference":"C.md","query":""}"#
@@ -426,6 +468,7 @@ final class PaneTests: XCTestCase {
     XCTAssertEqual(library.panes.map(\.selection), ["B.md"])
     XCTAssertEqual(library.tabs, ["A.md", "B.md"])
     XCTAssertEqual(library.reference, "C.md")
+    XCTAssertTrue(library.trail.back.isEmpty)
     XCTAssertEqual(library.columns, .detailOnly)
     // Splitting turns the reference into an editor.
     library.split(stacked: false)

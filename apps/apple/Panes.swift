@@ -213,6 +213,8 @@ extension Library {
   }
 
   func transferKeyboard(from previous: EditorSession?, to id: NotePane.ID) {
+    // Invalidate any responder callback queued before this navigation.
+    previous?.view.focusRevision &+= 1
     guard let previous, previous.view.hasKeyboard else { return }
     DispatchQueue.main.async { [weak self, weak previous] in
       guard let self, focusedPane == id, let previous, previous.view.hasKeyboard else { return }
@@ -654,10 +656,10 @@ private struct PaneView: View {
         }
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
-      // Tab actions can focus a different pane that already owns the chosen note.
+      // Markdown handles focus before following links. A second tap handler would undo it.
       .simultaneousGesture(
         TapGesture().onEnded { library.focusPane(pane.id) },
-        including: library.isSplit ? .all : .subviews)
+        including: library.isSplit && pane.selection.map(VaultIndex.isInk) == true ? .all : .subviews)
     }
   }
 }

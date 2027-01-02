@@ -24,12 +24,13 @@ struct SavedLayout: Codable, Equatable {
     copy.reference = reference.flatMap { valid.contains($0) ? $0 : nil }
     if let panes {
       // A note is edited in one pane only, and a pane without notes is dropped.
+      let reserved = Set(panes.prefix(2).compactMap(\.selection))
       var shown = Set<String>()
       var kept: [(Int, SavedPane)] = []
       for (i, saved) in panes.prefix(2).enumerated() {
         var pane = saved
         pane.tabs = Array(saved.tabs.filter(valid.contains).prefix(8))
-        let candidates = [saved.selection].compactMap { $0 } + pane.tabs
+        let candidates = [saved.selection].compactMap { $0 } + pane.tabs.filter { !reserved.contains($0) }
         guard let free = candidates.first(where: { valid.contains($0) && !shown.contains($0) })
         else { continue }
         shown.insert(free)
@@ -84,6 +85,7 @@ extension Library {
     for (i, item) in saved.enumerated() {
       // Reusing a pane keeps the editor of a note that stays where it was.
       var pane = panes.indices.contains(i) ? panes[i] : NotePane()
+      pane.trail = NavigationTrail()
       pane.tabs = item.tabs
       pane.open(item.selection, fragment: item.history?.current?.fragment, pins: pinnedTabs.count)
       if let history = item.history, history.current?.path == item.selection { pane.trail = history }

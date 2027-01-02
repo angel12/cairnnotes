@@ -688,7 +688,6 @@ enum VaultAction: String, Identifiable {
       !Self.pollingVaults.contains(account) && !VaultReservation.isHeld(account) && !needsSyncReload(account)
         && canSync(disk.root) && generation == syncGeneration && before == indexRevision
         && selected == selection && shown == Set(openPaths)
-        && !openNotes.values.contains { $0.composer?.liveComposing == true }
     }
     guard stillCurrent() else { return }
     switch change {

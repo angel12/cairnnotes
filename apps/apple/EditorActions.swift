@@ -9,13 +9,13 @@ private let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0
     var activate: ((Int) -> Bool)?
     /// The pane holding this editor takes the window's commands once it has the keyboard.
     var onFocus: (() -> Void)?
+    var focusRevision = 0
     @discardableResult override func becomeFirstResponder() -> Bool {
       let accepted = super.becomeFirstResponder()
       // Wait for the responder change, and any view update it is part of, to finish.
-      if accepted { DispatchQueue.main.async { [weak self] in self?.reportFocus() } }
+      if accepted { reportFocusAfterUpdate() }
       return accepted
     }
-    private func reportFocus() { if hasKeyboard { onFocus?() } }
     /// Keep lines at a comfortable reading length on wide windows.
     static let readableWidth: CGFloat = 720
     var hasKeyboard: Bool { window?.firstResponder === self }
@@ -54,6 +54,7 @@ private let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0
       return NSBitmapImageRep(data: bytes)?.representation(using: .png, properties: [:])
     }
     override func mouseDown(with event: NSEvent) {
+      onFocus?()
       let point = convert(event.locationInWindow, from: nil)
       if event.clickCount == 1 && !event.modifierFlags.contains(.option)
         && activate?(characterIndexForInsertion(at: point)) == true
@@ -94,13 +95,13 @@ private let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0
     var activate: ((Int) -> Bool)?
     /// The pane holding this editor takes the window's commands once it has the keyboard.
     var onFocus: (() -> Void)?
+    var focusRevision = 0
     @discardableResult override func becomeFirstResponder() -> Bool {
       let accepted = super.becomeFirstResponder()
       // Wait for the responder change, and any view update it is part of, to finish.
-      if accepted { DispatchQueue.main.async { [weak self] in self?.reportFocus() } }
+      if accepted { reportFocusAfterUpdate() }
       return accepted
     }
-    private func reportFocus() { if hasKeyboard { onFocus?() } }
     static let readableWidth: CGFloat = 700
     var hasKeyboard: Bool { isFirstResponder }
     func takeKeyboard() { becomeFirstResponder() }
@@ -146,6 +147,7 @@ private let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0
     }
 
     func handleNoteTap(at point: CGPoint) {
+      onFocus?()
       let position = closestPosition(to: point)
       if let position, activate?(offset(from: beginningOfDocument, to: position)) == true {
         return
@@ -160,6 +162,16 @@ private let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0
     }
   }
 #endif
+
+extension CairnTextView {
+  fileprivate func reportFocusAfterUpdate() {
+    let revision = focusRevision
+    DispatchQueue.main.async { [weak self] in
+      guard let self, focusRevision == revision, hasKeyboard else { return }
+      onFocus?()
+    }
+  }
+}
 
 extension EditorSession {
   func insert(_ text: String, at range: NSRange? = nil) {
