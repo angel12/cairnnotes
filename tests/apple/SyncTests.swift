@@ -1,4 +1,5 @@
 import CryptoKit
+import SwiftUI
 import XCTest
 
 @testable import Cairn
@@ -196,6 +197,10 @@ final class SyncTests: XCTestCase {
     XCTAssertGreaterThan(final.history.count, 4)
     try await checkAutomaticVault(
       root.appending(path: "automatic"), pair: pair, remote: reopened, remoteVault: b)
+    #if os(macOS)
+      try await checkCoeditingAfterInstall(
+        root.appending(path: "coediting"), pair: pair, remote: reopened, remoteVault: b)
+    #endif
     let placeholder = scope.appending(path: ".unavailable.md.icloud")
     try Data().write(to: placeholder)
     do {
@@ -289,6 +294,80 @@ final class SyncTests: XCTestCase {
       XCTAssertTrue(rebuilt.trash.contains { $0.path == moved })
     }
   }
+
+  #if os(macOS)
+    /// The open editor keeps an edit that arrived only through a snapshot, even
+    /// when coediting restarts before the editor has reloaded (#230).
+    @MainActor private func checkCoeditingAfterInstall(
+      _ vault: URL, pair: SyncPair, remote: VaultSync, remoteVault: URL
+    ) async throws {
+      func wait(_ what: String, until done: () -> Bool) async throws {
+        for _ in 0..<200 where !done() { try await Task.sleep(for: .milliseconds(100)) }
+        XCTAssertTrue(done(), what)
+      }
+      let path = "Coedited.md"
+      let before = Data("one\ntwo\n".utf8)
+      let after = Data("one\ntwo\nremote\n".utf8)
+      try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
+      try before.write(to: remoteVault.appending(path: path))
+      try await remote.apply(remote.preview().plan)
+      let client = try await VaultSync.connect(root: vault, scope: "", pair: pair)
+      try await client.apply(client.preview().plan)
+      let connection = SavedPair(pair: pair, folder: "", live: true, coedit: true)
+      try SavedPair.store(vault, replacing: [], with: [connection])
+      defer { try? SavedPair.store(vault, replacing: [connection], with: []) }
+
+      let library = Library()
+      library.open(vault, select: path)
+      try await wait("vault opens") { !library.loading && library.selection == path }
+      let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 600, height: 500), styleMask: [.titled],
+        backing: .buffered, defer: false)
+      window.isReleasedWhenClosed = false
+      window.contentView = NSHostingView(
+        rootView: NotePanes(library: library, root: vault, path: path)
+          .environmentObject(SidebarInset()).environment(\.scenePhase, .active))
+      window.orderFront(nil)
+      defer { window.contentView = nil; window.orderOut(nil) }
+      let state = try SyncFileAction.directory(root: vault, scope: "", pair: pair, storage: nil)
+        .appending(path: pair.share)
+      func checkpoints() -> [String: Data] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: state.path)) ?? []
+        return Dictionary(uniqueKeysWithValues: names.filter { $0.hasPrefix("live-") }.compactMap {
+          name in (try? Data(contentsOf: state.appending(path: name))).map { (name, $0) }
+        })
+      }
+      try await wait("coediting starts") { !checkpoints().isEmpty }
+
+      try after.write(to: remoteVault.appending(path: path))
+      try await remote.apply(remote.preview(coedit: true).plan)
+      let first = library.liveSession
+      let cached = checkpoints()
+      // A single pass installs and restarts coediting without reloading the editor.
+      await library.watchShares(vault, once: true)
+      XCTAssertEqual(try Data(contentsOf: vault.appending(path: path)), after)
+      try await wait("coediting restarts") {
+        library.liveSession != nil && library.liveSession !== first
+      }
+      try await Task.sleep(for: .seconds(1))
+      XCTAssertEqual(library.composer?.liveText, String(decoding: before, as: UTF8.self))
+      XCTAssertEqual(checkpoints(), cached, "Stale editor text reached the shared document")
+
+      try await library.refreshSyncIndex(vault, account: SyncIdentity.account(vault))
+      try await wait("coediting resumes") { checkpoints() != cached }
+      XCTAssertEqual(library.composer?.liveText, String(decoding: after, as: UTF8.self))
+      XCTAssertFalse(library.dirty)
+      let base = try await VaultSync.connect(root: vault, scope: "", pair: pair).liveBase(path: path)
+      let (version, file, _) = try XCTUnwrap(base)
+      XCTAssertNotNil(file.document)
+      let resumed = try LiveSync(
+        pair: pair, privateAccess: .editor, version: version, file: file, state: state, name: "T")
+      try await resumed.pull()
+      XCTAssertEqual(
+        try resumed.reconcile(String(decoding: after, as: UTF8.self), selection: NSRange()).0,
+        String(decoding: after, as: UTF8.self))
+    }
+  #endif
 
   @MainActor private func checkAutomaticVault(
     _ vault: URL, pair: SyncPair, remote: VaultSync, remoteVault: URL

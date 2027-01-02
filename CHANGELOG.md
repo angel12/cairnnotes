@@ -4,6 +4,7 @@ This file lists changes that matter to people who run or build Cairn. The server
 
 ## Unreleased
 
+- Coediting now waits for the open note to load changes that sync just installed. Before, it could treat the older text in the editor as a new edit and undo a change from another device.
 - Formatted mode continues lists on Return, offers block commands when you type `/` and previews nearby images, tables and callouts. Indent and Outdent are available in Commands and the mobile toolbar settings.
 
 - Theme, keyboard shortcuts and the mobile editing toolbar moved from Bookmarks and workspaces to **Settings** in Vault options (⌘, on Mac).

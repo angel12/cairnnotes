@@ -446,6 +446,7 @@ struct NoteView: View {
           })
         else { return }
         try entry.checkFolder(root)
+        let gate = library.liveEditorGate(account: try SyncIdentity.account(root), path: path)
         let report = entry.pair.folderOnly == true ? try await entry.pair.membership() : nil
         let engine = try VaultSync(
           root: root, scope: entry.folder, pair: entry.pair,
@@ -480,18 +481,27 @@ struct NoteView: View {
         while active() && SavedPair.generation == generation {
           try await live.pull(ifNeeded: live.streaming)
           guard active(), SavedPair.generation == generation else { break }
-          if !library.locked && !library.noteSheetOpen && !editor.liveComposing {
+          if !library.locked && !library.noteSheetOpen && !editor.liveComposing, let original {
             try entry.checkFolder(root)
-            let next: String
-            let selection: NSRange
+            let reconciled: (String, NSRange)?
             do {
-              (next, selection) = try live.reconcile(bodyText, selection: editor.liveSelection, disk: original)
+              reconciled = try library.reconcile(
+                live, gate: gate, text: bodyText, selection: editor.liveSelection,
+                original: original)
             } catch NoteError.changed where live.viewer {
               editor.showPeers([])
               liveStatus = "Coediting paused"
               library.syncNeedsAttention = true
               library.syncMessage = "Reconcile this viewer’s local edits in Private sync to resume coediting."
               return
+            }
+            guard let (next, selection) = reconciled else {
+              if liveStatus != "Waiting for sync" {
+                editor.showPeers([])
+                liveStatus = "Waiting for sync"
+              }
+              try await Task.sleep(for: .milliseconds(200))
+              continue
             }
             if !next.utf8.elementsEqual(bodyText.utf8) {
               guard editor.applyLiveText(next, selection: selection) else { throw SyncFault.busy }
