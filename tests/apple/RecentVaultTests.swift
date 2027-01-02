@@ -81,6 +81,33 @@ final class RecentVaultTests: XCTestCase {
     XCTAssertEqual(restored.entries.map(\.id), [saved.id])
   }
 
+  @MainActor func testPinsStayWithTheirVaultWhenSwitchingAndReopening() async throws {
+    let first = try temporaryVault()
+    let second = try temporaryVault()
+    let keys = [first, second].map { WorkspaceSettings.key($0.root) }
+    defer { for key in keys { UserDefaults.standard.removeObject(forKey: key) } }
+    for disk in [first, second] {
+      try disk.create("A.md", data: Data())
+      try disk.create("B.md", data: Data())
+    }
+    let library = Library()
+    library.open(first.root, select: "B.md")
+    try await waitForOpen(library)
+    library.togglePin("B.md")
+    XCTAssertEqual(library.pinnedTabs, ["B.md"])
+    library.open(second.root, select: "A.md")
+    try await waitForOpen(library)
+    XCTAssertEqual(library.tabs, ["A.md"])
+    XCTAssertTrue(library.pinnedTabs.isEmpty)
+    library.open(first.root, select: "A.md")
+    try await waitForOpen(library)
+    XCTAssertEqual(library.tabs, ["B.md", "A.md"])
+    XCTAssertEqual(library.selection, "A.md")
+    library.togglePin("B.md")
+    library.closeTab("B.md")
+    XCTAssertEqual(library.tabs, ["A.md"])
+  }
+
   @MainActor private func waitForOpen(_ library: Library) async throws {
     for _ in 0..<200 where library.loading { try await Task.sleep(for: .milliseconds(25)) }
     XCTAssertFalse(library.loading)

@@ -97,7 +97,9 @@ Put comments between `%%` markers. Source shows the original text, Formatted rev
 
 **Properties** (⇧⌘P) edits text, numbers, checkboxes, dates, local date-times, tags and flat lists. Apply updates the editor buffer and triggers autosave. The form preserves unchanged frontmatter lines and comments. Use Source for nested YAML and multiline values. See [structured editing](docs/phase-9b.md) for block lists, template merges and Reading view examples.
 
-The workspace keeps up to eight tabs per window. Use ⇧⌘[ and ⇧⌘] to cycle through them. **Open reference pane** (`⌘\`) shows the saved version of a second note beside the editor, or below it in narrow windows. Use the arrows to swap the two notes. The magnifier changes the reference without leaving the editor.
+The workspace keeps up to eight tabs per window. Use ⇧⌘[ and ⇧⌘] to cycle through them. Right-click or long-press a tab to pin it or move it left or right within its group. You can also pin the current note in **Bookmarks and workspaces**, even when the tab strip is hidden. Up to seven pins stay at the front of the strip so there is always room to open another note. Unpin a tab before closing it. Pins and their order are saved locally for the vault. Restoring a named workspace keeps your current pins.
+
+**Open reference pane** (`⌘\`) shows the saved version of a second note beside the editor, or below it in narrow windows. Use the arrows to swap the two notes. The magnifier changes the reference without leaving the editor.
 
 ### Links and navigation
 

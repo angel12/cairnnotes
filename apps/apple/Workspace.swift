@@ -93,6 +93,8 @@ enum VaultAction: String, Identifiable {
   }
   @Published var trail = NavigationTrail()
   @Published var tabs: [String] = []
+  @Published var pinnedTabs: [String] = []
+  var savedPinOrder: [String] = []
   @Published var reference: String?
   @Published private(set) var selection: String? {
     didSet {
@@ -497,14 +499,15 @@ enum VaultAction: String, Identifiable {
           syncProgress = nil
           syncMessage = nil
           syncNeedsAttention = false
-          tabs = []
+          restoreTabs([], root: url, documents: Set(result.documents), selected: nil)
           trail = NavigationTrail()
           reference = nil
         } else {
           let documents = Set(result.documents)
           func follow(_ path: String) -> String { install?.follow(path, from: previous) ?? path }
           trail.remap(follow, valid: documents)
-          tabs = tabs.map(follow).filter(documents.contains)
+          restoreTabs(
+            tabs.map(follow), root: url, documents: documents, selected: selection.map(follow))
           reference = reference.map(follow).flatMap { documents.contains($0) ? $0 : nil }
         }
         // A live update to another file should leave the native editor and undo stack intact.
@@ -586,7 +589,7 @@ enum VaultAction: String, Identifiable {
     func follow(_ path: String) -> String { install.follow(path, from: previous) }
     let documents = Set(result.documents)
     trail.remap(follow, valid: documents)
-    tabs = tabs.map(follow).filter(documents.contains)
+    restoreTabs(tabs.map(follow), root: vault, documents: documents, selected: before.map(follow))
     reference = reference.map(follow).flatMap { documents.contains($0) ? $0 : nil }
     index = result
     capture = CaptureSettings.load(vault)
@@ -706,7 +709,7 @@ enum VaultAction: String, Identifiable {
         documents.firstIndex(of: path).map { documents[$0] }
       }
       trail.remap({ storedPath($0) ?? $0 }, valid: documents)
-      tabs = tabs.compactMap(storedPath)
+      restoreTabs(tabs, root: disk.root, documents: documents, selected: selected)
       reference = reference.flatMap(storedPath)
       if let selected {
         if let stored = storedPath(selected) {
@@ -798,7 +801,8 @@ enum VaultAction: String, Identifiable {
             Self.publishMoves([plan.from: plan.to], account: account)
           } else {
             trail.remap { $0 == plan.from ? plan.to : $0 }
-            tabs = tabs.map { $0 == plan.from ? plan.to : $0 }
+            var seen = Set<String>()
+            tabs = tabs.map { $0 == plan.from ? plan.to : $0 }.filter { seen.insert($0).inserted }
             if reference == plan.from { reference = plan.to }
           }
           WorkspaceSettings.moved(plan, root: root)

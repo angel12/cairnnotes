@@ -23,6 +23,7 @@ struct SavedLayout: Codable, Equatable {
 struct WorkspaceSettings: Codable {
   var locations: [Visit]?
   var bookmarks = [String]()
+  var pinnedTabs: [String]?
   var layouts = [SavedLayout]()
   var searches = [String]()
   // Optional, so settings saved before to-dos existed still decode.
@@ -76,6 +77,7 @@ struct WorkspaceSettings: Codable {
       return paths.map { moves[$0] ?? $0 }.filter { seen.insert($0).inserted }
     }
     bookmarks = remap(bookmarks)
+    pinnedTabs = pinnedTabs.map(remap)
     locations = locations?.map { Visit(path: moves[$0.path] ?? $0.path, fragment: $0.fragment) }
     if let notes = todos?.notes { todos?.notes = remap(notes) }
     for i in layouts.indices {
@@ -93,9 +95,11 @@ struct WorkspaceSettings: Codable {
 struct LayoutsView: View {
   @ObservedObject var library: Library
   @AppStorage private var data: Data
+  let root: URL
   @State private var name = ""
   init(library: Library, root: URL) {
     self.library = library
+    self.root = root
     _data = AppStorage(wrappedValue: Data(), WorkspaceSettings.key(root))
   }
   private var settings: WorkspaceSettings { WorkspaceSettings.decode(data) }
@@ -170,6 +174,9 @@ struct LayoutsView: View {
           )
         }
         Section("Workspaces") {
+          if let path = library.selection {
+            PinTabButton(library: library, path: path)
+          }
           TextField("Workspace name", text: $name)
           Button("Save tabs, reference and search") {
             let layout = SavedLayout(
@@ -190,7 +197,8 @@ struct LayoutsView: View {
                   return
                 }
                 if let history, history.current?.path == next.selection { library.trail = history }
-                library.tabs = next.tabs
+                library.restoreTabs(
+                  next.tabs, root: root, documents: Set(library.index.documents), selected: next.selection)
                 library.reference = next.reference
                 library.search = next.query
                 library.action = nil
