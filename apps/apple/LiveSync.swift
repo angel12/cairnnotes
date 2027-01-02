@@ -243,6 +243,9 @@ struct LivePeer: Equatable, Sendable {
 
   private var integrated = -1
 
+  /// Whether `bytes` are the snapshot this session started from.
+  func isInstalled(_ bytes: Data) -> Bool { bytes == installed }
+
   func reconcile(_ text: String, selection: NSRange, disk: Data? = nil) throws -> (String, NSRange)
   {
     // An interruption between receiving an edit and autosave can leave the

@@ -337,10 +337,25 @@ enum VaultAction: String, Identifiable {
   static var pollingVaults = Set<String>()
   // A window retains the moves since its last reload. The shared tip never
   // retains older snapshots, so catching up or closing releases the backlog.
-  private final class InstalledSnapshot {
+  fileprivate final class InstalledSnapshot {
     let moves: [String: String]
+    /// Paths whose contents this install replaced, added or removed.
+    let written: Set<String>
     var next: InstalledSnapshot?
-    init(moves: [String: String] = [:]) { self.moves = moves }
+    init(moves: [String: String] = [:], written: Set<String> = []) {
+      self.moves = moves
+      self.written = written
+    }
+
+    /// Whether an install after this one wrote `path`.
+    func laterInstallWrote(_ path: String) -> Bool {
+      var step = next
+      while let current = step {
+        if current.written.contains(path) { return true }
+        step = current.next
+      }
+      return false
+    }
 
     // Stop at the snapshot captured before the scan, even if another install
     // has since been appended. A different vault identity has no shared chain.
@@ -369,7 +384,12 @@ enum VaultAction: String, Identifiable {
 
   func didInstallSync(_ url: URL, folder: String, preview: SyncPreview, applied: SyncPlan) {
     let moves = Self.saveSyncedPaths(url, folder: folder, preview: preview, applied: applied)
-    if let id = try? SyncIdentity.account(url) { Self.publishMoves(moves, account: id) }
+    guard let id = try? SyncIdentity.account(url) else { return }
+    let prefix = folder.isEmpty ? "" : folder + "/"
+    let output = applied.output
+    let written = Set(applied.local.keys).union(output.keys)
+      .filter { applied.local[$0] != output[$0] }.map { prefix + $0 }
+    Self.publishMoves(moves, written: Set(written), account: id)
   }
 
   /// Point bookmarks, to-do sources and the daily template at renamed notes.
@@ -409,13 +429,59 @@ enum VaultAction: String, Identifiable {
     return moves
   }
 
-  private static func publishMoves(_ moves: [String: String], account: String) {
-    let installed = InstalledSnapshot(moves: moves)
+  private static func publishMoves(
+    _ moves: [String: String], written: Set<String> = [], account: String
+  ) {
+    let installed = InstalledSnapshot(
+      moves: moves, written: written.union(moves.keys).union(moves.values))
     currentInstall(account).next = installed
     installs[account] = installed
   }
 
   func needsSyncReload(_ id: String) -> Bool { indexedInstall !== Self.installs[id] }
+
+  /// The installs this vault had received when a coediting session looked up its base.
+  @MainActor final class LiveEditorGate {
+    fileprivate let account: String
+    fileprivate let path: String
+    fileprivate let anchor: InstalledSnapshot
+    fileprivate var checked: InstalledSnapshot?
+    fileprivate var started = false
+    fileprivate init(account: String, path: String, anchor: InstalledSnapshot) {
+      self.account = account
+      self.path = path
+      self.anchor = anchor
+    }
+  }
+
+  /// Create before reading the session's base, so a later install is noticed.
+  func liveEditorGate(account: String, path: String) -> LiveEditorGate {
+    LiveEditorGate(account: account, path: path, anchor: Self.currentInstall(account))
+  }
+
+  /// Reconcile the editor's text with `live`. Returns nil while sync is replacing
+  /// the note or the editor still shows text from before a replacement, which
+  /// would otherwise be published as an edit undoing it (#230). Throws
+  /// `SyncFault.busy` when an install has superseded the session's base.
+  func reconcile(
+    _ live: LiveSync, gate: LiveEditorGate, text: String, selection: NSRange, original: Data
+  ) throws -> (String, NSRange)? {
+    guard let root, !VaultReservation.isHeld(gate.account) else { return nil }
+    let current = Self.currentInstall(gate.account)
+    if gate.checked !== current {
+      if gate.anchor.laterInstallWrote(gate.path) { throw SyncFault.busy }
+      gate.checked = current
+    }
+    if !gate.started, !live.isInstalled(original) {
+      // Saved local edits differ from the base too. Only text read from a file
+      // that has since changed is stale.
+      let file = NoteFile(root: root, url: root.appending(path: gate.path))
+      guard (try? file.read()) == original else { return nil }
+    }
+    let result = try live.reconcile(text, selection: selection, disk: original)
+    gate.started = true
+    return result
+  }
 
   // Completed checks belong to a connection. A different folder in the
   // same vault can still be local-only or waiting for its first check.
